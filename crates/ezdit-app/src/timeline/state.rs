@@ -4,6 +4,8 @@
 //! animates zoom and scroll, and publishes the playhead position through a [`Live`] value so
 //! playback never rebuilds the element tree.
 
+use std::collections::HashSet;
+
 use ezdit_core::Transport;
 use ezdit_editor::timeline_math::{DEFAULT_PIXELS_PER_SECOND, LABEL_WIDTH as LANE_LABEL_WIDTH};
 use ezdit_editor::{
@@ -77,23 +79,51 @@ impl SegmentRef {
     }
 }
 
+/// Stable visual order of every clip: track order, then start time, then id.
+fn clip_order(project: &Project) -> Vec<ClipId> {
+    let mut order = Vec::new();
+    for track in &project.tracks {
+        let mut clips: Vec<&ezdit_model::Clip> = track.clips.iter().collect();
+        clips.sort_by(|a, b| {
+            a.start
+                .total_cmp(&b.start)
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+        order.extend(clips.into_iter().map(|clip| clip.id.clone()));
+    }
+    order
+}
+
+/// One clip taking part in a move gesture.
+#[derive(Clone, Debug)]
+pub struct ClipMember {
+    /// The clip.
+    pub clip_id: ClipId,
+    /// Track the clip sat on when the gesture started.
+    pub track_id: TrackId,
+    /// The clip's start when the press started.
+    pub origin_start: f64,
+}
+
 /// An in-flight clip move.
 #[derive(Clone, Debug)]
 pub struct ClipDrag {
     /// Project snapshot taken when the press started.
     pub original: Project,
-    /// The dragged clip.
+    /// The grabbed clip.
     pub clip_id: ClipId,
-    /// Track the clip started on.
+    /// Track the grabbed clip started on.
     pub source_track: TrackId,
-    /// The clip's start at the press.
+    /// The grabbed clip's start at the press.
     pub origin_start: f64,
-    /// The clip's duration at the press.
+    /// The grabbed clip's duration at the press.
     pub duration: f64,
     /// Track chosen by the latest move while the clip still renders on its source track.
     pub pending_track: Option<TrackId>,
     /// Start time chosen by the latest move.
     pub pending_start: f64,
+    /// Every clip moved by this gesture (one for a plain drag, the whole selection otherwise).
+    pub members: Vec<ClipMember>,
 }
 
 /// An in-flight clip trim.
@@ -122,6 +152,35 @@ pub struct SegmentDrag {
     pub end_on_timeline: f64,
 }
 
+/// A live marquee / rubber-band box in lane-space points.
+#[derive(Clone, Debug)]
+pub struct Marquee {
+    /// Press point in lane coordinates.
+    pub start_x: f64,
+    /// Press point in lane coordinates.
+    pub start_y: f64,
+    /// Latest pointer position in lane coordinates.
+    pub current_x: f64,
+    /// Latest pointer position in lane coordinates.
+    pub current_y: f64,
+    /// Whether the box adds to the existing selection (Shift / Ctrl held).
+    pub additive: bool,
+    /// Selection captured when the box started, unioned in additive mode.
+    pub base: HashSet<ClipId>,
+}
+
+impl Marquee {
+    /// The box as `[x, y, w, h]`, sorted so dragging up or left still yields a positive rect.
+    #[must_use]
+    pub fn bounds(&self) -> [f32; 4] {
+        let x = self.start_x.min(self.current_x);
+        let y = self.start_y.min(self.current_y);
+        let w = (self.start_x - self.current_x).abs();
+        let h = (self.start_y - self.current_y).abs();
+        [x as f32, y as f32, w as f32, h as f32]
+    }
+}
+
 /// What the pointer is currently manipulating.
 #[derive(Clone, Debug)]
 pub enum Drag {
@@ -131,6 +190,8 @@ pub enum Drag {
     Trim(TrimDrag),
     /// A zoom, caption, keystroke or blur block is being moved or trimmed.
     Segment(SegmentDrag),
+    /// A rubber-band box is selecting clips on the lanes.
+    Marquee,
     /// The playhead is being scrubbed on the ruler.
     Scrub,
 }
@@ -153,8 +214,14 @@ pub struct TimelineState {
     pub viewport_height: f32,
     /// Current timeline selection.
     pub selection: Option<TimelineSelection>,
+    /// Every selected clip; the single `selection` mirrors the primary one for legacy readers.
+    pub selected_clips: HashSet<ClipId>,
+    /// Last clip clicked without a modifier, anchoring Shift-click ranges.
+    pub selection_anchor: Option<ClipId>,
     /// Selected blur block (the shared selection enum has no blur variant).
     pub selected_blur: Option<BlurBlockId>,
+    /// Live rubber-band box while dragging on empty lane space.
+    pub marquee: Option<Marquee>,
     /// Magnetic snapping is on.
     pub snapping: bool,
     /// Collapsed state for the effects and captions lanes.
@@ -194,7 +261,10 @@ impl Default for TimelineState {
             viewport_width: 0.0,
             viewport_height: 0.0,
             selection: None,
+            selected_clips: HashSet::new(),
+            selection_anchor: None,
             selected_blur: None,
+            marquee: None,
             snapping: true,
             lanes: TimelineLaneVisibility {
                 effects: Some(false),
@@ -431,17 +501,156 @@ impl TimelineState {
         self.resync_playhead();
     }
 
-    /// Selects a clip and mirrors the selection into the store.
+    /// Selects a single clip, replacing any multi-selection.
     pub fn select_clip(&mut self, clip_id: &ClipId, store: &mut ezdit_model::Store) {
-        let selection = TimelineSelection::Clip(clip_id.to_string());
-        if self.selection.as_ref() != Some(&selection) {
-            self.selection = Some(selection);
+        self.selected_blur = None;
+        self.selection_anchor = Some(clip_id.clone());
+        if self.selected_clips.len() != 1 || !self.selected_clips.contains(clip_id) {
+            self.selected_clips.clear();
+            self.selected_clips.insert(clip_id.clone());
         }
+        self.selection = Some(TimelineSelection::Clip(clip_id.to_string()));
         store.select_clip(Some(clip_id.clone()));
+    }
+
+    /// Adds or removes one clip from the selection (`Ctrl` / `Cmd` click).
+    pub fn toggle_clip(&mut self, clip_id: &ClipId, store: &mut ezdit_model::Store) {
+        self.selected_blur = None;
+        if !self.selected_clips.remove(clip_id) {
+            self.selected_clips.insert(clip_id.clone());
+            self.selection_anchor = Some(clip_id.clone());
+        }
+        self.sync_primary_selection(Some(clip_id), store);
+    }
+
+    /// Selects every clip between the anchor and `clip_id` in track order (`Shift` click).
+    ///
+    /// With no anchor yet the clicked clip simply becomes the selection and the anchor.
+    pub fn select_clip_range(
+        &mut self,
+        project: &Project,
+        clip_id: &ClipId,
+        store: &mut ezdit_model::Store,
+    ) {
+        self.selected_blur = None;
+        let order = clip_order(project);
+        let Some(target) = order.iter().position(|id| id == clip_id) else {
+            self.select_clip(clip_id, store);
+            return;
+        };
+        let anchor = self
+            .selection_anchor
+            .as_ref()
+            .and_then(|anchor| order.iter().position(|id| id == anchor))
+            .unwrap_or(target);
+        let (lo, hi) = if anchor <= target {
+            (anchor, target)
+        } else {
+            (target, anchor)
+        };
+        self.selected_clips = order[lo..=hi].iter().cloned().collect();
+        self.selection = Some(TimelineSelection::Clip(clip_id.to_string()));
+        store.select_clip(Some(clip_id.clone()));
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(clip_id.clone());
+        }
+    }
+
+    /// Replaces the selection with `clips`, mirroring the first into the store.
+    pub fn replace_selection(&mut self, clips: HashSet<ClipId>, store: &mut ezdit_model::Store) {
+        self.selected_clips = clips;
+        let primary = self
+            .selection_anchor
+            .as_ref()
+            .filter(|anchor| self.selected_clips.contains(*anchor))
+            .cloned()
+            .or_else(|| self.selected_clips.iter().next().cloned());
+        self.selection = primary
+            .as_ref()
+            .map(|id| TimelineSelection::Clip(id.to_string()));
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = primary.clone();
+        } else if primary.is_none() {
+            self.selection_anchor = None;
+        }
+        store.select_clip(primary);
+    }
+
+    /// Starts a rubber-band selection at `x`, `y` in lane-space points.
+    pub fn begin_marquee(&mut self, x: f64, y: f64, additive: bool) {
+        self.selected_blur = None;
+        let base = if additive {
+            self.selected_clips.clone()
+        } else {
+            HashSet::new()
+        };
+        self.marquee = Some(Marquee {
+            start_x: x,
+            start_y: y,
+            current_x: x,
+            current_y: y,
+            additive,
+            base,
+        });
+        self.drag = Some(Drag::Marquee);
+    }
+
+    /// Moves the live rubber-band box to `x`, `y`.
+    pub fn update_marquee(&mut self, x: f64, y: f64) {
+        if let Some(marquee) = self.marquee.as_mut() {
+            marquee.current_x = x;
+            marquee.current_y = y;
+        }
+    }
+
+    /// Commits the clips caught by the live box, unioning the base in additive mode.
+    pub fn apply_marquee(&mut self, clips: Vec<ClipId>, store: &mut ezdit_model::Store) {
+        let Some(marquee) = self.marquee.as_ref() else {
+            return;
+        };
+        let mut next = if marquee.additive {
+            marquee.base.clone()
+        } else {
+            HashSet::new()
+        };
+        next.extend(clips);
+        self.replace_selection(next, store);
+    }
+
+    /// Keeps `selection` and the store pointing at a live member after a toggle.
+    fn sync_primary_selection(
+        &mut self,
+        preferred: Option<&ClipId>,
+        store: &mut ezdit_model::Store,
+    ) {
+        if self.selected_clips.is_empty() {
+            self.selection = None;
+            self.selection_anchor = None;
+            store.select_clip(None);
+            return;
+        }
+        let primary = preferred
+            .filter(|id| self.selected_clips.contains(*id))
+            .cloned()
+            .or_else(|| {
+                self.selection_anchor
+                    .as_ref()
+                    .filter(|id| self.selected_clips.contains(*id))
+                    .cloned()
+            })
+            .or_else(|| self.selected_clips.iter().next().cloned());
+        self.selection = primary
+            .as_ref()
+            .map(|id| TimelineSelection::Clip(id.to_string()));
+        self.selection_anchor = primary.clone();
+        store.select_clip(primary);
     }
 
     /// Selects an arbitrary timeline block, clearing any clip selection.
     pub fn select_segment(&mut self, target: &SegmentRef, store: &mut ezdit_model::Store) {
+        self.selected_clips.clear();
+        self.selection_anchor = None;
+        self.marquee = None;
         if let SegmentRef::Blur(id) = target {
             self.selected_blur = Some(id.clone());
             self.selection = None;
@@ -465,7 +674,10 @@ impl TimelineState {
     /// Clears the selection.
     pub fn clear_selection(&mut self, store: &mut ezdit_model::Store) {
         self.selection = None;
+        self.selected_clips.clear();
+        self.selection_anchor = None;
         self.selected_blur = None;
+        self.marquee = None;
         store.select_clip(None);
     }
 
@@ -475,16 +687,46 @@ impl TimelineState {
         self.selection.as_ref() == Some(selection)
     }
 
-    /// Whether a clip is selected.
+    /// Whether a clip is selected, individually or as part of the multi-selection.
     #[must_use]
     pub fn clip_is_selected(&self, clip_id: &ClipId) -> bool {
-        matches!(self.selection, Some(TimelineSelection::Clip(ref id)) if id == clip_id.as_str())
+        self.selected_clips.contains(clip_id)
+            || matches!(self.selection, Some(TimelineSelection::Clip(ref id)) if id == clip_id.as_str())
     }
 
-    /// Starts a clip move gesture.
+    /// The live marquee box as `[x, y, w, h]` while one is open.
+    #[must_use]
+    pub fn marquee_bounds(&self) -> Option<[f32; 4]> {
+        self.marquee.as_ref().map(Marquee::bounds)
+    }
+
+    /// Starts a clip move gesture carrying every selected clip.
     pub fn begin_clip_drag(&mut self, project: &Project, clip_id: &ClipId, track_id: &TrackId) {
         let Some(clip) = project.find_clip(clip_id) else {
             return;
+        };
+        let members = if self.selected_clips.contains(clip_id) && self.selected_clips.len() > 1 {
+            self.selected_clips
+                .iter()
+                .filter_map(|id| {
+                    let track = project.find_track_of_clip(id)?;
+                    if track.locked {
+                        return None;
+                    }
+                    let clip = project.find_clip(id)?;
+                    Some(ClipMember {
+                        clip_id: id.clone(),
+                        track_id: track.id.clone(),
+                        origin_start: clip.start,
+                    })
+                })
+                .collect()
+        } else {
+            vec![ClipMember {
+                clip_id: clip_id.clone(),
+                track_id: track_id.clone(),
+                origin_start: clip.start,
+            }]
         };
         self.drag = Some(Drag::Clip(ClipDrag {
             original: project.clone(),
@@ -494,6 +736,7 @@ impl TimelineState {
             duration: clip.duration,
             pending_track: None,
             pending_start: clip.start,
+            members,
         }));
     }
 
@@ -537,6 +780,7 @@ impl TimelineState {
     pub fn end_drag(&mut self) {
         self.drag = None;
         self.guide = None;
+        self.marquee = None;
     }
 
     /// Scrub on the ruler: seek and publish immediately.

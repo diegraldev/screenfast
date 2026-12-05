@@ -489,7 +489,7 @@ impl HudMode {
                 "The HUD floats above other windows and is excluded from the recording."
             }
             Self::CollapsedDot => {
-                "Linux compositors control HUD placement; the HUD collapses to a dot and its rect is masked in the editor."
+                "The compositor places the HUD; it collapses to a dot and its rect is masked in the editor."
             }
             Self::InApp => {
                 "The HUD stays inside the editor and may appear in a full-screen capture."
@@ -504,6 +504,9 @@ pub fn hud_mode(platform: Platform, floating_enabled: bool) -> HudMode {
     if !floating_enabled {
         return HudMode::InApp;
     }
+    // Windows and macOS get a normal always-on-top panel; Linux gets a wlr-layer-shell overlay
+    // (Wayland) or an override-redirect window (X11) whose small surface the compositor owns.
+    // Both start expanded; the dot is only a user-chosen collapse.
     match platform {
         Platform::Windows | Platform::MacOs => HudMode::Floating,
         Platform::LinuxX11 | Platform::LinuxWayland => HudMode::CollapsedDot,
@@ -743,7 +746,9 @@ impl Recorder {
             hotkeys: HotkeyMap::default(),
             open_select: None,
             onboarding_dismissed: true,
-            hud_collapsed: hud_mode == HudMode::CollapsedDot,
+            // Always start expanded: the floating HUD is a real overlay on every desktop, so the
+            // compact dot is only the user's explicit collapse choice.
+            hud_collapsed: false,
             error: None,
             warning: None,
             saved: None,
@@ -953,7 +958,7 @@ impl Recorder {
             Msg::ToggleFloatingHud(on) => {
                 self.preferences.floating_hud = on;
                 self.hud_mode = hud_mode(self.platform, on);
-                self.hud_collapsed = self.hud_mode == HudMode::CollapsedDot;
+                self.hud_collapsed = false;
             }
             Msg::SetCountdown(seconds) => {
                 if COUNTDOWNS.contains(&seconds) {
@@ -1130,11 +1135,12 @@ mod tests {
     }
 
     #[test]
-    fn linux_hud_collapses_to_a_dot() {
+    fn linux_hud_starts_expanded_as_a_floating_overlay() {
         let recorder = Recorder::new(RecorderPreferences::default(), Platform::LinuxWayland);
         assert_eq!(recorder.hud_mode, HudMode::CollapsedDot);
         assert!(!recorder.platform.excludes_hud_from_capture());
-        assert!(recorder.hud().collapsed);
+        assert!(!recorder.hud().collapsed);
+        assert!(!recorder.hud().is_dot());
     }
 
     #[test]

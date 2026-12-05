@@ -11,7 +11,9 @@
 //!   kept in a [`CursorTelemetry`] handle. Compositors that advertise metadata but never send it
 //!   (niri today) are reported through [`CursorTelemetry::needs_vision_fallback`] so the editor
 //!   falls back to cursor vision.
-//! - **System audio** — the default sink's monitor source through the shared cpal path.
+//! - **System audio** — the default sink's monitor read directly through `parec`/`pw-record`,
+//!   which follow PipeWire and PulseAudio's `@DEFAULT_MONITOR@` on every sink (Bluetooth, HDMI,
+//!   USB). cpal remains a last-resort loopback fallback.
 //! - **Webcam** — nokhwa over V4L2, RGBA frames tagged [`AssetKind::Webcam`](crate::AssetKind::Webcam).
 //!
 //! There is no X11-specific capture path: the portal works on X11 desktops too and keeps one code
@@ -23,6 +25,7 @@ mod dmabuf;
 mod pipewire_capture;
 mod pixel;
 mod portal;
+mod system_audio;
 mod webcam;
 
 pub use backend::LinuxCaptureBackend;
