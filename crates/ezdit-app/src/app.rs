@@ -2828,7 +2828,9 @@ pub fn run() {
         let mut app = App::new();
         app.hud_bridge = Some(Arc::clone(&bridge));
         app.hud_messages = Some(hud_rx);
-        let main = rune::WindowSpec::new("main", spec()).state(app);
+        let main = rune::WindowSpec::new("main", spec())
+            .state(app)
+            .compositor(crate::preview::PreviewCompositor::new());
         let hud = recorder::hud::window_spec(Arc::clone(&bridge), displays);
         vec![main.boxed(), hud.boxed()]
     });

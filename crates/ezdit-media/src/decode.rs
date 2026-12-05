@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 ///
 /// Seeking is only cheap at keyframes; a two second window hides normal playback jitter while a
 /// real scrub still repositions the decoder.
-const MAX_SEQUENTIAL_GAP: f64 = 2.0;
+pub(crate) const MAX_SEQUENTIAL_GAP: f64 = 2.0;
 
 /// Upper bound on frames decoded for one playback request, so a wide gap can never stall the pump.
 const MAX_ADVANCE_FRAMES: usize = 64;
@@ -52,15 +52,12 @@ pub(crate) enum SeekMode {
 
 /// Pixel layout a decode request produces.
 ///
-/// Playback asks for RGBA so FFmpeg's SIMD `swscale` does the YUV→RGB conversion once, on the
-/// decoder thread. The export and exact-frame paths keep NV12 because the compositor uploads the
-/// planes directly and never needs an RGB copy.
+/// Every path keeps NV12 planes: `ezdit-render` uploads the two planes and converts BT.709
+/// YUV→RGB in a GPU pass, so no CPU `swscale` colour conversion runs on the preview path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FrameOutput {
     /// NV12 planes (`Y` + interleaved `UV`).
     Nv12,
-    /// Tightly packed RGBA8.
-    Rgba,
 }
 
 enum Command {
@@ -122,12 +119,12 @@ impl DecodeWorker {
         self.request(time, mode, FrameOutput::Nv12)
     }
 
-    /// Requests the playback frame at `time` as RGBA.
+    /// Requests the playback frame at `time` as NV12 planes.
     ///
-    /// Playback never re-seeks for a forward step, and the decoder scales straight to RGBA with
-    /// `swscale`, so the preview pump never runs a per-pixel conversion on the UI path. Every
-    /// frame decoded on the way to `time` is returned, so a slightly late request still fills the
-    /// cache instead of losing the frames it stepped over.
+    /// Playback never re-seeks for a forward step, so a new playhead keeps the decoder moving
+    /// forward instead of jumping back to a keyframe. Every frame decoded on the way to `time` is
+    /// returned, so a slightly late request still fills the cache instead of losing the frames it
+    /// stepped over.
     pub(crate) fn preview_frames(&self, time: f64) -> Result<Vec<DecodedFrame>, MediaError> {
         let (reply, answer) = mpsc::sync_channel(1);
         self.send(Command::Preview { time, reply })?;
@@ -227,14 +224,11 @@ struct VideoSession {
     input: ffmpeg::format::context::Input,
     decoder: ffmpeg::decoder::Video,
     scaler: Scaler,
-    /// Lazily created RGB scaler used by playback frames.
-    rgba_scaler: Scaler,
     stream_index: usize,
     time_base: f64,
     start_offset: f64,
     decoded: Video,
     converted: Video,
-    converted_rgba: Video,
     eof: bool,
     fps: f64,
     duration: f64,
@@ -283,19 +277,6 @@ impl VideoSession {
             Flags::BILINEAR,
         )
         .map_err(|error| MediaError::open(path, error))?;
-        // `swscale` converts YUV→RGB with SIMD intrinsics, which is an order of magnitude faster
-        // than a scalar Rust loop over a 1080p frame and matches the matrix it picks for the
-        // source resolution by default.
-        let rgba_scaler = Scaler::get(
-            decoder.format(),
-            decoder.width(),
-            decoder.height(),
-            Pixel::RGBA,
-            width,
-            height,
-            Flags::BILINEAR,
-        )
-        .map_err(|error| MediaError::open(path, error))?;
 
         let fps = if fps.is_finite() && fps > 0.0 {
             fps
@@ -311,13 +292,11 @@ impl VideoSession {
             input,
             decoder,
             scaler,
-            rgba_scaler,
             stream_index,
             time_base,
             start_offset,
             decoded: Video::empty(),
             converted: Video::empty(),
-            converted_rgba: Video::empty(),
             eof: false,
             fps,
             duration,
@@ -328,7 +307,7 @@ impl VideoSession {
         })
     }
 
-    /// Decodes every sequential frame through the one covering `target`, all as RGBA.
+    /// Decodes every sequential frame through the one covering `target`, all as NV12.
     ///
     /// Playback asks for a new timestamp every display frame. Without continuing forward a
     /// decoder would seek back to the previous keyframe for every request, which is what made
@@ -343,10 +322,10 @@ impl VideoSession {
             target >= position - 1e-3 && target <= position + MAX_SEQUENTIAL_GAP
         });
         if !sequential {
-            return Ok(vec![self.frame_at(target, FrameOutput::Rgba)?]);
+            return Ok(vec![self.frame_at(target, FrameOutput::Nv12)?]);
         }
         let mut frames = Vec::new();
-        while let Some(frame) = self.next_frame(FrameOutput::Rgba)? {
+        while let Some(frame) = self.next_frame(FrameOutput::Nv12)? {
             let span = crate::frame_math::FrameSpan {
                 timestamp: frame.timestamp,
                 duration: frame.duration,
@@ -511,17 +490,6 @@ impl VideoSession {
                                 self.converted.height(),
                             )
                         }
-                        FrameOutput::Rgba => {
-                            self.rgba_scaler
-                                .run(&self.decoded, &mut self.converted_rgba)
-                                .map_err(|error| MediaError::decode(timestamp, error))?;
-                            (
-                                pack_rgba(&self.converted_rgba)
-                                    .map_err(|error| MediaError::decode(timestamp, error))?,
-                                self.converted_rgba.width(),
-                                self.converted_rgba.height(),
-                            )
-                        }
                     };
                     self.position = Some(timestamp);
                     return Ok(Some(DecodedFrame {
@@ -656,43 +624,6 @@ fn pack_nv12(frame: &Video) -> Result<FramePixels, String> {
         height: height as u32,
         y,
         uv,
-    })
-}
-
-/// Copies a swscale RGBA frame (which carries stride padding) into tightly packed RGBA8.
-///
-/// When swscale already produced a packed stride this is a single `memcpy` of the whole frame;
-/// otherwise it copies one row at a time, which is still a fraction of a millisecond at 1080p.
-fn pack_rgba(frame: &Video) -> Result<FramePixels, String> {
-    let width = frame.width() as usize;
-    let height = frame.height() as usize;
-    let row_bytes = width
-        .checked_mul(4)
-        .ok_or_else(|| "the RGBA frame is too wide".to_owned())?;
-    let stride = frame.stride(0);
-    let data = frame.data(0);
-    let mut pixels = Vec::with_capacity(row_bytes * height);
-    if stride == row_bytes {
-        let needed = row_bytes * height;
-        let slice = data
-            .get(..needed)
-            .ok_or_else(|| "the RGBA plane is shorter than expected".to_owned())?;
-        pixels.extend_from_slice(slice);
-    } else {
-        for row in 0..height {
-            let start = row * stride;
-            let end = start + row_bytes;
-            let slice = data
-                .get(start..end)
-                .ok_or_else(|| "the RGBA plane is shorter than expected".to_owned())?;
-            pixels.extend_from_slice(slice);
-        }
-    }
-
-    Ok(FramePixels::Rgba8 {
-        width: width as u32,
-        height: height as u32,
-        pixels,
     })
 }
 

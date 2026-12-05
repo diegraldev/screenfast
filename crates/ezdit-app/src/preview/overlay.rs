@@ -11,11 +11,10 @@ use ezdit_core::{Point, Rect, Size, Viewport};
 use ezdit_editor::preview_gestures::{self, Camera, ResizeHandle, SelectableClip, SnapAxis};
 use ezdit_model::{BlurBlock, Clip, ClipId, CropRect, Project, Transform};
 use rune::tok::TextStyle;
-use rune::{Color, Cursor, Drag, El, Phase, SurfaceFit, el, row, text};
+use rune::{Color, Cursor, Drag, El, Phase, el, row, text};
 
 use crate::app::App;
 use crate::preview::gesture::{Gesture, GestureContext};
-use crate::preview::viewport::FitMode;
 use crate::preview::{apply_blur, apply_crop, apply_transforms};
 use crate::theme::palette;
 use crate::ui::{self, Size as UiSize, Variant};
@@ -27,13 +26,8 @@ const HANDLE_HIT: f64 = 9.0;
 
 /// Builds the preview element for the shell's centre column.
 pub fn stage(app: &App) -> El {
-    // The renderer always produces the project's exact aspect: Fit targets the composition rect
-    // and Rune letterboxes it into the stage; Fill targets the stage so it really covers (and
-    // crops). Neither path stretches the canvas.
-    let surface_fit = match app.preview.view.fit {
-        FitMode::Fit => SurfaceFit::Fit,
-        FitMode::Fill => SurfaceFit::Fill,
-    };
+    // The preview viewport is locked to the project's exact aspect. `PreviewCompositor` renders
+    // into this effect slot on Rune's own device: no second GPU, no readback.
     el().key("stage/preview")
         .grow(1.0)
         .w_full()
@@ -50,11 +44,7 @@ pub fn stage(app: &App) -> El {
                 .clip_rounded(6.0)
                 .border(1.0, palette().line_strong)
                 .shadow(18.0, 46.0, palette().scrim)
-                .child(
-                    el().w_full()
-                        .h_full()
-                        .native_surface(&app.surface, surface_fit),
-                ),
+                .child(el().w_full().h_full().effect(crate::preview::PREVIEW_MARK)),
         )
         .child(overlay(app))
         .children(toolbar(app))

@@ -2,13 +2,13 @@
 
 use crate::audio as audio_decode;
 use crate::cache::{CachedFrame, FrameCache};
-use crate::decode::{DecodeWorker, DecodedFrame, SeekMode};
+use crate::decode::{DecodeWorker, DecodedFrame, MAX_SEQUENTIAL_GAP, SeekMode};
 use crate::filmstrip_math;
 use crate::frame_math::{clamp_time, frame_covers};
 use crate::{
     AssetMetadata, AssetMetadata as Metadata, AudioBuffer, AudioDecodeOptions, Filmstrip,
-    FilmstripOptions, FrameLease, FramePixels, MediaEngineOptions, MediaError, MediaKind,
-    MediaProvider, Waveform, WaveformOptions, filmstrip, fingerprint, image_source, probe,
+    FilmstripOptions, FrameLease, MediaEngineOptions, MediaError, MediaKind, MediaProvider,
+    Waveform, WaveformOptions, filmstrip, fingerprint, image_source, probe,
 };
 use ezdit_core::AssetId;
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -42,13 +42,35 @@ pub struct MediaEngine {
 
 /// Coalescing mailbox between the preview thread and one asset's playback decoder.
 ///
-/// The preview asks for the frame at the playhead and keeps drawing immediately; the pump decodes
-/// that frame plus a short look-ahead window on its own thread. While a decode is running further
-/// requests overwrite the slot, so a fast playhead never queues a backlog of exact seeks.
+/// The preview reports the playhead on every display frame and keeps drawing immediately; the
+/// pump maintains a forward **horizon** (`playhead + lead_secs`) and decodes toward it on its own
+/// thread. A new playhead only raises the horizon, so decode progress is never thrown away and a
+/// slightly late pump still catches up instead of restarting from a keyframe.
 struct PreviewPump {
-    target: Mutex<Option<f64>>,
+    /// Highest requested horizon, in source seconds.
+    horizon: Mutex<Option<f64>>,
+    /// A request arrived and the pump has not picked it up yet.
+    pending: Mutex<bool>,
     wake: Condvar,
     stopped: AtomicBool,
+    /// How far ahead of the playhead to decode.
+    lead_secs: f64,
+}
+
+/// A backward playhead jump larger than this resets the horizon; smaller jitter keeps it.
+const HORIZON_RESET_BACK: f64 = 0.75;
+
+/// Raises a forward decode horizon without moving it backwards for normal playback ticks.
+///
+/// A real backwards scrub (more than [`HORIZON_RESET_BACK`] behind) lowers it so the decoder
+/// follows the new playhead.
+fn raised_horizon(current: Option<f64>, playhead: f64, lead_secs: f64) -> f64 {
+    let requested = playhead + lead_secs;
+    match current {
+        Some(existing) if requested < existing - HORIZON_RESET_BACK => requested,
+        Some(existing) => existing.max(requested),
+        None => requested,
+    }
 }
 
 impl PreviewPump {
@@ -59,60 +81,70 @@ impl PreviewPump {
         fps: f64,
         look_ahead: usize,
     ) -> Arc<Self> {
+        let frame_step = 1.0 / fps.max(1.0);
+        let lead_secs = frame_step * look_ahead.max(6) as f64;
         let pump = Arc::new(Self {
-            target: Mutex::new(None),
+            horizon: Mutex::new(None),
+            pending: Mutex::new(false),
             wake: Condvar::new(),
             stopped: AtomicBool::new(false),
+            lead_secs,
         });
         let shared = Arc::clone(&pump);
         let thread_asset = asset.clone();
         let spawned = thread::Builder::new()
             .name(format!("ezdit-preview-{}", asset.as_str()))
             .spawn(move || {
-                let frame_step = 1.0 / fps.max(1.0);
-                while let Some(start) = shared.wait_for_request() {
-                    // Decode the playhead and a short look-ahead window one frame at a time, so a
-                    // newer playhead can cut the window short instead of waiting for a whole
-                    // batch to finish. Frames already in the cache are skipped.
-                    let mut time = start;
-                    let mut steps = 0_usize;
+                let mut next_time: Option<f64> = None;
+                while let Some(first) = shared.wait_for_request() {
+                    let mut horizon = first;
                     loop {
                         if shared.stopped.load(Ordering::Relaxed) {
                             return;
                         }
-                        if cache.lock().find(&thread_asset, time).is_some() {
-                            // This instant is already cached; move one source frame ahead.
-                            time += frame_step;
-                        } else {
-                            let decoded = match worker.preview_frames(time) {
-                                Ok(frames) => frames,
-                                Err(error) => {
-                                    tracing::debug!(
-                                        asset = %thread_asset.as_str(),
-                                        error = %error,
-                                        "preview frame decode failed"
-                                    );
-                                    break;
-                                }
-                            };
-                            let mut next = time;
-                            for frame in decoded {
-                                next = frame.timestamp + frame.duration.max(frame_step);
-                                insert_preview_frame(&cache, &thread_asset, frame);
-                            }
-                            // Always make progress, even for a zero-duration frame.
-                            time = if next > time { next } else { time + frame_step };
+                        // A newer playhead may have raised the horizon while we decoded.
+                        horizon = shared.current_horizon().max(horizon);
+                        let desired = (horizon - shared.lead_secs).max(0.0);
+                        // Reset only for a real scrub backwards or a far forward jump; normal
+                        // playback ticks move the start by one display frame.
+                        let reset = next_time.is_none_or(|time| {
+                            desired < time - HORIZON_RESET_BACK
+                                || desired > time + MAX_SEQUENTIAL_GAP
+                        });
+                        if reset {
+                            next_time = Some(desired);
                         }
-                        steps += 1;
-                        if steps > look_ahead {
+                        let mut time = next_time.unwrap_or(desired);
+                        if time >= horizon {
                             break;
                         }
-                        if let Some(next) = shared.take_pending() {
-                            // The playhead moved; drop the rest of this window and serve the new
-                            // target. What we already decoded stays cached.
-                            time = next;
-                            steps = 0;
+                        if cache.lock().find(&thread_asset, time).is_some() {
+                            // Already cached; move one source frame ahead without decoding.
+                            time += frame_step;
+                            next_time = Some(time);
+                            continue;
                         }
+                        let decoded = match worker.preview_frames(time) {
+                            Ok(frames) => frames,
+                            Err(error) => {
+                                tracing::debug!(
+                                    asset = %thread_asset.as_str(),
+                                    error = %error,
+                                    "preview frame decode failed"
+                                );
+                                break;
+                            }
+                        };
+                        if decoded.is_empty() {
+                            break;
+                        }
+                        let mut next = time;
+                        for frame in decoded {
+                            next = frame.timestamp + frame.duration.max(frame_step);
+                            insert_preview_frame(&cache, &thread_asset, frame);
+                        }
+                        // Always make progress, even for a zero-duration frame.
+                        next_time = Some(if next > time { next } else { time + frame_step });
                     }
                 }
             });
@@ -123,28 +155,32 @@ impl PreviewPump {
         pump
     }
 
-    fn request(&self, time: f64) {
+    fn request(&self, playhead: f64) {
         if self.stopped.load(Ordering::Relaxed) {
             return;
         }
-        *self.target.lock() = Some(time);
+        let mut current = self.horizon.lock();
+        *current = Some(raised_horizon(*current, playhead, self.lead_secs));
+        drop(current);
+        *self.pending.lock() = true;
         self.wake.notify_one();
     }
 
+    fn current_horizon(&self) -> f64 {
+        (*self.horizon.lock()).unwrap_or(f64::NEG_INFINITY)
+    }
+
     fn wait_for_request(&self) -> Option<f64> {
-        let mut target = self.target.lock();
-        while target.is_none() && !self.stopped.load(Ordering::Relaxed) {
-            self.wake.wait(&mut target);
+        let mut pending = self.pending.lock();
+        while !*pending && !self.stopped.load(Ordering::Relaxed) {
+            self.wake.wait(&mut pending);
         }
         if self.stopped.load(Ordering::Relaxed) {
             return None;
         }
-        target.take()
-    }
-
-    /// Takes a playhead request that arrived while the pump was decoding ahead.
-    fn take_pending(&self) -> Option<f64> {
-        self.target.lock().take()
+        *pending = false;
+        drop(pending);
+        Some(self.current_horizon())
     }
 
     fn stop(&self) {
@@ -155,13 +191,9 @@ impl PreviewPump {
 
 /// Caches a decoded playback frame for the preview.
 ///
-/// Playback decodes straight to RGBA, so the common case is a move with no conversion. A frame
-/// that still arrives as YUV is converted here, on the pump thread, never on the UI thread.
+/// Playback keeps NV12 planes all the way to `ezdit-render`, which samples them directly and
+/// converts BT.709 YUV→RGB on the GPU. No CPU colour conversion runs on either thread.
 fn insert_preview_frame(cache: &Mutex<FrameCache>, asset: &AssetId, decoded: DecodedFrame) {
-    let pixels = match decoded.pixels {
-        FramePixels::Rgba8 { .. } => decoded.pixels,
-        other => other.to_rgba8(&decoded.color),
-    };
     let frame = CachedFrame::new(
         asset.clone(),
         decoded.timestamp,
@@ -169,7 +201,7 @@ fn insert_preview_frame(cache: &Mutex<FrameCache>, asset: &AssetId, decoded: Dec
         decoded.width,
         decoded.height,
         false,
-        pixels,
+        decoded.pixels,
         decoded.color,
     );
     if cache.lock().insert(frame).is_none() {
@@ -339,27 +371,10 @@ impl MediaEngine {
             });
         }
         let target = clamp_time(source_time, entry.metadata.duration);
-        let cached = self.cache.lock().find(asset, target);
-        if let Some(frame) = cached {
-            if matches!(frame.pixels.as_ref(), FramePixels::Rgba8 { .. }) {
-                return Ok(Some(self.lease_of(frame, target)));
-            }
-            // A decoding path outside preview cached YUV planes. Convert once and keep the RGBA
-            // copy in the cache so subsequent preview frames never pay for it on the UI thread.
-            let pixels = frame.pixels.to_rgba8(&frame.color);
-            let replacement = CachedFrame::new(
-                asset.clone(),
-                frame.timestamp,
-                frame.duration,
-                frame.width,
-                frame.height,
-                false,
-                pixels,
-                frame.color,
-            );
-            if let Some(converted) = self.cache.lock().insert(replacement) {
-                return Ok(Some(self.lease_of(converted, target)));
-            }
+        if let Some(frame) = self.cache.lock().find(asset, target) {
+            // Decoded preview frames stay NV12; `ezdit-render` uploads the planes and converts
+            // BT.709 YUV→RGB on the GPU. Never convert on the UI thread.
+            return Ok(Some(self.lease_of(frame, target)));
         }
 
         let pump = self.preview_pump(asset, &entry)?;
@@ -681,5 +696,57 @@ impl std::fmt::Debug for MediaEngine {
             .field("cache_dir", &self.cache_dir)
             .field("assets", &self.assets.read().len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FramePixels;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn horizon_rises_with_playback_and_resets_on_a_scrub() {
+        let lead = 0.133;
+        let first = raised_horizon(None, 1.0, lead);
+        assert!((first - 1.133).abs() < 1e-9);
+        let second = raised_horizon(Some(first), 1.02, lead);
+        assert!(second > first, "a forward tick raises the horizon");
+        let scrubbed = raised_horizon(Some(second), 0.0, lead);
+        assert!(scrubbed < second - 0.5, "a backwards scrub resets it");
+    }
+
+    #[test]
+    fn preview_playback_decodes_nv12_ahead_of_the_playhead() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/test-media/video.mp4");
+        let engine = MediaEngine::new(MediaEngineOptions {
+            max_frame_bytes: 32 * 1024 * 1024,
+            max_frame_entries: 32,
+            look_ahead_frames: 8,
+        });
+        let (id, _) = engine.import(&path).expect("fixture imports");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match engine.preview_frame(&id, 0.1) {
+                Ok(Some(lease)) => {
+                    assert!(
+                        matches!(lease.pixels.as_ref(), FramePixels::Nv12 { .. }),
+                        "preview keeps NV12 planes for the GPU converter"
+                    );
+                    break;
+                }
+                _ => {
+                    assert!(Instant::now() < deadline, "no preview frame was decoded");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        // Advancing the playhead raises the horizon; the pump caches frames ahead of it.
+        for step in 0..20 {
+            let _ = engine.preview_frame(&id, 0.1 + f64::from(step) * 0.02);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let (frames, _) = engine.frame_stats();
+        assert!(frames >= 2, "the forward horizon cached {frames} frame(s)");
     }
 }
