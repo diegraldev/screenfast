@@ -1,9 +1,11 @@
 //! The floating recording HUD.
 //!
-//! Windows and macOS get a transparent, borderless, always-on-top window excluded from screen
-//! capture (`WDA_EXCLUDEFROMCAPTURE` / `NSWindowSharingNone` through Rune's portable window
-//! options). Linux compositors own window placement and have no portable exclusion, so the same
-//! HUD collapses to a compact dot whose screen rect is recorded for masking in the edit.
+//! The HUD is a real Rune overlay, not a second toplevel: on Wayland it becomes a
+//! `wlr-layer-shell` surface anchored to the bottom-right edge of the output, which Niri, Sway,
+//! Hyprland and other wlroots compositors float above tiled windows instead of tiling it. On
+//! Windows and macOS the same overlay maps to a non-activating panel excluded from screen capture.
+//! Linux compositors have no portable exclusion, so the overlay's screen rect is recorded for
+//! masking in the edit.
 //!
 //! The HUD is a view over [`HudState`]; the shell owns the capture session and applies
 //! [`HudMsg`]s.
@@ -17,13 +19,14 @@ use ezdit_capture::{
 };
 use rune::tok::TextStyle;
 use rune::{
-    AppSpec, ConfiguredWindowOptions, Cx, Display, El, MacWindowOptions, Spring, Waker,
-    WindowHandle, WindowOptions, WindowSpec, WindowsWindowOptions, col, el, row, text,
+    Align, ConfiguredOverlay, Cx, DisplayTarget, El, ExclusiveZone, KeyPolicy, OverlayHandle,
+    OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Spring,
+    Waker, WaylandLayer, col, el, row, text,
 };
 
 use crate::icons;
 use crate::recorder::glyphs;
-use crate::recorder::state::{HudMode, Platform};
+use crate::recorder::state::HudMode;
 use crate::theme::palette;
 use crate::ui::{self, Size};
 
@@ -138,47 +141,6 @@ impl HudMsg {
             Self::ToggleCollapsed => recorder.hud_collapsed = !recorder.hud_collapsed,
             Self::OpenEditor => {}
         }
-    }
-}
-
-/// Builds the HUD window options: transparent, borderless, topmost and capture-excluded where
-/// the platform can promise it.
-///
-/// `visible` is `false` for the launch-time window so the HUD only appears once a take starts.
-#[must_use]
-pub fn window_options(
-    platform: Platform,
-    hud: &HudState,
-    visible: bool,
-    position: Option<(i32, i32)>,
-) -> ConfiguredWindowOptions {
-    let (width, height) = hud.window_size();
-    let base = WindowOptions {
-        transparent: true,
-        borderless: true,
-        always_on_top: true,
-        resizable: false,
-        visible,
-        position,
-        physical_size: Some((width, height)),
-        min_size: Some((0.0, 0.0)),
-        ..WindowOptions::default()
-    };
-    match platform {
-        Platform::Windows => base.windows(
-            WindowsWindowOptions::default()
-                .exclude_from_capture(true)
-                .tool_window(true)
-                .no_activate(true)
-                .undecorated_shadow(true),
-        ),
-        Platform::MacOs => base.macos(
-            MacWindowOptions::default()
-                .exclude_from_capture(true)
-                .level(3)
-                .shadow(true),
-        ),
-        Platform::LinuxX11 | Platform::LinuxWayland => base.into(),
     }
 }
 
@@ -364,27 +326,25 @@ pub fn placement_note() -> El {
         )
 }
 
-/// State shared between the editor window and the real floating HUD window.
+/// State shared between the editor window and the floating HUD overlay.
 ///
 /// The editor writes [`state`](Self::state) and [`active`](Self::active) when recorder snapshots
-/// arrive; the HUD window renders them and posts [`HudMsg`]s back through
-/// [`to_app`](Self::to_app). Each side holds the other's [`Waker`] so a press in the HUD wakes
-/// the editor and a phase change wakes the HUD.
+/// arrive; the overlay renders them and posts [`HudMsg`]s back through
+/// [`to_app`](Self::to_app). The editor holds the overlay through [`overlay`](Self::overlay) so a
+/// phase change shows, hides or resizes the real surface, and a press in the HUD wakes the editor.
 pub struct HudBridge {
     /// What the HUD renders.
     pub state: HudState,
     /// Recording or paused; the HUD is visible only while this is `true`.
     pub active: bool,
-    /// Physical size last applied to the native window.
+    /// Physical size last applied to the native surface.
     pub size: (u32, u32),
-    /// Messages from the HUD window to the editor.
+    /// Messages from the HUD overlay to the editor.
     pub to_app: Sender<HudMsg>,
-    /// Native handle captured in `on_created`.
-    pub window: Option<WindowHandle>,
+    /// The live overlay, attached after `App::overlay` returns the handle.
+    pub overlay: Option<OverlayHandle<HudWindow>>,
     /// Wakes the editor window's `poll`.
     pub main_wake: Option<Waker>,
-    /// Wakes the HUD window so it repaints from the new state.
-    pub hud_wake: Option<Waker>,
 }
 
 impl HudBridge {
@@ -396,9 +356,8 @@ impl HudBridge {
             active: false,
             size: (HUD_WIDTH as u32, HUD_HEIGHT as u32),
             to_app,
-            window: None,
+            overlay: None,
             main_wake: None,
-            hud_wake: None,
         }
     }
 
@@ -436,11 +395,7 @@ impl HudWindow {
     }
 }
 
-fn hud_init() -> HudWindow {
-    HudWindow::new(Arc::new(Mutex::new(HudBridge::offline())))
-}
-
-/// The HUD window's tree: a pure view over the shared bridge.
+/// The HUD overlay's tree: a pure view over the shared bridge.
 pub fn window_view(window: &HudWindow, _cx: &mut Cx<HudWindow>) -> El {
     let state = window
         .bridge
@@ -463,59 +418,31 @@ pub fn window_view(window: &HudWindow, _cx: &mut Cx<HudWindow>) -> El {
     el().w_full().h_full().child(view(&state, on))
 }
 
-/// Registers the HUD window's waker so the editor can wake it after publishing state.
-pub fn window_setup(window: &mut HudWindow, wake: Waker) {
-    if let Ok(mut bridge) = window.bridge.lock() {
-        bridge.hud_wake = Some(wake);
-    }
-}
-
-/// Builds the real floating HUD window spec: hidden at launch, shown while recording.
+/// Builds the real floating HUD overlay: hidden at launch, shown while recording.
+///
+/// On Wayland the overlay is a `wlr-layer-shell` surface in the Overlay layer, anchored to the
+/// bottom-right of the primary output with no exclusive zone, so wlroots compositors float it
+/// above tiled windows. Clicking it takes the pointer; keyboard interactivity is on demand.
 #[must_use]
-pub fn window_spec(bridge: Arc<Mutex<HudBridge>>, displays: &[Display]) -> WindowSpec<HudWindow> {
-    let platform = Platform::current();
-    let state = bridge
-        .lock()
-        .map(|lock| lock.state)
-        .unwrap_or_else(|_| idle_hud_state());
-    let display = displays
-        .iter()
-        .find(|display| display.primary)
-        .or_else(|| displays.first());
-    let position = display.map(|display| {
-        let ((x, y), (width, height)) = display.work_area();
-        position(
-            (
-                (f64::from(x), f64::from(y)),
-                (f64::from(width), f64::from(height)),
-            ),
-            state.window_size(),
-            24.0,
-        )
-    });
-    let options = window_options(platform, &state, false, position);
-    let window_bridge = Arc::clone(&bridge);
-    WindowSpec::new(
-        "hud",
-        AppSpec {
-            fonts: crate::fonts::FONTS,
-            families: crate::fonts::FAMILIES,
-            setup: Some(window_setup),
-            ..AppSpec::new(
-                "Recording HUD",
-                (HUD_WIDTH as f32, HUD_HEIGHT as f32),
-                hud_init,
-                window_view,
-            )
-        },
-    )
-    .state(HudWindow::new(Arc::clone(&bridge)))
-    .configured_options(options)
-    .on_created(move |handle| {
-        if let Ok(mut bridge) = window_bridge.lock() {
-            bridge.window = Some(handle);
-        }
-    })
+pub fn overlay_spec() -> ConfiguredOverlay<HudWindow> {
+    OverlaySpec::new("hud", (HUD_WIDTH as f32, HUD_HEIGHT as f32), window_view)
+        .options(OverlayOptions {
+            placement: Some(OverlayPlacement::Edge {
+                edge: ScreenEdge::Bottom,
+                margin: 24.0,
+                align: Align::End,
+                inset: 24.0,
+            }),
+            display: DisplayTarget::Primary,
+            level: OverlayLevel::AboveOverlays,
+            exclude_from_capture: true,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            inhibit_idle: true,
+            ..OverlayOptions::default()
+        })
+        .wayland_layer(WaylandLayer::Overlay)
+        .exclusive_zone(ExclusiveZone::None)
 }
 
 #[cfg(test)]
@@ -598,18 +525,14 @@ mod tests {
     }
 
     #[test]
-    fn window_options_exclude_capture_only_where_promised() {
+    fn expanded_hud_is_a_compact_capture_excluded_pill() {
         let floating = hud(RecorderPhase::Recording, false, HudMode::Floating);
-        let windows = window_options(Platform::Windows, &floating, false, None);
-        let mac = window_options(Platform::MacOs, &floating, false, None);
-        let linux = window_options(Platform::LinuxWayland, &floating, false, None);
-        // Construction is the contract: the native exclusions are applied inside Rune.
-        let _ = (windows, mac, linux);
         assert_eq!(
             floating.window_size(),
             (HUD_WIDTH as u32, HUD_HEIGHT as u32)
         );
         assert!(floating.capture_excluded());
+        assert!(!floating.is_dot());
     }
 
     #[test]

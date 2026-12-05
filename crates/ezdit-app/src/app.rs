@@ -1406,23 +1406,25 @@ impl App {
         let size = hud.window_size();
         bridge.state = hud;
         bridge.active = active;
-        if let Some(window) = bridge.window.clone() {
+        if let Some(overlay) = bridge.overlay.clone() {
             if active {
                 if became_active || bridge.size != size {
-                    window.resize_instant((size.0 as f32, size.1 as f32));
+                    overlay.resize((size.0 as f32, size.1 as f32));
                     bridge.size = size;
                 }
                 if became_active {
-                    window.set_visible(true);
+                    overlay.show();
                 }
             } else if became_idle {
-                window.set_visible(false);
+                overlay.hide();
+            }
+            if state_changed || became_active || became_idle {
+                // The overlay's view reads `bridge.state`; asking for a frame repaints the clock
+                // and controls without a second window to keep in sync.
+                overlay.update(|_, _| {});
             }
         }
         if state_changed || became_active || became_idle {
-            if let Some(wake) = bridge.hud_wake.as_ref() {
-                wake();
-            }
             changed = true;
         }
         changed
@@ -2817,21 +2819,30 @@ pub fn spec() -> AppSpec<App> {
     }
 }
 
-/// Runs the desktop app with the editor and the real floating HUD as two native windows.
+/// Runs the desktop app with the editor and the real floating HUD as a native overlay.
 ///
-/// The HUD starts hidden (`visible: false`) and is shown only while a take is recording or
-/// paused; its buttons reach this window through [`recorder::hud::HudBridge`].
+/// The HUD starts hidden and is shown only while a take is recording or paused. On Wayland it is
+/// a `wlr-layer-shell` overlay that compositors such as Niri float above tiled windows instead of
+/// tiling it; on Windows and macOS it maps to a non-activating, capture-excluded panel. Its
+/// buttons reach this window through [`recorder::hud::HudBridge`].
 pub fn run() {
     let (hud_tx, hud_rx) = channel();
     let bridge = Arc::new(Mutex::new(recorder::hud::HudBridge::new(hud_tx)));
-    rune::run_windows(move |displays| {
-        let mut app = App::new();
-        app.hud_bridge = Some(Arc::clone(&bridge));
-        app.hud_messages = Some(hud_rx);
-        let main = rune::WindowSpec::new("main", spec()).state(app);
-        let hud = recorder::hud::window_spec(Arc::clone(&bridge), displays);
-        vec![main.boxed(), hud.boxed()]
+    let state_bridge = Arc::clone(&bridge);
+    let mut app = rune::App::new(spec()).init(move || {
+        let mut state = App::new();
+        state.hud_bridge = Some(state_bridge);
+        state.hud_messages = Some(hud_rx);
+        state
     });
+    let overlay = app.overlay(
+        recorder::hud::overlay_spec(),
+        recorder::hud::HudWindow::new(Arc::clone(&bridge)),
+    );
+    if let Ok(mut bridge) = bridge.lock() {
+        bridge.overlay = Some(overlay);
+    }
+    app.run();
 }
 
 /// Cold-start timestamp, so the smoke test can assert the budget.

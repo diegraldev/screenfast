@@ -1,9 +1,9 @@
 //! The Linux [`CaptureBackend`]: portal ScreenCast, PipeWire video, system audio and webcam.
 //!
 //! Screen capture goes through `xdg-desktop-portal` because Wayland has no other way to see
-//! monitors or windows; the portal's own dialog is the picker. Audio reuses the shared cpal
-//! microphone path with the default sink's `.monitor` source, which is what PulseAudio and
-//! PipeWire expose as "system audio". The webcam runs through nokhwa.
+//! monitors or windows; the portal's own dialog is the picker. System audio reads the default
+//! sink's monitor through `parec`/`pw-record`, so PipeWire and PulseAudio follow the active
+//! output (Bluetooth, HDMI, USB) automatically. The webcam runs through nokhwa.
 //!
 //! # Clock
 //!
@@ -12,18 +12,17 @@
 //! default is a fresh [`SystemClock`], which is only safe when the backend is constructed next to
 //! the session.
 
-use crate::devices::{CpalMicCapture, preferred_system_audio};
 use crate::platform::linux::cursor::CursorTelemetry;
 use crate::platform::linux::pipewire_capture::{CaptureControl, CaptureOptions};
 use crate::platform::linux::portal::PortalSource;
+use crate::platform::linux::system_audio::SystemAudioCapture;
 use crate::platform::linux::webcam::WebcamCapture;
 use crate::{
     AudioCapture, AudioSink, CaptureBackend, CaptureError, CaptureRequest, CaptureSurface,
-    CaptureSurfaceInfo, Clock, FrameSink, SystemClock, list_devices,
+    CaptureSurfaceInfo, Clock, FrameSink, SystemClock,
 };
-use std::process::Command;
 use std::sync::{Arc, Mutex};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 /// Screen, system audio and webcam capture on Linux.
 pub struct LinuxCaptureBackend {
@@ -36,7 +35,7 @@ pub struct LinuxCaptureBackend {
     /// It stays empty (frames dropped) during `Preparing` and the countdown, then receives the
     /// session's real sink when recording starts.
     screen_sink: Option<Arc<Mutex<FrameSink>>>,
-    audio: Option<CpalMicCapture>,
+    audio: Option<SystemAudioCapture>,
     /// Loopback input requested for the current take; `None` means auto-select.
     system_audio_device: Option<String>,
     webcam: WebcamCapture,
@@ -189,9 +188,11 @@ impl CaptureBackend for LinuxCaptureBackend {
         if self.audio.is_some() {
             return Ok(());
         }
-        let mut capture = system_audio_capture(self.system_audio_device.as_deref())?;
+        let mut capture =
+            SystemAudioCapture::open(self.system_audio_device.as_deref(), Arc::clone(&self.clock))?;
         capture.start(sink)?;
         self.audio = Some(capture);
+        info!("system audio capture started");
         Ok(())
     }
 
@@ -226,44 +227,6 @@ fn portal_source(surface_id: Option<&str>) -> PortalSource {
         Some("portal:monitor") => PortalSource::Monitor,
         _ => PortalSource::Any,
     }
-}
-
-/// Builds a cpal capture for the default sink's monitor source.
-///
-/// PipeWire and PulseAudio both expose desktop audio as the monitor of the current sink. The
-/// catalog usually lists it, so this only falls back to the explicit request when the user picked
-/// another loopback. If no monitor is present the take keeps recording video and the session
-/// surfaces one actionable warning instead of failing.
-fn system_audio_capture(requested: Option<&str>) -> Result<CpalMicCapture, CaptureError> {
-    let catalog = list_devices();
-    let default_sink = default_sink_name();
-    let Some(monitor) = preferred_system_audio(&catalog, requested, default_sink.as_deref()) else {
-        return Err(CaptureError::Start {
-            message: "no system-audio monitor was found; create one with \
-                      `pactl load-module module-remap-source master=\"$(pactl get-default-sink).monitor\" \
-                      source_name=ezdit_system`, then pick it under System audio source."
-                .to_owned(),
-        });
-    };
-    debug!(
-        device = %monitor.id,
-        label = %monitor.label,
-        "system audio monitor selected"
-    );
-    Ok(CpalMicCapture::new(Some(monitor.id)))
-}
-
-/// The current PulseAudio/PipeWire default sink name, when `pactl` is available.
-fn default_sink_name() -> Option<String> {
-    let output = Command::new("pactl")
-        .args(["get-default-sink"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!name.is_empty()).then_some(name)
 }
 
 #[cfg(test)]
