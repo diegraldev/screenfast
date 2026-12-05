@@ -756,16 +756,23 @@ impl Recorder {
         Self::new(RecorderPreferences::load(store), platform)
     }
 
-    /// Whether a take is counting down or recording.
+    /// Whether a take is preparing, counting down or recording.
     #[must_use]
     pub fn is_active(&self) -> bool {
         matches!(
             self.phase,
-            RecorderPhase::Countdown
+            RecorderPhase::Preparing
+                | RecorderPhase::Countdown
                 | RecorderPhase::Recording
                 | RecorderPhase::Paused
                 | RecorderPhase::Stopping
         )
+    }
+
+    /// Whether the session is opening the OS picker and capture stream.
+    #[must_use]
+    pub fn is_preparing(&self) -> bool {
+        self.phase == RecorderPhase::Preparing
     }
 
     /// Whether the countdown overlay is showing.

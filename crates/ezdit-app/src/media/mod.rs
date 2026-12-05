@@ -12,6 +12,7 @@ pub mod panel;
 pub mod picker;
 pub mod preview;
 pub mod recording_import;
+pub(crate) mod thumbs;
 
 pub use demo::{DemoMedia, demo_assets};
 pub use library::{
@@ -31,10 +32,11 @@ pub use recording_import::{
 mod tests {
     use super::*;
     use ezdit_model::{AssetId, MediaKind};
-    use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime};
+    use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, el, row};
 
     struct Panel {
         media: MediaLibrary,
+        inserted: Vec<AssetId>,
     }
 
     impl MediaHost for Panel {
@@ -49,15 +51,28 @@ mod tests {
         fn close_relink(&mut self) {
             self.media.close_relink();
         }
+
+        fn insert_selected_media(&mut self) {
+            if let Some(id) = self.media.selected.clone() {
+                self.inserted.push(id);
+            }
+        }
     }
 
     fn view(state: &Panel, _cx: &mut Cx<Panel>) -> El {
-        panel::view(state)
+        // Mirror the shell: the panel is a fixed-width column with the stage beside it, so a
+        // drop past its edge leaves the panel even when the runtime is narrower than the app.
+        row()
+            .w_full()
+            .h_full()
+            .child(panel::view(state))
+            .child(el().grow(1.0))
     }
 
     fn runtime() -> Runtime<Panel> {
         let mut state = Panel {
             media: MediaLibrary::demo(demo_assets()),
+            inserted: Vec::new(),
         };
         state.media.select(Some(AssetId::from("video-1")));
         let mut rt = Runtime::new(state, view, (280.0, 720.0), Env::new(true, 1.0));
@@ -160,6 +175,75 @@ mod tests {
     }
 
     #[test]
+    fn the_bottom_insert_and_delete_bar_is_gone() {
+        let rt = runtime();
+        // The selected strip remains as metadata, but it carries no actions any more.
+        assert!(rt.find("media/selected").is_some());
+        let a11y = format!("{:?}", rt.accessibility_json());
+        assert!(
+            !a11y.contains("Insert"),
+            "the footer Insert control was removed"
+        );
+        assert!(
+            !a11y.contains("Remove Screen 2026-12-04"),
+            "the footer Delete control was removed"
+        );
+    }
+
+    #[test]
+    fn hovering_a_card_reveals_a_delete_icon_that_removes_it() {
+        let mut rt = runtime();
+        let (x, y) = rt.find("media/asset/audio-1").expect("audio card");
+        rt.pointer_move(x, y);
+        rt.frame(0.05);
+        assert!(rt.state.media.is_hovered(&AssetId::from("audio-1")));
+        assert!(
+            rt.find("media/delete/audio-1").is_some(),
+            "hovering shows the card's delete button"
+        );
+
+        tap(&mut rt, "media/delete/audio-1");
+        rt.frame(0.1);
+        assert!(
+            !rt.state
+                .media
+                .assets
+                .iter()
+                .any(|asset| asset.id == AssetId::from("audio-1")),
+            "the hover delete removes that one asset"
+        );
+        assert!(rt.find("media/asset/audio-1").is_none());
+    }
+
+    #[test]
+    fn dragging_a_card_past_the_panel_inserts_it() {
+        let mut rt = runtime();
+        let (x, y) = rt.find("media/asset/video-1").expect("video card");
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 30.0, y + 6.0);
+        let drop_x = crate::theme::metrics::MEDIA_W + 20.0;
+        let drop_y = y + 24.0;
+        rt.pointer_move(drop_x, drop_y);
+        rt.pointer_up(drop_x, drop_y);
+        rt.frame(0.05);
+        assert_eq!(
+            rt.state.inserted,
+            vec![AssetId::from("video-1")],
+            "dropping past the panel inserts the dragged asset"
+        );
+    }
+
+    #[test]
+    fn double_clicking_a_card_inserts_it() {
+        let mut rt = runtime();
+        tap(&mut rt, "media/asset/audio-1");
+        rt.frame(0.05);
+        tap(&mut rt, "media/asset/audio-1");
+        rt.frame(0.1);
+        assert_eq!(rt.state.inserted, vec![AssetId::from("audio-1")]);
+    }
+
+    #[test]
     fn import_adds_supported_files_and_drops_the_rest() {
         let mut rt = runtime();
         rt.update(|s, _| {
@@ -204,6 +288,7 @@ mod tests {
     fn empty_library_shows_the_drop_zone() {
         let mut state = Panel {
             media: MediaLibrary::demo(Vec::new()),
+            inserted: Vec::new(),
         };
         state.media.status = LibraryStatus::Empty;
         let mut rt = Runtime::new(state, view, (280.0, 720.0), Env::new(true, 1.0));

@@ -1,9 +1,9 @@
-//! The editor shell: header, media panel, stage, inspector, timeline and status bar.
+//! The editor shell: header, media panel, stage, inspector and timeline.
 //!
-//! Layout follows the PWA (48 pt header, 40 pt collapsed rails, 24 pt status bar) but panels
-//! collapse on Rune springs rather than CSS transitions. The media bin, preview stage,
-//! inspector and timeline are the real modules mounted here; this file owns the frame
-//! around them (header controls, rails, splitters, transport bar and status).
+//! Layout follows the PWA (48 pt header, 40 pt collapsed rails) but panels collapse on Rune
+//! springs rather than CSS transitions. The media bin, preview stage, inspector and timeline are
+//! the real modules mounted here; this file owns the frame around them (header controls, rails,
+//! splitters and transport bar). There is deliberately no bottom status bar.
 
 use rune::tok::TextStyle;
 use rune::{El, Side, col, el, icon, row, text};
@@ -458,68 +458,6 @@ pub fn duration_label(seconds: f64) -> String {
     } else {
         format!("{m}:{s:02}")
     }
-}
-
-/// The 24 pt status bar.
-pub fn status(app: &App) -> El {
-    let p = palette();
-    let project = app.store.project();
-    let clips = project.clips().count();
-    let duration = project.duration();
-    row()
-        .key("statusbar")
-        .h(metrics::STATUS_H)
-        .px(12.0)
-        .gap(12.0)
-        .items_center()
-        .fill(p.panel)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
-        .child(
-            text(format!(
-                "Local · {clips} clip{}",
-                if clips == 1 { "" } else { "s" }
-            ))
-            .font(TextStyle::new(10.0, 440.0))
-            .color(p.faint),
-        )
-        .child(
-            row()
-                .key("save-status")
-                .gap(4.0)
-                .items_center()
-                .child(icon(&icons::Check, 11.0).color(p.success))
-                .child(
-                    text(app.save_label.clone())
-                        .font(TextStyle::new(10.0, 440.0))
-                        .color(p.faint),
-                ),
-        )
-        .child(el().grow(1.0))
-        .child(
-            text(timecode(duration, project.canvas.fps))
-                .font(TextStyle::new(10.0, 460.0).mono())
-                .color(p.muted),
-        )
-        .child(
-            row()
-                .key("shortcuts-hint")
-                .role("button")
-                .label("Keyboard shortcuts")
-                .focusable(true)
-                .h(18.0)
-                .px(4.0)
-                .gap(4.0)
-                .radius(4.0)
-                .items_center()
-                .hover_fill(p.raised)
-                .on_press(|s: &mut App| s.open_cheatsheet())
-                .child(ui::kbd("?"))
-                .child(
-                    text("Shortcuts")
-                        .font(TextStyle::new(10.0, 440.0))
-                        .color(p.faint),
-                ),
-        )
 }
 
 /// The dev performance overlay (F12).

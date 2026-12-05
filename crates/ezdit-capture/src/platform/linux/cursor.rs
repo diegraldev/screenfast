@@ -91,6 +91,14 @@ impl CursorTelemetry {
         }
     }
 
+    /// Clears samples collected before recording began, keeping the negotiated mode.
+    pub(crate) fn begin_take(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.samples.clear();
+            state.last = None;
+        }
+    }
+
     /// Records the negotiated mode.
     pub(crate) fn set_mode(&self, mode: CursorMetadataMode) {
         if let Ok(mut state) = self.state.lock() {

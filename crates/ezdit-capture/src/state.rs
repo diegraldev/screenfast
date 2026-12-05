@@ -9,25 +9,19 @@ use std::sync::{Arc, Mutex};
 
 /// Allowed transitions. A phase is always allowed to transition to itself, mirroring the
 /// TypeScript reference so that redundant HUD actions are harmless.
-const TRANSITIONS: [&[RecorderPhase]; 7] = [
-    &[RecorderPhase::Countdown, RecorderPhase::Cancelled],
-    &[RecorderPhase::Recording, RecorderPhase::Cancelled],
-    &[RecorderPhase::Paused, RecorderPhase::Stopping],
-    &[RecorderPhase::Recording, RecorderPhase::Stopping],
-    &[RecorderPhase::Stopped, RecorderPhase::Cancelled],
-    &[],
-    &[],
-];
-
+///
+/// `Preparing` sits between `Idle` and `Countdown`: the session opens the OS screen-share picker
+/// and its capture stream before the countdown starts, so the countdown never freezes behind a
+/// system dialog.
 fn allowed(from: RecorderPhase) -> &'static [RecorderPhase] {
     match from {
-        RecorderPhase::Idle => TRANSITIONS[0],
-        RecorderPhase::Countdown => TRANSITIONS[1],
-        RecorderPhase::Recording => TRANSITIONS[2],
-        RecorderPhase::Paused => TRANSITIONS[3],
-        RecorderPhase::Stopping => TRANSITIONS[4],
-        RecorderPhase::Stopped => TRANSITIONS[5],
-        RecorderPhase::Cancelled => TRANSITIONS[6],
+        RecorderPhase::Idle => &[RecorderPhase::Preparing, RecorderPhase::Cancelled],
+        RecorderPhase::Preparing => &[RecorderPhase::Countdown, RecorderPhase::Cancelled],
+        RecorderPhase::Countdown => &[RecorderPhase::Recording, RecorderPhase::Cancelled],
+        RecorderPhase::Recording => &[RecorderPhase::Paused, RecorderPhase::Stopping],
+        RecorderPhase::Paused => &[RecorderPhase::Recording, RecorderPhase::Stopping],
+        RecorderPhase::Stopping => &[RecorderPhase::Stopped, RecorderPhase::Cancelled],
+        RecorderPhase::Stopped | RecorderPhase::Cancelled => &[],
     }
 }
 
@@ -261,7 +255,19 @@ mod tests {
     fn transitions_match_the_reference_table() {
         assert!(can_transition(
             RecorderPhase::Idle,
+            RecorderPhase::Preparing
+        ));
+        assert!(can_transition(
+            RecorderPhase::Preparing,
             RecorderPhase::Countdown
+        ));
+        assert!(can_transition(
+            RecorderPhase::Countdown,
+            RecorderPhase::Recording
+        ));
+        assert!(!can_transition(
+            RecorderPhase::Preparing,
+            RecorderPhase::Recording
         ));
         assert!(can_transition(RecorderPhase::Idle, RecorderPhase::Idle));
         assert!(can_transition(

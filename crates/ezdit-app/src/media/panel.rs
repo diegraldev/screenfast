@@ -7,9 +7,9 @@
 //! testable in Rune's headless runtime.
 
 use rune::tok::TextStyle;
-use rune::{El, Phase, col, el, icon, row, text};
+use rune::{El, Phase, SurfaceFit, col, el, icon, row, text};
 
-use ezdit_model::MediaKind;
+use ezdit_model::{AssetId, MediaKind};
 
 use crate::icons;
 use crate::theme::{metrics, motion, palette};
@@ -32,6 +32,25 @@ pub trait MediaHost: 'static {
     ///
     /// Default is a no-op for scratch hosts; the app overrides it.
     fn insert_selected_media(&mut self) {}
+
+    /// Places one specific asset on the timeline, with a single undo entry.
+    ///
+    /// The default selects the card and reuses [`Self::insert_selected_media`], so the shell's
+    /// existing insert path (and its "already on the timeline" guard) stays authoritative.
+    fn insert_media(&mut self, id: &AssetId) {
+        self.media_mut().select(Some(id.clone()));
+        self.insert_selected_media();
+    }
+
+    /// Deletes one specific asset, with any clips that referenced it.
+    ///
+    /// The default selects the card and reuses [`Self::delete_selected_media`]. Scratch hosts
+    /// only drop the card; the shell overrides this to remove the project asset and its clips
+    /// in one undo entry.
+    fn delete_media(&mut self, id: &AssetId) {
+        self.media_mut().select(Some(id.clone()));
+        self.delete_selected_media();
+    }
 
     /// Deletes the selected asset, with any clips that referenced it.
     ///
@@ -124,7 +143,7 @@ pub fn view<S: MediaHost>(host: &S) -> El {
     );
 
     if let Some(selected) = media.selected_asset() {
-        body = body.child(selected_footer::<S>(selected));
+        body = body.child(selected_footer(selected));
     }
 
     let mut panel = col()
@@ -138,6 +157,7 @@ pub fn view<S: MediaHost>(host: &S) -> El {
         .border_sides([0.0, 1.0, 0.0, 0.0], p.line)
         .clip_rounded(0.0)
         .focusable(true)
+        .on_layout(|s: &mut S, rect| s.media_mut().set_panel_rect(rect))
         .on_key(|s: &mut S, event, _| match &event.key {
             rune::Key::Delete | rune::Key::Backspace if s.media().selected.is_some() => {
                 s.delete_selected_media();
@@ -288,14 +308,22 @@ fn asset_card<S: MediaHost>(asset: &BinAsset, media: &MediaLibrary) -> El {
         .playing()
         .filter(|active| active.id == asset.id);
     let duration = asset.duration_label();
+    let hovered = media.is_hovered(&asset.id);
+    let surface = media.thumbs.surface(&asset.id);
     let id = asset.id.clone();
     let scrub_id = asset.id.clone();
+    let insert_id = asset.id.clone();
+    let hover_id = asset.id.clone();
+    let leave_id = asset.id.clone();
+    let delete_id = asset.id.clone();
+    let key = asset_key(asset.id.as_str());
 
     let mut thumb = el()
-        .key(format!("media/thumb/{}", asset_key(asset.id.as_str())))
+        .key(format!("media/thumb/{key}"))
         .w_full()
         .h(72.0)
         .radius(6.0)
+        .clip_rounded(6.0)
         .items_center()
         .justify_center()
         .fill(if asset.missing {
@@ -303,8 +331,15 @@ fn asset_card<S: MediaHost>(asset: &BinAsset, media: &MediaLibrary) -> El {
         } else {
             p.sunken
         })
-        .border(1.0, p.line)
-        .child(
+        .border(1.0, p.line);
+    if let Some(surface) = surface {
+        thumb = thumb.child(
+            el().key(format!("media/still/{key}"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .native_surface(surface, SurfaceFit::Fill),
+        );
+    } else {
+        thumb = thumb.child(
             icon(
                 if asset.missing {
                     &icons::Warning
@@ -315,6 +350,20 @@ fn asset_card<S: MediaHost>(asset: &BinAsset, media: &MediaLibrary) -> El {
             )
             .color(if asset.missing { p.danger_ink } else { p.faint }),
         );
+    }
+    if hovered && !asset.missing {
+        thumb = thumb.child(
+            ui::icon_button(
+                &icons::Trash,
+                format!("Remove {}", asset.name),
+                Size::Sm,
+                move |s: &mut S| s.delete_media(&delete_id),
+            )
+            .key(format!("media/delete/{key}"))
+            .pin(Some(4.0), Some(4.0), None, None)
+            .fill(p.scrim),
+        );
+    }
     if let Some(active) = playing {
         let progress = active.progress();
         thumb = thumb.child(
@@ -357,7 +406,7 @@ fn asset_card<S: MediaHost>(asset: &BinAsset, media: &MediaLibrary) -> El {
     }
 
     let mut card = col()
-        .key(format!("media/asset/{}", asset_key(asset.id.as_str())))
+        .key(format!("media/asset/{key}"))
         .role("button")
         .label(format!("{}, {}", asset.name, kind_label(asset.kind)))
         .focusable(true)
@@ -372,13 +421,33 @@ fn asset_card<S: MediaHost>(asset: &BinAsset, media: &MediaLibrary) -> El {
             s.media_mut().select(Some(id.clone()));
             s.media_mut().preview.stop();
         })
+        .on_hover_change(move |s: &mut S, inside, tx| {
+            if inside {
+                s.media_mut().set_hovered(Some(hover_id.clone()));
+                s.media_mut().hover_enter(&hover_id, tx.clock());
+            } else {
+                s.media_mut().clear_hovered(&leave_id);
+                s.media_mut().hover_leave();
+            }
+        })
         .on_drag(move |s: &mut S, d, _| match d.phase {
             Phase::Down => d.data = 0.0,
             Phase::Move => {
-                let fraction = (d.data + d.dx / d.w.max(1.0)) as f64;
-                s.media_mut().scrub(&scrub_id, fraction);
+                if s.media().panel_contains(d.window_point()) {
+                    let fraction = (d.data + d.dx / d.w.max(1.0)) as f64;
+                    s.media_mut().scrub(&scrub_id, fraction);
+                }
             }
-            Phase::Up => s.media_mut().preview.stop(),
+            Phase::Up => {
+                // A drag that ends past the panel lands on the stage or timeline: place the
+                // media there. A double-click is the keyboard-free fallback on the card itself.
+                let moved = d.dx.abs() > 6.0 || d.dy.abs() > 6.0;
+                let outside = !s.media().panel_contains(d.window_point());
+                if (outside && moved) || d.clicks >= 2 {
+                    s.insert_media(&insert_id);
+                }
+                s.media_mut().preview.stop();
+            }
         })
         .child(thumb)
         .child(caption);
@@ -402,14 +471,12 @@ fn asset_card<S: MediaHost>(asset: &BinAsset, media: &MediaLibrary) -> El {
     card
 }
 
-fn selected_footer<S: MediaHost>(asset: &BinAsset) -> El {
+fn selected_footer(asset: &BinAsset) -> El {
     let p = palette();
-    let id = asset.id.clone();
     col()
         .key("media/selected")
         .w_full()
         .padding(10.0)
-        .gap(7.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
         .child(
             row()
@@ -441,23 +508,6 @@ fn selected_footer<S: MediaHost>(asset: &BinAsset) -> El {
                                 .truncate(),
                         ),
                 ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(
-                    ui::button("Insert", Variant::Secondary, Size::Sm, |s: &mut S| {
-                        s.insert_selected_media();
-                    })
-                    .grow(1.0),
-                )
-                .child(ui::icon_button(
-                    &icons::Trash,
-                    format!("Remove {}", asset.name),
-                    Size::Sm,
-                    move |s: &mut S| s.media_mut().remove(&id),
-                )),
         )
 }
 

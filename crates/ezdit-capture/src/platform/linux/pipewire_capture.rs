@@ -40,6 +40,7 @@ pub(crate) struct CaptureOptions {
 /// A running screen-capture thread.
 pub(crate) struct CaptureControl {
     stop: Sender<()>,
+    begin: Sender<()>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -52,10 +53,11 @@ impl CaptureControl {
     /// connected, and [`CaptureError::State`] when the worker thread cannot be spawned.
     pub(crate) fn spawn(options: CaptureOptions, sink: FrameSink) -> Result<Self, CaptureError> {
         let (stop_tx, stop_rx) = channel::<()>();
+        let (begin_tx, begin_rx) = channel::<()>();
         let (ready_tx, ready_rx) = channel::<Result<(), CaptureError>>();
         let thread = std::thread::Builder::new()
             .name("ezdit-pipewire".to_owned())
-            .spawn(move || run(options, sink, stop_rx, ready_tx))
+            .spawn(move || run(options, sink, stop_rx, begin_rx, ready_tx))
             .map_err(|error| CaptureError::Start {
                 message: format!("the screen capture thread could not start: {error}"),
             })?;
@@ -63,6 +65,7 @@ impl CaptureControl {
         match ready_rx.recv_timeout(CONNECT_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
                 stop: stop_tx,
+                begin: begin_tx,
                 join: Some(thread),
             }),
             Ok(Err(error)) => {
@@ -79,6 +82,11 @@ impl CaptureControl {
                 })
             }
         }
+    }
+
+    /// Marks the take as started, resetting the frame and cursor origin.
+    pub(crate) fn begin_recording(&self) {
+        let _ = self.begin.send(());
     }
 
     /// Stops the worker and waits for the thread to exit.
@@ -145,6 +153,7 @@ fn run(
     options: CaptureOptions,
     sink: FrameSink,
     stop: Receiver<()>,
+    begin: Receiver<()>,
     ready: Sender<Result<(), CaptureError>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -292,9 +301,23 @@ fn run(
     info!(node = node_id, "pipewire screen stream connected");
 
     let quit = mainloop.clone();
-    let timer = mainloop.loop_().add_timer(move |_| match stop.try_recv() {
-        Ok(()) | Err(TryRecvError::Disconnected) => quit.quit(),
-        Err(TryRecvError::Empty) => {}
+    let timer_state = Rc::clone(&shared);
+    let timer = mainloop.loop_().add_timer(move |_| {
+        match stop.try_recv() {
+            Ok(()) | Err(TryRecvError::Disconnected) => {
+                quit.quit();
+                return;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        if begin.try_recv().is_ok() {
+            // Drop frames and cursor samples from the picker/countdown so timeline and input
+            // timestamps both start at the first recorded frame.
+            let mut state = timer_state.borrow_mut();
+            state.first_frame_at = None;
+            state.frames = 0;
+            state.cursor.begin_take();
+        }
     });
     let _ = timer.update_timer(Some(STOP_POLL), Some(STOP_POLL));
 
