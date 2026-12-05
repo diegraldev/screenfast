@@ -310,6 +310,17 @@ impl Relink {
     }
 }
 
+/// A media card being dragged out of the bin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardDrag {
+    /// The card under the pointer.
+    pub id: AssetId,
+    /// The live pointer in window points.
+    pub point: [f32; 2],
+    /// Whether the pointer has left the media panel (so a drop lands on the timeline).
+    pub outside: bool,
+}
+
 /// The media bin's state: assets, selection, filter, previews and pending IO.
 #[derive(Debug, Default)]
 pub struct MediaLibrary {
@@ -323,6 +334,8 @@ pub struct MediaLibrary {
     pub status: LibraryStatus,
     /// A file drag is over the panel.
     pub dragging: bool,
+    /// The media card leaving the bin, for the drag ghost and source dimming.
+    pub card_drag: Option<CardDrag>,
     /// Hover/scrub preview state.
     pub preview: HoverPreview,
     /// The card under the pointer, for its hover controls.
@@ -442,6 +455,41 @@ impl MediaLibrary {
         self.dragging = dragging;
     }
 
+    /// Moves the drag ghost and updates whether the pointer is over the timeline.
+    pub fn update_card_drag(&mut self, id: &AssetId, point: [f32; 2]) {
+        let outside = !self.panel_contains(point);
+        match self.card_drag.as_mut() {
+            Some(drag) if drag.id == *id => {
+                drag.point = point;
+                drag.outside = outside;
+            }
+            _ => {
+                self.card_drag = Some(CardDrag {
+                    id: id.clone(),
+                    point,
+                    outside,
+                });
+            }
+        }
+    }
+
+    /// Clears the drag ghost when the gesture ends or is cancelled.
+    pub fn end_card_drag(&mut self) {
+        self.card_drag = None;
+    }
+
+    /// Whether the card for `id` is the one being dragged.
+    #[must_use]
+    pub fn is_dragging_card(&self, id: &AssetId) -> bool {
+        self.card_drag.as_ref().is_some_and(|drag| drag.id == *id)
+    }
+
+    /// The panel's laid-out window rect, once Rune has reported it.
+    #[must_use]
+    pub fn panel_rect(&self) -> Option<[f32; 4]> {
+        self.panel_rect
+    }
+
     /// Imports files through `provider`.
     ///
     /// Unsupported extensions are skipped without touching the provider, so a mixed drop still
@@ -489,6 +537,9 @@ impl MediaLibrary {
         }
         if self.hovered.as_ref() == Some(id) {
             self.hovered = None;
+        }
+        if self.card_drag.as_ref().is_some_and(|drag| &drag.id == id) {
+            self.card_drag = None;
         }
         if self.assets.is_empty() {
             self.status = LibraryStatus::Empty;

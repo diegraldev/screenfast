@@ -173,6 +173,9 @@ pub fn view<S: MediaHost>(host: &S) -> El {
     if let Some(dialog) = relink_dialog::<S>(media) {
         panel = panel.child(dialog);
     }
+    if let Some(ghost) = drag_ghost(host) {
+        panel = panel.child(ghost);
+    }
     panel
 }
 
@@ -431,14 +434,19 @@ fn asset_card<S: MediaHost>(asset: &BinAsset, media: &MediaLibrary) -> El {
             }
         })
         .on_drag(move |s: &mut S, d, _| match d.phase {
-            Phase::Down => d.data = 0.0,
+            Phase::Down => {
+                d.data = 0.0;
+                s.media_mut().end_card_drag();
+            }
             Phase::Move => {
+                s.media_mut().update_card_drag(&scrub_id, d.window_point());
                 if s.media().panel_contains(d.window_point()) {
                     let fraction = (d.data + d.dx / d.w.max(1.0)) as f64;
                     s.media_mut().scrub(&scrub_id, fraction);
                 }
             }
             Phase::Up => {
+                s.media_mut().end_card_drag();
                 // A drag that ends past the panel lands on the stage or timeline: place the
                 // media there. A double-click is the keyboard-free fallback on the card itself.
                 let moved = d.dx.abs() > 6.0 || d.dy.abs() > 6.0;
@@ -451,6 +459,10 @@ fn asset_card<S: MediaHost>(asset: &BinAsset, media: &MediaLibrary) -> El {
         })
         .child(thumb)
         .child(caption);
+
+    if media.is_dragging_card(&asset.id) {
+        card = card.opacity(0.45);
+    }
 
     let mut top = row().w_full().items_center().gap(4.0);
     top = top
@@ -509,6 +521,121 @@ fn selected_footer(asset: &BinAsset) -> El {
                         ),
                 ),
         )
+}
+
+/// The floating card that follows a media drag, or `None` when no card is leaving the bin.
+///
+/// It is mounted inside the panel and clamped to its bounds so the ghost stays visible in the
+/// narrow bin; the "Drop on timeline" badge tells the user the pointer has left the panel and a
+/// release there will insert the media.
+#[must_use]
+pub fn drag_ghost<S: MediaHost>(host: &S) -> Option<El> {
+    let media = host.media();
+    let drag = media.card_drag.as_ref()?;
+    let asset = media.assets.iter().find(|asset| asset.id == drag.id)?;
+    let p = palette();
+    let (width, height) = if drag.outside {
+        (188.0, 86.0)
+    } else {
+        (188.0, 60.0)
+    };
+    let [panel_x, panel_y, panel_w, panel_h] =
+        media
+            .panel_rect()
+            .unwrap_or([0.0, 0.0, metrics::MEDIA_W, f32::MAX]);
+    let margin = 8.0;
+    let x = (drag.point[0] - panel_x + 16.0).clamp(margin, (panel_w - width - margin).max(margin));
+    let y = (drag.point[1] - panel_y + 14.0).clamp(margin, (panel_h - height - margin).max(margin));
+
+    let mut thumb = el()
+        .size(48.0, 34.0)
+        .radius(5.0)
+        .clip_rounded(5.0)
+        .items_center()
+        .justify_center()
+        .fill(if asset.missing {
+            p.danger_soft
+        } else {
+            p.sunken
+        })
+        .border(1.0, p.line);
+    if let Some(surface) = media.thumbs.surface(&asset.id) {
+        thumb = thumb.child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .native_surface(surface, SurfaceFit::Fill),
+        );
+    } else {
+        thumb = thumb.child(
+            icon(
+                if asset.missing {
+                    &icons::Warning
+                } else {
+                    glyph_for(asset.kind)
+                },
+                16.0,
+            )
+            .color(if asset.missing { p.danger_ink } else { p.faint }),
+        );
+    }
+
+    let meta = asset
+        .duration_label()
+        .unwrap_or_else(|| kind_label(asset.kind).to_owned());
+    let detail = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(1.0)
+        .child(
+            text(asset.name.clone())
+                .font(TextStyle::new(11.5, 540.0))
+                .color(p.ink)
+                .truncate(),
+        )
+        .child(
+            text(meta)
+                .font(TextStyle::new(9.5, 450.0).mono())
+                .color(p.muted)
+                .truncate(),
+        );
+
+    let mut ghost = col()
+        .key("media/drag-ghost")
+        .pin(Some(x), Some(y), None, None)
+        .w(width)
+        .padding(7.0)
+        .gap(6.0)
+        .radius(9.0)
+        .fill(p.panel_raised)
+        .border(1.0, p.steel)
+        .shadow(14.0, 32.0, p.scrim)
+        .child(
+            row()
+                .w_full()
+                .gap(7.0)
+                .items_center()
+                .child(thumb)
+                .child(detail),
+        );
+    if drag.outside {
+        ghost = ghost.child(
+            row()
+                .key("media/drag-ghost/badge")
+                .h(20.0)
+                .px(7.0)
+                .gap(4.0)
+                .radius(10.0)
+                .items_center()
+                .fill(p.steel_soft)
+                .border(1.0, p.steel)
+                .child(icon(&icons::PanelBottom, 11.0).color(p.steel_bright))
+                .child(
+                    text("Drop on timeline")
+                        .font(TextStyle::new(10.0, 560.0))
+                        .color(p.steel_bright),
+                ),
+        );
+    }
+    Some(ghost)
 }
 
 fn drop_overlay() -> El {

@@ -16,9 +16,9 @@ pub(crate) mod thumbs;
 
 pub use demo::{DemoMedia, demo_assets};
 pub use library::{
-    AssetSource, BinAsset, Counts, Filter, ImportReport, LibraryStatus, MediaError, MediaLibrary,
-    MediaProvider, Relink, RelinkEntry, asset_subtitle, base_name, display_name, format_bytes,
-    format_duration, is_supported_media_path, media_kind_for_path,
+    AssetSource, BinAsset, CardDrag, Counts, Filter, ImportReport, LibraryStatus, MediaError,
+    MediaLibrary, MediaProvider, Relink, RelinkEntry, asset_subtitle, base_name, display_name,
+    format_bytes, format_duration, is_supported_media_path, media_kind_for_path,
 };
 pub use panel::MediaHost;
 pub use picker::{pick_media_files, pick_relink_file};
@@ -231,6 +231,56 @@ mod tests {
             vec![AssetId::from("video-1")],
             "dropping past the panel inserts the dragged asset"
         );
+    }
+
+    #[test]
+    fn dragging_a_card_shows_and_clears_the_drag_ghost() {
+        let mut rt = runtime();
+        let (x, y) = rt.find("media/asset/video-1").expect("video card");
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 4.0, y + 2.0);
+        rt.pointer_move(x + 28.0, y + 10.0);
+        rt.frame(0.02);
+        assert_eq!(
+            rt.state
+                .media
+                .card_drag
+                .as_ref()
+                .map(|drag| drag.id.clone()),
+            Some(AssetId::from("video-1")),
+            "the dragged card is tracked"
+        );
+        assert!(
+            rt.find("media/drag-ghost").is_some(),
+            "a drag ghost follows the card"
+        );
+
+        rt.pointer_up(x + 28.0, y + 10.0);
+        rt.frame(0.04);
+        assert!(rt.state.media.card_drag.is_none(), "the drag state clears");
+        assert!(
+            rt.find("media/drag-ghost").is_none(),
+            "the ghost disappears when the gesture ends"
+        );
+    }
+
+    #[test]
+    fn the_drag_ghost_offers_a_timeline_drop_badge_outside_the_panel() {
+        let mut rt = runtime();
+        let (x, y) = rt.find("media/asset/video-1").expect("video card");
+        rt.pointer_down(x, y);
+        let drop_x = crate::theme::metrics::MEDIA_W + 20.0;
+        rt.pointer_move(drop_x, y + 24.0);
+        rt.frame(0.02);
+        let drag = rt.state.media.card_drag.as_ref().expect("card drag");
+        assert!(drag.outside, "past the panel edge the drop is ready");
+        assert!(
+            rt.find("media/drag-ghost/badge").is_some(),
+            "the ghost shows where the drop lands"
+        );
+        rt.pointer_up(drop_x, y + 24.0);
+        rt.frame(0.04);
+        assert!(rt.find("media/drag-ghost").is_none());
     }
 
     #[test]
