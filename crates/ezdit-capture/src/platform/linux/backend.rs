@@ -31,6 +31,11 @@ pub struct LinuxCaptureBackend {
     cursor: CursorTelemetry,
     webcam_device: Option<String>,
     screen: Option<CaptureControl>,
+    /// Shared slot the prepared screen thread forwards frames through.
+    ///
+    /// It stays empty (frames dropped) during `Preparing` and the countdown, then receives the
+    /// session's real sink when recording starts.
+    screen_sink: Option<Arc<Mutex<FrameSink>>>,
     audio: Option<CpalMicCapture>,
     /// Loopback input requested for the current take; `None` means auto-select.
     system_audio_device: Option<String>,
@@ -54,6 +59,7 @@ impl LinuxCaptureBackend {
             cursor: CursorTelemetry::new(),
             webcam_device: None,
             screen: None,
+            screen_sink: None,
             audio: None,
             system_audio_device: None,
             webcam: WebcamCapture::default(),
@@ -114,18 +120,18 @@ impl CaptureBackend for LinuxCaptureBackend {
         ])
     }
 
-    fn start(&mut self, request: &CaptureRequest, sink: FrameSink) -> Result<(), CaptureError> {
+    fn prepare(&mut self, request: &CaptureRequest) -> Result<(), CaptureError> {
         if self.screen.is_some() {
-            return Err(CaptureError::State {
-                message: "screen capture is already running for this take.".to_owned(),
-            });
+            return Ok(());
         }
         self.cursor.reset();
         self.system_audio_device = request
             .system_audio_device_id
             .clone()
             .filter(|id| !id.trim().is_empty());
-        let shared = Arc::new(Mutex::new(sink));
+        // Frames that arrive during the picker/countdown are discarded; `start` swaps in the
+        // session sink once recording actually begins.
+        let shared: Arc<Mutex<FrameSink>> = Arc::new(Mutex::new(Box::new(|_| {})));
         let options = CaptureOptions {
             source: portal_source(request.surface_id.as_deref()),
             frame_rate: request.frame_rate.clamp(1.0, 120.0),
@@ -134,6 +140,33 @@ impl CaptureBackend for LinuxCaptureBackend {
         };
         let control = CaptureControl::spawn(options, shared_sink(&shared))?;
         self.screen = Some(control);
+        self.screen_sink = Some(shared);
+        info!("screen picker accepted; capture stream ready");
+        Ok(())
+    }
+
+    fn start(&mut self, request: &CaptureRequest, sink: FrameSink) -> Result<(), CaptureError> {
+        if self.screen.is_none() {
+            self.prepare(request)?;
+        }
+        let Some(shared) = self.screen_sink.as_ref().cloned() else {
+            return Err(CaptureError::State {
+                message: "the screen capture stream was not prepared for this take.".to_owned(),
+            });
+        };
+        match shared.lock() {
+            Ok(mut slot) => *slot = sink,
+            Err(_) => {
+                return Err(CaptureError::State {
+                    message: "the screen capture stream is unavailable.".to_owned(),
+                });
+            }
+        }
+        // Countdown frames were dropped; restart the cursor and frame origin at GO so telemetry
+        // timestamps line up with the first recorded frame.
+        if let Some(control) = self.screen.as_ref() {
+            control.begin_recording();
+        }
         info!("screen capture started");
 
         if request.include_webcam {
@@ -168,6 +201,7 @@ impl CaptureBackend for LinuxCaptureBackend {
             Some(mut audio) => audio.stop(),
             None => Ok(()),
         };
+        self.screen_sink = None;
         if let Some(mut screen) = self.screen.take() {
             screen.stop();
         }

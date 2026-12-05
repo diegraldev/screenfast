@@ -92,6 +92,8 @@ pub enum RecorderPhase {
     /// Nothing is recording.
     #[default]
     Idle,
+    /// Opening the OS screen-share picker and waiting for the capture stream.
+    Preparing,
     /// Counting down.
     Countdown,
     /// Recording.
@@ -329,6 +331,21 @@ pub type AudioSink = Box<dyn FnMut(CapturedAudio) + Send>;
 pub trait CaptureBackend: Send {
     /// Lists surfaces the user may pick.
     fn surfaces(&self) -> Result<Vec<CaptureSurfaceInfo>, CaptureError>;
+
+    /// Opens whatever the platform needs before the countdown: the system screen-share picker
+    /// and a connected capture stream.
+    ///
+    /// Frames produced during this period are discarded by the backend; [`start`](Self::start)
+    /// installs the real sink once the countdown ends. The default is a no-op, which is correct
+    /// for platforms whose [`start`](Self::start) has no modal picker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CaptureError::Cancelled`] when the user dismisses the OS picker, and a
+    /// user-readable error when the picker or stream cannot be opened.
+    fn prepare(&mut self, _request: &CaptureRequest) -> Result<(), CaptureError> {
+        Ok(())
+    }
 
     /// Starts capturing video into the sink.
     fn start(&mut self, request: &CaptureRequest, sink: FrameSink) -> Result<(), CaptureError>;

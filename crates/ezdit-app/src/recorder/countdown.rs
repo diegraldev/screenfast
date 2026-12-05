@@ -21,7 +21,13 @@ pub fn numeral(countdown: u32) -> (String, &'static str) {
 }
 
 /// The countdown overlay, or `None` when no countdown is running.
+///
+/// While the OS screen-share picker is open ([`Recorder::is_preparing`]) a quiet card explains
+/// the wait; the countdown itself only starts once the stream is ready.
 pub fn view<S: 'static>(recorder: &Recorder, on: impl Fn(&mut S, Msg) + 'static) -> Option<El> {
+    if recorder.is_preparing() {
+        return Some(preparing());
+    }
     if !recorder.is_counting() {
         return None;
     }
@@ -88,17 +94,51 @@ pub fn view<S: 'static>(recorder: &Recorder, on: impl Fn(&mut S, Msg) + 'static)
     )
 }
 
+/// A quiet scrim while the OS screen-share picker and capture stream are opening.
+fn preparing() -> El {
+    let p = palette();
+    let card = col()
+        .key("recorder/preparing")
+        .role("dialog")
+        .label("Preparing recording")
+        .items_center()
+        .gap(10.0)
+        .padding(22.0)
+        .radius(14.0)
+        .fill(p.panel_raised)
+        .border(1.0, p.line_strong)
+        .child(
+            text("Preparing…")
+                .font(TextStyle::new(13.0, 560.0))
+                .color(p.ink),
+        )
+        .child(
+            text("Pick a screen or window in the system dialog")
+                .font(TextStyle::new(10.5, 440.0))
+                .color(p.muted),
+        );
+    el().key("recorder/preparing-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .items_center()
+        .justify_center()
+        .fill(p.scrim)
+        .modal(true, |_: &mut ()| ())
+        .child(card)
+}
+
 /// The inline recording strip shown in the header while a take runs.
 pub fn recording_strip<S: 'static>(recorder: &Recorder, on: impl Fn(&mut S, Msg) + 'static) -> El {
     let p = palette();
     let (dot, state_label, tone) = if recorder.is_paused() {
         (p.warning, "PAUSE", p.warning)
-    } else if recorder.is_counting() {
+    } else if recorder.is_preparing() || recorder.is_counting() {
         (p.steel, "READY", p.muted)
     } else {
         (p.danger, "REC", p.danger_ink)
     };
-    let clock = if recorder.is_counting() {
+    let clock = if recorder.is_preparing() {
+        "Preparing".to_owned()
+    } else if recorder.is_counting() {
         recorder.countdown_label()
     } else {
         ezdit_capture::format_elapsed(recorder.elapsed)

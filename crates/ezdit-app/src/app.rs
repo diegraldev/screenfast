@@ -163,6 +163,12 @@ pub struct App {
     pub settings_state: dialogs::settings::SettingsState,
     /// Recorder setup/countdown state.
     pub recorder: Recorder,
+    /// Shared with the real floating HUD window, when the desktop app runs one.
+    pub hud_bridge: Option<Arc<Mutex<recorder::hud::HudBridge>>>,
+    /// HUD button presses waiting for `poll` to apply.
+    hud_messages: Option<Receiver<recorder::HudMsg>>,
+    /// Wakes this window when a recorder worker event or HUD press arrives.
+    app_wake: Option<Waker>,
     /// Permission onboarding cards for the recorder setup.
     pub onboarding: recorder::Onboarding,
     /// The recorder setup modal is open.
@@ -282,6 +288,9 @@ impl App {
             voiceover_state: dialogs::voiceover::VoiceoverState::new(),
             settings_state: dialogs::settings::SettingsState::default(),
             recorder,
+            hud_bridge: None,
+            hud_messages: None,
+            app_wake: None,
             onboarding,
             recorder_setup_open: false,
             app_data: app_data.clone(),
@@ -520,9 +529,10 @@ impl App {
         };
         let (commands_tx, commands_rx) = channel();
         let events_tx = self.recorder_events_tx.clone();
+        let wake = self.app_wake.clone();
         if std::thread::Builder::new()
             .name("ezdit-recorder".to_owned())
-            .spawn(move || recorder::session_worker::run(commands_rx, events_tx))
+            .spawn(move || recorder::session_worker::run(commands_rx, events_tx, wake))
             .is_err()
         {
             self.toasts.error(
@@ -1353,6 +1363,13 @@ impl App {
                     }
                 }
             }
+            RecorderEvent::Cancelled => {
+                // Dismissing the OS screen picker is a normal choice, not an error.
+                self.recording = false;
+                self.recorder_warnings_seen = 0;
+                self.recorder
+                    .apply(recorder::Msg::SetPhase(ezdit_capture::RecorderPhase::Idle));
+            }
             RecorderEvent::Failed(message) => {
                 self.recording = false;
                 self.recorder.apply(recorder::Msg::Error(message.clone()));
@@ -1360,6 +1377,55 @@ impl App {
                     .error("Recording failed", Some(message), self.last_clock);
             }
         }
+    }
+
+    /// Applies HUD button presses and publishes the current HUD state to its window.
+    fn sync_hud(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(receiver) = self.hud_messages.take() {
+            while let Ok(msg) = receiver.try_recv() {
+                on_hud_msg(self, msg);
+                changed = true;
+            }
+            self.hud_messages = Some(receiver);
+        }
+        let Some(bridge) = self.hud_bridge.as_ref() else {
+            return changed;
+        };
+        let hud = self.recorder.hud();
+        let active = matches!(
+            self.recorder.phase,
+            ezdit_capture::RecorderPhase::Recording | ezdit_capture::RecorderPhase::Paused
+        );
+        let Ok(mut bridge) = bridge.lock() else {
+            return changed;
+        };
+        let became_active = active && !bridge.active;
+        let became_idle = !active && bridge.active;
+        let state_changed = bridge.state != hud;
+        let size = hud.window_size();
+        bridge.state = hud;
+        bridge.active = active;
+        if let Some(window) = bridge.window.clone() {
+            if active {
+                if became_active || bridge.size != size {
+                    window.resize_instant((size.0 as f32, size.1 as f32));
+                    bridge.size = size;
+                }
+                if became_active {
+                    window.set_visible(true);
+                }
+            } else if became_idle {
+                window.set_visible(false);
+            }
+        }
+        if state_changed || became_active || became_idle {
+            if let Some(wake) = bridge.hud_wake.as_ref() {
+                wake();
+            }
+            changed = true;
+        }
+        changed
     }
 
     /// Starts or continues a panel resize gesture.
@@ -2443,8 +2509,7 @@ pub fn view(app: &App, _cx: &mut Cx<App>) -> El {
         .on_drop_hover(|s: &mut App, over, _tx| s.media_library.set_dragging(over))
         .child(shell::header(app))
         .child(shell::body(app))
-        .child(shell::timeline(app))
-        .child(shell::status(app));
+        .child(shell::timeline(app));
 
     if let Some(menu) = shell::project_menu(app) {
         root = root.child(menu);
@@ -2488,17 +2553,6 @@ pub fn view(app: &App, _cx: &mut Cx<App>) -> El {
         ))
         .children(recorder_setup_overlay(app))
         .children(recorder::countdown::view(&app.recorder, on_recorder_msg));
-    if matches!(
-        app.recorder.phase,
-        ezdit_capture::RecorderPhase::Recording | ezdit_capture::RecorderPhase::Paused
-    ) {
-        let hud = app.recorder.hud();
-        root = root.child(
-            el().key("recorder-hud-layer")
-                .pin(None, None, Some(16.0), Some(38.0))
-                .child(recorder::hud::view(&hud, on_hud_msg)),
-        );
-    }
     if app.recorder.open
         && let Some(panel) = recorder::pickers::settings_panel(
             &app.recorder,
@@ -2577,6 +2631,10 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
         app.recorder_events_rx = Some(receiver);
+    }
+    // Mirror the take into the real floating HUD window and apply its button presses.
+    if app.sync_hud() {
+        changed = true;
     }
 
     // Voiceover timer follows the UI clock while the mic is rolling.
@@ -2659,8 +2717,17 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
 
 /// Rune's setup hook: hand the preview surface the frame waker.
 pub fn setup(app: &mut App, wake: Waker) {
-    app.surface.set_waker(wake);
+    app.surface.set_waker(wake.clone());
+    app.app_wake = Some(wake.clone());
     app.preview.request_render();
+    // The HUD window posts presses through the bridge; this waker lets a HUD button wake the
+    // editor even while it has no other reason to draw.
+    if let Some(bridge) = app.hud_bridge.as_ref()
+        && let Ok(mut bridge) = bridge.lock()
+    {
+        bridge.main_wake = Some(wake);
+    }
+    app.sync_hud();
 }
 
 /// Rune's global key router. Overlays that consume a key never reach this.
@@ -2750,9 +2817,21 @@ pub fn spec() -> AppSpec<App> {
     }
 }
 
-/// Runs the desktop app.
+/// Runs the desktop app with the editor and the real floating HUD as two native windows.
+///
+/// The HUD starts hidden (`visible: false`) and is shown only while a take is recording or
+/// paused; its buttons reach this window through [`recorder::hud::HudBridge`].
 pub fn run() {
-    rune::run(spec());
+    let (hud_tx, hud_rx) = channel();
+    let bridge = Arc::new(Mutex::new(recorder::hud::HudBridge::new(hud_tx)));
+    rune::run_windows(move |displays| {
+        let mut app = App::new();
+        app.hud_bridge = Some(Arc::clone(&bridge));
+        app.hud_messages = Some(hud_rx);
+        let main = rune::WindowSpec::new("main", spec()).state(app);
+        let hud = recorder::hud::window_spec(Arc::clone(&bridge), displays);
+        vec![main.boxed(), hud.boxed()]
+    });
 }
 
 /// Cold-start timestamp, so the smoke test can assert the budget.
@@ -2809,10 +2888,13 @@ mod tests {
             "transport",
             "timeline",
             "timeline/ruler",
-            "statusbar",
         ] {
             assert!(rt.find(key).is_some(), "{key} is laid out");
         }
+        assert!(
+            rt.find("statusbar").is_none(),
+            "the bottom status bar is gone"
+        );
         assert!(
             rt.find("transport/play").is_some(),
             "the preview transport owns the only Play button"
@@ -2834,16 +2916,13 @@ mod tests {
     #[test]
     fn shell_regions_exist_at_1280x800() {
         let rt = runtime(1280.0, 800.0);
-        for key in [
-            "header",
-            "media-panel",
-            "stage",
-            "inspector",
-            "timeline",
-            "statusbar",
-        ] {
+        for key in ["header", "media-panel", "stage", "inspector", "timeline"] {
             assert!(rt.find(key).is_some(), "{key} is laid out at 1280x800");
         }
+        assert!(
+            rt.find("statusbar").is_none(),
+            "the bottom status bar is gone at 1280x800"
+        );
         let (preview, _) = rt.presented("stage/preview").expect("preview");
         let width = preview[2];
         assert!(width > 400.0, "preview keeps a usable width ({width})");

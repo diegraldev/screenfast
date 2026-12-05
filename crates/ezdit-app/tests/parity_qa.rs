@@ -953,10 +953,13 @@ fn shell_panels_and_overlays_compose_without_dead_ends() {
         "inspector",
         "timeline",
         "timeline/ruler",
-        "statusbar",
     ] {
         assert!(runtime.find(key).is_some(), "{key} is part of the shell");
     }
+    assert!(
+        runtime.find("statusbar").is_none(),
+        "the bottom status bar is removed"
+    );
 
     runtime.update(|state, _| state.open_export());
     runtime.frame(0.05);

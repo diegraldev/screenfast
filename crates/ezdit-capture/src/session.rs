@@ -296,12 +296,18 @@ impl RecordingSession {
         self.listeners.push(Box::new(listener));
     }
 
-    /// Arms the session, runs the countdown and starts the backends.
+    /// Opens the capture source, then arms the session and runs the countdown.
+    ///
+    /// The platform picker (on Linux the xdg-desktop-portal dialog) is shown first, in the
+    /// [`RecorderPhase::Preparing`] phase. Only once the user has picked a screen and the stream
+    /// is connected does the countdown start, so the `3`→`2`→`1` never freezes behind a system
+    /// dialog. Dismissing the picker returns the session to [`RecorderPhase::Idle`] cleanly.
     ///
     /// # Errors
     ///
     /// Returns a user-readable error when the session is not idle, no encoder is configured or the
-    /// platform backend refuses to start.
+    /// platform backend refuses to prepare or start. [`CaptureError::Cancelled`] means the user
+    /// dismissed the OS picker.
     pub fn start(&mut self, options: &RecordingOptions) -> Result<(), CaptureError> {
         if self.phase != RecorderPhase::Idle {
             return Err(CaptureError::State {
@@ -321,19 +327,47 @@ impl RecordingSession {
             PanelMode::None
         };
         self.clock = RecorderClock::idle();
-        self.countdown_started_at = self.config.clock.now();
+        self.countdown_started_at = 0.0;
         self.started_at_epoch = 0;
         self.mic_started = false;
         self.warnings
             .lock()
             .map(|mut warnings| warnings.clear())
             .unwrap_or(());
+
+        self.transition(RecorderPhase::Preparing)?;
+        self.emit();
+        if let Err(error) = self.backend.prepare(&self.capture_request()) {
+            // A dismissed picker is a normal outcome, not a failure: return to idle quietly.
+            self.phase = if matches!(error, CaptureError::Cancelled) {
+                RecorderPhase::Idle
+            } else {
+                RecorderPhase::Cancelled
+            };
+            let _ = self.backend.stop();
+            self.emit();
+            return Err(error);
+        }
+
+        self.countdown_started_at = self.config.clock.now();
         self.transition(RecorderPhase::Countdown)?;
         self.emit();
         if self.countdown_seconds() <= 0.0 {
             self.begin()?;
         }
         Ok(())
+    }
+
+    /// The request handed to the platform backend for both preparing and starting capture.
+    fn capture_request(&self) -> CaptureRequest {
+        CaptureRequest {
+            surface_id: self.options.surface_id.clone(),
+            include_webcam: self.options.webcam,
+            include_mic: false,
+            include_system_audio: self.options.system_audio,
+            system_audio_device_id: self.options.system_audio_device_id.clone(),
+            frame_rate: self.frame_rate(),
+        }
     }
 
     /// Advances countdowns and refreshes the elapsed clock.
@@ -419,7 +453,7 @@ impl RecordingSession {
     /// in that case the session is already back in a terminal state.
     pub fn stop(&mut self) -> Result<Option<RecordingResult>, CaptureError> {
         match self.phase {
-            RecorderPhase::Idle | RecorderPhase::Countdown => {
+            RecorderPhase::Idle | RecorderPhase::Preparing | RecorderPhase::Countdown => {
                 self.cancel()?;
                 return Ok(None);
             }
@@ -642,14 +676,7 @@ impl RecordingSession {
             let _ = tx.send(MediaMessage::Video(frame));
         });
 
-        let request = CaptureRequest {
-            surface_id: self.options.surface_id.clone(),
-            include_webcam: self.options.webcam,
-            include_mic: false,
-            include_system_audio: self.options.system_audio,
-            system_audio_device_id: self.options.system_audio_device_id.clone(),
-            frame_rate,
-        };
+        let request = self.capture_request();
         if let Err(error) = self.backend.start(&request, sink) {
             self.warn(format!("Screen capture could not start: {error}"));
             self.fail_start();
@@ -1195,15 +1222,25 @@ mod tests {
 
     struct FakeBackend {
         started: Arc<AtomicBool>,
+        prepared: Arc<AtomicBool>,
         stopped: Arc<AtomicBool>,
         sink: Arc<Mutex<Option<FrameSink>>>,
         audio: Arc<Mutex<Option<AudioSink>>>,
         fail: bool,
+        cancel_prepare: bool,
     }
 
     impl CaptureBackend for FakeBackend {
         fn surfaces(&self) -> Result<Vec<CaptureSurfaceInfo>, CaptureError> {
             Ok(Vec::new())
+        }
+
+        fn prepare(&mut self, _request: &CaptureRequest) -> Result<(), CaptureError> {
+            if self.cancel_prepare {
+                return Err(CaptureError::Cancelled);
+            }
+            self.prepared.store(true, Ordering::SeqCst);
+            Ok(())
         }
 
         fn start(
@@ -1330,6 +1367,7 @@ mod tests {
         dir: PathBuf,
         clock: Arc<ManualClock>,
         started: Arc<AtomicBool>,
+        prepared: Arc<AtomicBool>,
         stopped: Arc<AtomicBool>,
         sink: Arc<Mutex<Option<FrameSink>>>,
         provider_started: Arc<AtomicBool>,
@@ -1348,6 +1386,7 @@ mod tests {
             dir,
             clock,
             started: Arc::new(AtomicBool::new(false)),
+            prepared: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
             sink: Arc::new(Mutex::new(None)),
             provider_started: Arc::new(AtomicBool::new(false)),
@@ -1357,12 +1396,23 @@ mod tests {
     }
 
     fn session(env: &Env, fail_backend: bool, telemetry_error: bool) -> RecordingSession {
+        session_with_picker(env, fail_backend, telemetry_error, false)
+    }
+
+    fn session_with_picker(
+        env: &Env,
+        fail_backend: bool,
+        telemetry_error: bool,
+        cancel_prepare: bool,
+    ) -> RecordingSession {
         let backend = FakeBackend {
             started: Arc::clone(&env.started),
+            prepared: Arc::clone(&env.prepared),
             stopped: Arc::clone(&env.stopped),
             sink: Arc::clone(&env.sink),
             audio: Arc::new(Mutex::new(None)),
             fail: fail_backend,
+            cancel_prepare,
         };
         let provider = FakeProvider {
             started: Arc::clone(&env.provider_started),
@@ -1474,6 +1524,32 @@ mod tests {
             Some("rec-test-telemetry.json")
         );
         assert!(env.dir.join("rec-test-telemetry.json").exists());
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn capture_is_prepared_before_the_countdown_starts() {
+        let env = env("prepare-first");
+        let mut session = session(&env, false, false);
+        session.start(&options()).expect("start");
+        assert!(
+            env.prepared.load(Ordering::SeqCst),
+            "the backend picker/stream is ready before the countdown"
+        );
+        assert!(!env.started.load(Ordering::SeqCst), "capture waits for GO");
+        assert_eq!(session.snapshot().phase, RecorderPhase::Countdown);
+        assert_eq!(session.snapshot().countdown, 3);
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn a_dismissed_picker_returns_to_idle_without_an_error() {
+        let env = env("picker-cancel");
+        let mut session = session_with_picker(&env, false, false, true);
+        let error = session.start(&options()).expect_err("picker cancelled");
+        assert!(matches!(error, CaptureError::Cancelled));
+        assert_eq!(session.snapshot().phase, RecorderPhase::Idle);
+        assert!(!env.started.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&env.dir);
     }
 

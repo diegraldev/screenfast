@@ -8,14 +8,17 @@
 //! The HUD is a view over [`HudState`]; the shell owns the capture session and applies
 //! [`HudMsg`]s.
 
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+
 use ezdit_capture::{
     HUD_COLLAPSED_HEIGHT, HUD_COLLAPSED_WIDTH, HUD_DOT_HEIGHT, HUD_DOT_WIDTH, HUD_HEIGHT,
     HUD_WIDTH, RecorderPhase, format_elapsed,
 };
 use rune::tok::TextStyle;
 use rune::{
-    ConfiguredWindowOptions, El, MacWindowOptions, Spring, WindowOptions, WindowsWindowOptions,
-    col, el, row, text,
+    AppSpec, ConfiguredWindowOptions, Cx, Display, El, MacWindowOptions, Spring, Waker,
+    WindowHandle, WindowOptions, WindowSpec, WindowsWindowOptions, col, el, row, text,
 };
 
 use crate::icons;
@@ -69,6 +72,12 @@ impl HudState {
         self.phase == RecorderPhase::Countdown
     }
 
+    /// Whether the OS picker and capture stream are being opened.
+    #[must_use]
+    pub fn is_preparing(&self) -> bool {
+        self.phase == RecorderPhase::Preparing
+    }
+
     /// Whether the HUD draws as the Linux dot.
     #[must_use]
     pub fn is_dot(&self) -> bool {
@@ -80,7 +89,7 @@ impl HudState {
     pub fn status(&self) -> &'static str {
         if self.is_paused() {
             "PAUSE"
-        } else if self.is_counting() {
+        } else if self.is_preparing() || self.is_counting() {
             "READY"
         } else {
             "REC"
@@ -90,7 +99,7 @@ impl HudState {
     /// The clock text.
     #[must_use]
     pub fn clock(&self) -> String {
-        if self.is_counting() {
+        if self.is_preparing() || self.is_counting() {
             if self.countdown == 0 {
                 "GO".to_owned()
             } else {
@@ -134,15 +143,23 @@ impl HudMsg {
 
 /// Builds the HUD window options: transparent, borderless, topmost and capture-excluded where
 /// the platform can promise it.
+///
+/// `visible` is `false` for the launch-time window so the HUD only appears once a take starts.
 #[must_use]
-pub fn window_options(platform: Platform, hud: &HudState) -> ConfiguredWindowOptions {
+pub fn window_options(
+    platform: Platform,
+    hud: &HudState,
+    visible: bool,
+    position: Option<(i32, i32)>,
+) -> ConfiguredWindowOptions {
     let (width, height) = hud.window_size();
     let base = WindowOptions {
         transparent: true,
         borderless: true,
         always_on_top: true,
         resizable: false,
-        visible: true,
+        visible,
+        position,
         physical_size: Some((width, height)),
         min_size: Some((0.0, 0.0)),
         ..WindowOptions::default()
@@ -347,6 +364,160 @@ pub fn placement_note() -> El {
         )
 }
 
+/// State shared between the editor window and the real floating HUD window.
+///
+/// The editor writes [`state`](Self::state) and [`active`](Self::active) when recorder snapshots
+/// arrive; the HUD window renders them and posts [`HudMsg`]s back through
+/// [`to_app`](Self::to_app). Each side holds the other's [`Waker`] so a press in the HUD wakes
+/// the editor and a phase change wakes the HUD.
+pub struct HudBridge {
+    /// What the HUD renders.
+    pub state: HudState,
+    /// Recording or paused; the HUD is visible only while this is `true`.
+    pub active: bool,
+    /// Physical size last applied to the native window.
+    pub size: (u32, u32),
+    /// Messages from the HUD window to the editor.
+    pub to_app: Sender<HudMsg>,
+    /// Native handle captured in `on_created`.
+    pub window: Option<WindowHandle>,
+    /// Wakes the editor window's `poll`.
+    pub main_wake: Option<Waker>,
+    /// Wakes the HUD window so it repaints from the new state.
+    pub hud_wake: Option<Waker>,
+}
+
+impl HudBridge {
+    /// Builds a bridge that posts HUD messages to `to_app`.
+    #[must_use]
+    pub fn new(to_app: Sender<HudMsg>) -> Self {
+        Self {
+            state: idle_hud_state(),
+            active: false,
+            size: (HUD_WIDTH as u32, HUD_HEIGHT as u32),
+            to_app,
+            window: None,
+            main_wake: None,
+            hud_wake: None,
+        }
+    }
+
+    /// A disconnected bridge, used by the [`AppSpec`] initializer before the real one is set.
+    #[must_use]
+    pub fn offline() -> Self {
+        let (sender, _receiver) = channel();
+        Self::new(sender)
+    }
+}
+
+fn idle_hud_state() -> HudState {
+    HudState {
+        phase: RecorderPhase::Idle,
+        elapsed: 0.0,
+        countdown: 0,
+        mic: false,
+        camera: false,
+        mode: HudMode::Floating,
+        collapsed: false,
+    }
+}
+
+/// The floating HUD window's state.
+pub struct HudWindow {
+    /// Shared with the editor window.
+    pub bridge: Arc<Mutex<HudBridge>>,
+}
+
+impl HudWindow {
+    /// Wraps a shared bridge.
+    #[must_use]
+    pub fn new(bridge: Arc<Mutex<HudBridge>>) -> Self {
+        Self { bridge }
+    }
+}
+
+fn hud_init() -> HudWindow {
+    HudWindow::new(Arc::new(Mutex::new(HudBridge::offline())))
+}
+
+/// The HUD window's tree: a pure view over the shared bridge.
+pub fn window_view(window: &HudWindow, _cx: &mut Cx<HudWindow>) -> El {
+    let state = window
+        .bridge
+        .lock()
+        .map(|bridge| bridge.state)
+        .unwrap_or_else(|_| idle_hud_state());
+    let bridge = Arc::clone(&window.bridge);
+    let on = move |_state: &mut HudWindow, msg: HudMsg| {
+        let wake = match bridge.lock() {
+            Ok(lock) => {
+                let _ = lock.to_app.send(msg);
+                lock.main_wake.clone()
+            }
+            Err(_) => None,
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    };
+    el().w_full().h_full().child(view(&state, on))
+}
+
+/// Registers the HUD window's waker so the editor can wake it after publishing state.
+pub fn window_setup(window: &mut HudWindow, wake: Waker) {
+    if let Ok(mut bridge) = window.bridge.lock() {
+        bridge.hud_wake = Some(wake);
+    }
+}
+
+/// Builds the real floating HUD window spec: hidden at launch, shown while recording.
+#[must_use]
+pub fn window_spec(bridge: Arc<Mutex<HudBridge>>, displays: &[Display]) -> WindowSpec<HudWindow> {
+    let platform = Platform::current();
+    let state = bridge
+        .lock()
+        .map(|lock| lock.state)
+        .unwrap_or_else(|_| idle_hud_state());
+    let display = displays
+        .iter()
+        .find(|display| display.primary)
+        .or_else(|| displays.first());
+    let position = display.map(|display| {
+        let ((x, y), (width, height)) = display.work_area();
+        position(
+            (
+                (f64::from(x), f64::from(y)),
+                (f64::from(width), f64::from(height)),
+            ),
+            state.window_size(),
+            24.0,
+        )
+    });
+    let options = window_options(platform, &state, false, position);
+    let window_bridge = Arc::clone(&bridge);
+    WindowSpec::new(
+        "hud",
+        AppSpec {
+            fonts: crate::fonts::FONTS,
+            families: crate::fonts::FAMILIES,
+            setup: Some(window_setup),
+            ..AppSpec::new(
+                "Recording HUD",
+                (HUD_WIDTH as f32, HUD_HEIGHT as f32),
+                hud_init,
+                window_view,
+            )
+        },
+    )
+    .state(HudWindow::new(Arc::clone(&bridge)))
+    .configured_options(options)
+    .on_created(move |handle| {
+        if let Ok(mut bridge) = window_bridge.lock() {
+            bridge.window = Some(handle);
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use rune::{Cx, Env, Runtime, el};
@@ -429,9 +600,9 @@ mod tests {
     #[test]
     fn window_options_exclude_capture_only_where_promised() {
         let floating = hud(RecorderPhase::Recording, false, HudMode::Floating);
-        let windows = window_options(Platform::Windows, &floating);
-        let mac = window_options(Platform::MacOs, &floating);
-        let linux = window_options(Platform::LinuxWayland, &floating);
+        let windows = window_options(Platform::Windows, &floating, false, None);
+        let mac = window_options(Platform::MacOs, &floating, false, None);
+        let linux = window_options(Platform::LinuxWayland, &floating, false, None);
         // Construction is the contract: the native exclusions are applied inside Rune.
         let _ = (windows, mac, linux);
         assert_eq!(

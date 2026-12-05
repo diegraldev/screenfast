@@ -17,6 +17,7 @@ use ezdit_capture::{
     RecordingOptions, RecordingResult, RecordingSession, RecordingSnapshot, SessionConfig,
     SystemClock, list_devices,
 };
+use rune::Waker;
 
 use super::encode::FfmpegEncoderFactory;
 use super::state::{Devices, SurfaceItem};
@@ -53,30 +54,46 @@ pub enum RecorderEvent {
     Snapshot(Box<RecordingSnapshot>),
     /// A finished take, ready for `flows::recording`.
     Finished(Box<RecordingResult>),
+    /// The user dismissed the OS screen-share picker; return to idle without a toast.
+    Cancelled,
     /// A user-readable failure (backend, encoder, permission…).
     Failed(String),
 }
 
+/// Sends one event and wakes the editor so `poll` drains it promptly.
+fn send(events: &Sender<RecorderEvent>, wake: Option<&Waker>, event: RecorderEvent) {
+    let _ = events.send(event);
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
 /// Runs the recording thread until the UI drops the command sender.
-pub fn run(commands: Receiver<RecorderCommand>, events: Sender<RecorderEvent>) {
+pub fn run(
+    commands: Receiver<RecorderCommand>,
+    events: Sender<RecorderEvent>,
+    wake: Option<Waker>,
+) {
     let mut session: Option<RecordingSession> = None;
     let mut last_key = String::new();
 
-    let emit =
-        |session: &RecordingSession, last_key: &mut String, events: &Sender<RecorderEvent>| {
-            let snapshot = session.snapshot().clone();
-            let key = format!(
-                "{:?}|{}|{:.1}|{}",
-                snapshot.phase,
-                snapshot.countdown,
-                snapshot.elapsed,
-                snapshot.warnings.len()
-            );
-            if key != *last_key {
-                *last_key = key;
-                let _ = events.send(RecorderEvent::Snapshot(Box::new(snapshot)));
-            }
-        };
+    let emit = |session: &RecordingSession,
+                last_key: &mut String,
+                events: &Sender<RecorderEvent>,
+                wake: Option<&Waker>| {
+        let snapshot = session.snapshot().clone();
+        let key = format!(
+            "{:?}|{}|{:.1}|{}",
+            snapshot.phase,
+            snapshot.countdown,
+            snapshot.elapsed,
+            snapshot.warnings.len()
+        );
+        if key != *last_key {
+            *last_key = key;
+            send(events, wake, RecorderEvent::Snapshot(Box::new(snapshot)));
+        }
+    };
 
     loop {
         let timeout = if session.is_some() {
@@ -107,13 +124,21 @@ pub fn run(commands: Receiver<RecorderCommand>, events: Sender<RecorderEvent>) {
                                 ),
                             })
                             .collect();
-                        let _ = events.send(RecorderEvent::Catalog {
-                            surfaces,
-                            devices: Devices::from_catalog(&list_devices()),
-                        });
+                        send(
+                            &events,
+                            wake.as_ref(),
+                            RecorderEvent::Catalog {
+                                surfaces,
+                                devices: Devices::from_catalog(&list_devices()),
+                            },
+                        );
                     }
                     Err(error) => {
-                        let _ = events.send(RecorderEvent::Failed(error.to_string()));
+                        send(
+                            &events,
+                            wake.as_ref(),
+                            RecorderEvent::Failed(error.to_string()),
+                        );
                     }
                 }
             }
@@ -122,35 +147,54 @@ pub fn run(commands: Receiver<RecorderCommand>, events: Sender<RecorderEvent>) {
                     let _ = old.cancel();
                 }
                 last_key.clear();
-                match start_session(*options, media_dir) {
+                match start_session(*options, media_dir, events.clone(), wake.clone()) {
                     Ok(fresh) => {
-                        emit(&fresh, &mut last_key, &events);
+                        emit(&fresh, &mut last_key, &events, wake.as_ref());
                         session = Some(fresh);
                     }
+                    Err(CaptureError::Cancelled) => {
+                        send(&events, wake.as_ref(), RecorderEvent::Cancelled);
+                    }
                     Err(error) => {
-                        let _ = events.send(RecorderEvent::Failed(error.to_string()));
+                        send(
+                            &events,
+                            wake.as_ref(),
+                            RecorderEvent::Failed(error.to_string()),
+                        );
                     }
                 }
             }
             Ok(RecorderCommand::TogglePause) => {
                 if let Some(active) = session.as_mut() {
                     active.toggle_pause();
-                    emit(active, &mut last_key, &events);
+                    emit(active, &mut last_key, &events, wake.as_ref());
                 }
             }
             Ok(RecorderCommand::Stop) => {
                 if let Some(mut active) = session.take() {
                     match active.stop() {
                         Ok(Some(result)) => {
-                            let _ = events.send(RecorderEvent::Finished(Box::new(result)));
+                            send(
+                                &events,
+                                wake.as_ref(),
+                                RecorderEvent::Finished(Box::new(result)),
+                            );
                         }
                         Ok(None) => {
-                            let _ = events.send(RecorderEvent::Failed(
-                                "The take ended before any frames were recorded.".to_owned(),
-                            ));
+                            send(
+                                &events,
+                                wake.as_ref(),
+                                RecorderEvent::Failed(
+                                    "The take ended before any frames were recorded.".to_owned(),
+                                ),
+                            );
                         }
                         Err(error) => {
-                            let _ = events.send(RecorderEvent::Failed(error.to_string()));
+                            send(
+                                &events,
+                                wake.as_ref(),
+                                RecorderEvent::Failed(error.to_string()),
+                            );
                         }
                     }
                     last_key.clear();
@@ -165,7 +209,7 @@ pub fn run(commands: Receiver<RecorderCommand>, events: Sender<RecorderEvent>) {
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(active) = session.as_mut() {
                     let _ = active.tick();
-                    emit(active, &mut last_key, &events);
+                    emit(active, &mut last_key, &events, wake.as_ref());
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -182,6 +226,8 @@ pub fn run(commands: Receiver<RecorderCommand>, events: Sender<RecorderEvent>) {
 fn start_session(
     options: RecordingOptions,
     media_dir: PathBuf,
+    events: Sender<RecorderEvent>,
+    wake: Option<Waker>,
 ) -> Result<RecordingSession, CaptureError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
     let mut config = SessionConfig::new(media_dir)
@@ -204,7 +250,24 @@ fn start_session(
         options.system_audio_device_id.clone(),
     );
     let mut session = RecordingSession::new(backend, config);
-    session.start(&options)?;
+    // Subscribing before `start` lets the UI show `Preparing` while the OS picker is modal;
+    // `start` blocks on that dialog, so the outer loop cannot emit until it returns. The gate
+    // turns the listener off afterwards, where `emit` handles snapshots with de-duplication.
+    let listening = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let gate = Arc::clone(&listening);
+    let listener_wake = wake.clone();
+    session.subscribe(move |snapshot| {
+        if gate.load(std::sync::atomic::Ordering::Relaxed) {
+            send(
+                &events,
+                listener_wake.as_ref(),
+                RecorderEvent::Snapshot(Box::new(snapshot.clone())),
+            );
+        }
+    });
+    let started = session.start(&options);
+    listening.store(false, std::sync::atomic::Ordering::Relaxed);
+    started?;
     Ok(session)
 }
 
