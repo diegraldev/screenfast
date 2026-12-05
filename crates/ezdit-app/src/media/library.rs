@@ -10,6 +10,7 @@ use ezdit_model::{AssetId, MediaKind, ProjectAsset};
 use thiserror::Error;
 
 use super::preview::HoverPreview;
+use super::thumbs::{PreviewTarget, ThumbnailCache};
 
 /// Where an asset came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -324,6 +325,14 @@ pub struct MediaLibrary {
     pub dragging: bool,
     /// Hover/scrub preview state.
     pub preview: HoverPreview,
+    /// The card under the pointer, for its hover controls.
+    pub(crate) hovered: Option<AssetId>,
+    /// Asynchronous stills and the animated hover preview.
+    pub(crate) thumbs: ThumbnailCache,
+    /// The panel's laid-out window rect, for telling a scrub from a timeline drop.
+    panel_rect: Option<[f32; 4]>,
+    /// Clock of the previous preview tick, for advancing the loop.
+    preview_clock: f64,
     /// The relink dialog, when open.
     pub relink: Option<Relink>,
     /// Last import or storage message.
@@ -478,6 +487,9 @@ impl MediaLibrary {
         if self.selected.as_ref() == Some(id) {
             self.selected = None;
         }
+        if self.hovered.as_ref() == Some(id) {
+            self.hovered = None;
+        }
         if self.assets.is_empty() {
             self.status = LibraryStatus::Empty;
         }
@@ -569,14 +581,71 @@ impl MediaLibrary {
         self.preview.enter(id, kind, duration, clock);
     }
 
-    /// Ends the hover preview.
+    /// Ends the hover preview and silences any snippet right away.
     pub fn hover_leave(&mut self) {
         self.preview.leave();
+        self.thumbs.stop();
     }
 
-    /// Advances the hover preview; returns `true` when visible state changed.
+    /// Tracks which card the pointer is over, for its hover controls.
+    pub fn set_hovered(&mut self, id: Option<AssetId>) {
+        self.hovered = id;
+    }
+
+    /// Records the panel's laid-out window rect `[x, y, w, h]` from a Rune layout report.
+    pub fn set_panel_rect(&mut self, rect: [f32; 4]) {
+        if self.panel_rect != Some(rect) {
+            self.panel_rect = Some(rect);
+        }
+    }
+
+    /// Whether a window point is still over the media panel.
+    ///
+    /// Falls back to the panel's metric width until the first layout report arrives, so a very
+    /// early gesture behaves like the shell's default column.
+    #[must_use]
+    pub fn panel_contains(&self, point: [f32; 2]) -> bool {
+        let [x, y, width, height] =
+            self.panel_rect
+                .unwrap_or([0.0, 0.0, crate::theme::metrics::MEDIA_W, f32::MAX]);
+        point[0] >= x && point[0] <= x + width && point[1] >= y && point[1] <= y + height
+    }
+
+    /// Clears the hover state only when `id` is still the hovered card.
+    pub fn clear_hovered(&mut self, id: &AssetId) {
+        if self.hovered.as_ref() == Some(id) {
+            self.hovered = None;
+        }
+    }
+
+    /// Whether `id` is the card under the pointer.
+    #[must_use]
+    pub fn is_hovered(&self, id: &AssetId) -> bool {
+        self.hovered.as_ref() == Some(id)
+    }
+
+    /// Advances the hover preview and thumbnail work; returns `true` when visible state changed.
     pub fn tick(&mut self, clock: f64) -> bool {
-        self.preview.tick(clock)
+        let mut changed = self.preview.tick(clock);
+        let dt = (clock - self.preview_clock).max(0.0);
+        self.preview_clock = clock;
+        if self.preview.playing().is_some() {
+            self.preview.advance(dt);
+            changed = true;
+        }
+        let filter = self.filter;
+        self.thumbs
+            .sync(self.assets.iter().filter(|asset| filter.matches(asset)));
+        let target = self.preview.playing().and_then(|active| {
+            let asset = self.assets.iter().find(|asset| asset.id == active.id)?;
+            Some(PreviewTarget {
+                id: asset.id.clone(),
+                kind: asset.kind,
+                path: asset.path.clone(),
+            })
+        });
+        changed |= self.thumbs.tick(clock, target);
+        changed
     }
 
     /// Scrub preview for `id` at `fraction` of the source.
@@ -854,6 +923,19 @@ mod tests {
         assert!(library.assets.is_empty());
         assert_eq!(library.status, LibraryStatus::Empty);
         assert_eq!(library.pending_removals, vec![AssetId::from("a")]);
+    }
+
+    #[test]
+    fn panel_bounds_distinguish_a_scrub_from_a_timeline_drop() {
+        let mut library = MediaLibrary::demo(Vec::new());
+        assert!(library.panel_contains([200.0, 400.0]), "metric fallback");
+        assert!(!library.panel_contains([300.0, 400.0]));
+        library.set_panel_rect([0.0, 48.0, 320.0, 400.0]);
+        assert!(library.panel_contains([300.0, 300.0]));
+        assert!(
+            !library.panel_contains([300.0, 500.0]),
+            "below the panel is the timeline"
+        );
     }
 
     #[test]
