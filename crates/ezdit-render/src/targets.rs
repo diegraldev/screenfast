@@ -113,6 +113,94 @@ impl OffscreenTarget {
     }
 }
 
+/// A reusable GPU→CPU readback buffer for one target size.
+///
+/// The preview renders every frame on a worker thread and copies it back; creating a staging
+/// buffer per frame would allocate on every tick. This keeps one buffer sized to the target and
+/// only recreates it when the target is resized.
+pub struct TargetReader {
+    buffer: wgpu::Buffer,
+    width: u32,
+    height: u32,
+    padded: usize,
+}
+
+impl TargetReader {
+    /// Creates a readback buffer sized for `target`.
+    pub fn new(device: &wgpu::Device, target: &OffscreenTarget) -> Result<Self, RenderError> {
+        let padded = Self::padded_row(target.width);
+        let size = (padded * target.height as usize) as wgpu::BufferAddress;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ezdit-readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Ok(Self {
+            buffer,
+            width: target.width,
+            height: target.height,
+            padded,
+        })
+    }
+
+    fn padded_row(width: u32) -> usize {
+        (width as usize * 4).div_ceil(256) * 256
+    }
+
+    /// Copies `target` back to tightly packed BGRA8/RGBA8 bytes.
+    ///
+    /// Blocks the calling thread until the GPU finishes; call it off the UI thread.
+    pub fn read(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &OffscreenTarget,
+    ) -> Vec<u8> {
+        if target.width != self.width || target.height != self.height {
+            return target.read_rgba(device, queue);
+        }
+        let unpadded = target.width as usize * 4;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ezdit-readback"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.padded as u32),
+                    rows_per_image: Some(target.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: target.width,
+                height: target.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        self.buffer.map_async(wgpu::MapMode::Read, .., |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        let mut out = vec![0u8; unpadded * target.height as usize];
+        if let Ok(mapped) = self.buffer.get_mapped_range(..) {
+            for row in 0..target.height as usize {
+                let source = &mapped[row * self.padded..row * self.padded + unpadded];
+                out[row * unpadded..(row + 1) * unpadded].copy_from_slice(source);
+            }
+        }
+        self.buffer.unmap();
+        out
+    }
+}
+
 /// Internal targets recreated only on resize.
 pub(crate) struct TargetSet {
     /// The composited scene at render resolution.

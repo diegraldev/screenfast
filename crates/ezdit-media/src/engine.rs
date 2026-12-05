@@ -70,39 +70,49 @@ impl PreviewPump {
             .name(format!("ezdit-preview-{}", asset.as_str()))
             .spawn(move || {
                 let frame_step = 1.0 / fps.max(1.0);
-                while let Some(time) = shared.wait_for_request() {
-                    if shared.stopped.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if cache.lock().find(&thread_asset, time).is_some() {
-                        continue;
-                    }
-                    let decoded = match worker.frame(time, SeekMode::Play) {
-                        Ok(frame) => frame,
-                        Err(error) => {
-                            tracing::debug!(
-                                asset = %thread_asset.as_str(),
-                                error = %error,
-                                "preview frame decode failed"
-                            );
-                            continue;
+                while let Some(start) = shared.wait_for_request() {
+                    // Decode the playhead and a short look-ahead window one frame at a time, so a
+                    // newer playhead can cut the window short instead of waiting for a whole
+                    // batch to finish. Frames already in the cache are skipped.
+                    let mut time = start;
+                    let mut steps = 0_usize;
+                    loop {
+                        if shared.stopped.load(Ordering::Relaxed) {
+                            return;
                         }
-                    };
-                    insert_preview_frame(&cache, &thread_asset, decoded);
-                    if look_ahead == 0 {
-                        continue;
-                    }
-                    match worker.prefetch(time + frame_step, look_ahead) {
-                        Ok(frames) => {
-                            for frame in frames {
+                        if cache.lock().find(&thread_asset, time).is_some() {
+                            // This instant is already cached; move one source frame ahead.
+                            time += frame_step;
+                        } else {
+                            let decoded = match worker.preview_frames(time) {
+                                Ok(frames) => frames,
+                                Err(error) => {
+                                    tracing::debug!(
+                                        asset = %thread_asset.as_str(),
+                                        error = %error,
+                                        "preview frame decode failed"
+                                    );
+                                    break;
+                                }
+                            };
+                            let mut next = time;
+                            for frame in decoded {
+                                next = frame.timestamp + frame.duration.max(frame_step);
                                 insert_preview_frame(&cache, &thread_asset, frame);
                             }
+                            // Always make progress, even for a zero-duration frame.
+                            time = if next > time { next } else { time + frame_step };
                         }
-                        Err(error) => tracing::debug!(
-                            asset = %thread_asset.as_str(),
-                            error = %error,
-                            "preview look-ahead decode failed"
-                        ),
+                        steps += 1;
+                        if steps > look_ahead {
+                            break;
+                        }
+                        if let Some(next) = shared.take_pending() {
+                            // The playhead moved; drop the rest of this window and serve the new
+                            // target. What we already decoded stays cached.
+                            time = next;
+                            steps = 0;
+                        }
                     }
                 }
             });
@@ -132,15 +142,26 @@ impl PreviewPump {
         target.take()
     }
 
+    /// Takes a playhead request that arrived while the pump was decoding ahead.
+    fn take_pending(&self) -> Option<f64> {
+        self.target.lock().take()
+    }
+
     fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.wake.notify_all();
     }
 }
 
-/// Converts a decoded frame to RGBA on the pump thread and caches it for the preview.
+/// Caches a decoded playback frame for the preview.
+///
+/// Playback decodes straight to RGBA, so the common case is a move with no conversion. A frame
+/// that still arrives as YUV is converted here, on the pump thread, never on the UI thread.
 fn insert_preview_frame(cache: &Mutex<FrameCache>, asset: &AssetId, decoded: DecodedFrame) {
-    let pixels = decoded.pixels.to_rgba8(&decoded.color);
+    let pixels = match decoded.pixels {
+        FramePixels::Rgba8 { .. } => decoded.pixels,
+        other => other.to_rgba8(&decoded.color),
+    };
     let frame = CachedFrame::new(
         asset.clone(),
         decoded.timestamp,

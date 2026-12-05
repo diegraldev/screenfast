@@ -18,6 +18,33 @@ pub const DPR_CAP: f64 = 2.0;
 const MIN_TARGET_SIDE: f64 = 16.0;
 /// Largest offscreen target side, in pixels; keeps a 8K canvas bounded on modest GPUs.
 const MAX_TARGET_SIDE: f64 = 4096.0;
+/// Widest playback target. Active playback keeps the compositor comfortably under 4 ms.
+pub const MAX_PLAYBACK_WIDTH: u32 = 1280;
+/// Tallest playback target.
+pub const MAX_PLAYBACK_HEIGHT: u32 = 720;
+
+/// Caps a render size for active playback, preserving the composition's aspect.
+///
+/// A paused or scrubbing preview renders at full resolution; once the transport is running the
+/// target is bounded so a 4K stage never costs a 4K composite for a picture that is only on
+/// screen for 16 ms.
+#[must_use]
+pub fn cap_for_playback(pixels: [u32; 2]) -> [u32; 2] {
+    let width = f64::from(pixels[0].max(1));
+    let height = f64::from(pixels[1].max(1));
+    let scale = (f64::from(MAX_PLAYBACK_WIDTH) / width)
+        .min(f64::from(MAX_PLAYBACK_HEIGHT) / height)
+        .min(1.0);
+    if scale >= 1.0 {
+        return [pixels[0].max(1), pixels[1].max(1)];
+    }
+    let capped_width = (width * scale).round().max(2.0) as u32;
+    let capped_height = (height * scale).round().max(2.0) as u32;
+    [
+        capped_width.min(MAX_PLAYBACK_WIDTH),
+        capped_height.min(MAX_PLAYBACK_HEIGHT),
+    ]
+}
 
 /// How the composition fills the stage before any manual zoom.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -445,6 +472,16 @@ mod tests {
             .expect("zoomed");
         assert!((zoomed.scale - base.scale * 2.0).abs() < 1e-6);
         assert!(zoomed.offset_x <= 0.0, "zoom crops around the anchor");
+    }
+
+    #[test]
+    fn playback_cap_keeps_the_aspect_and_full_quality_when_small() {
+        assert_eq!(cap_for_playback([960, 540]), [960, 540]);
+        assert_eq!(cap_for_playback([1920, 1080]), [1280, 720]);
+        assert_eq!(cap_for_playback([2560, 1440]), [1280, 720]);
+        let tall = cap_for_playback([800, 1600]);
+        assert_eq!(tall[0], 360, "height is the limiting side");
+        assert_eq!(tall[1], 720);
     }
 
     #[test]

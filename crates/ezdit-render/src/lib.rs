@@ -48,7 +48,7 @@ use thiserror::Error;
 pub use caption_pass::CaptionTheme;
 pub use compositor::{Compositor, RENDER_SCALES, next_render_scale};
 pub use device::GpuContext;
-pub use targets::OffscreenTarget;
+pub use targets::{OffscreenTarget, TargetReader};
 pub use texture::{MatteHandle, TextureHandle};
 
 /// Renderer errors.
