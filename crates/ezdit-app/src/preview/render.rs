@@ -1,23 +1,12 @@
-//! Feeds compositor frames into Rune's preview surface.
+//! Legacy readback renderer for headless thumbnails and tests.
 //!
-//! `ezdit-render` owns the GPU; Rune owns the window swapchain. One [`PreviewRenderer`] per app
-//! drives a **dedicated render worker thread** that builds the [`Scene`], renders it offscreen at
-//! the stage's real pixel size and copies the BGRA bytes back. The UI thread only posts the latest
-//! job (coalesced, so a slow frame never queues a backlog) and presents finished frames with
-//! [`crate::app::present_bgra`]. It never waits on `device.poll`, never blocks on a GPU→CPU copy
-//! and never drops the last good picture while a frame is in flight.
+//! The live editor no longer uses this path: [`crate::preview::PreviewCompositor`] renders on
+//! Rune's own GPU device and blits into the stage with zero readback. [`PreviewRenderer`] stays
+//! for headless tooling that needs CPU pixels (and keeps the golden colour tests honest).
 //!
 //! Frames come from the shared [`ezdit_media::MediaEngine`] through [`CombinedSource`]: registered
 //! media (imports, recordings, opened bundles) decodes through FFmpeg on the engine's own pump,
 //! while clips that carry no `mediaId` fall back to `ezdit-media`'s procedural demo frames.
-//!
-//! # Why not zero-copy?
-//!
-//! Rune can draw into its own swapchain from a custom `rune::compose::Compositor`, which would
-//! avoid the readback entirely. That compositor is passed when the `AppSpec` is built in
-//! `app.rs`; this module cannot install it. Everything here is already asynchronous and smooth, and
-//! the worker reuses its readback buffer, so the only remaining cost is the unavoidable
-//! GPU→CPU→GPU trip that `NativeSurface::push_bytes` requires.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -598,7 +587,7 @@ impl WorkerState {
     }
 }
 
-fn zoom_plan(project: &Project) -> ZoomPlan {
+pub(crate) fn zoom_plan(project: &Project) -> ZoomPlan {
     ZoomPlan {
         segments: project.zooms.clone().unwrap_or_default(),
         keyframes: Vec::new(),
@@ -639,7 +628,7 @@ struct PreparedFrame {
 /// engine returns the latest decoded RGBA frame (or `None` before the first one) and schedules
 /// decoding on its own pump, so the render thread never waits on FFmpeg.
 #[derive(Default)]
-struct CombinedSource {
+pub(crate) struct CombinedSource {
     engine: Option<Arc<MediaEngine>>,
     demo: Option<DemoFrameSource>,
     demo_ready: bool,
@@ -647,7 +636,30 @@ struct CombinedSource {
 }
 
 impl CombinedSource {
-    fn prepare_scene(&mut self, scene: &ezdit_scene::Scene) {
+    pub(crate) fn set_engine(&mut self, engine: Option<Arc<MediaEngine>>) {
+        self.engine = engine;
+    }
+
+    pub(crate) fn clear_frames(&mut self) {
+        self.frames.clear();
+    }
+
+    /// Rebuilds the procedural demo fixtures for a new project.
+    pub(crate) fn reset_demo(&mut self, project: &Arc<Project>) {
+        self.demo = Some(DemoFrameSource::new(project));
+        self.demo_ready = true;
+        self.frames.clear();
+    }
+
+    /// Updates the demo fixtures when an existing project's clips change.
+    pub(crate) fn update_demo(&mut self, project: &Arc<Project>) {
+        if let Some(demo) = self.demo.as_mut() {
+            demo.update(project);
+        }
+        self.frames.clear();
+    }
+
+    pub(crate) fn prepare_scene(&mut self, scene: &ezdit_scene::Scene) {
         // Keep the cache to the current frame's layers; a scrub session would otherwise grow it
         // without bound.
         let mut wanted = std::collections::HashSet::new();

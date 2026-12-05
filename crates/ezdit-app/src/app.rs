@@ -2829,12 +2829,14 @@ pub fn run() {
     let (hud_tx, hud_rx) = channel();
     let bridge = Arc::new(Mutex::new(recorder::hud::HudBridge::new(hud_tx)));
     let state_bridge = Arc::clone(&bridge);
-    let mut app = rune::App::new(spec()).init(move || {
-        let mut state = App::new();
-        state.hud_bridge = Some(state_bridge);
-        state.hud_messages = Some(hud_rx);
-        state
-    });
+    let mut app = rune::App::new(spec())
+        .compositor(crate::preview::PreviewCompositor::new())
+        .init(move || {
+            let mut state = App::new();
+            state.hud_bridge = Some(state_bridge);
+            state.hud_messages = Some(hud_rx);
+            state
+        });
     let overlay = app.overlay(
         recorder::hud::overlay_spec(),
         recorder::hud::HudWindow::new(Arc::clone(&bridge)),

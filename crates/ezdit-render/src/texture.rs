@@ -4,7 +4,7 @@
 //! mirrors `src/engine/render/texture.ts`: scrubbing and 60 fps playback never re-upload an
 //! unchanged frame, and the last good frame stays resident while the next one decodes.
 
-use crate::yuv::{i420_to_rgba, nv12_to_rgba};
+use crate::yuv::{YuvConverter, i420_to_rgba, nv12_to_rgba};
 use crate::{FrameData, FrameRef, FrameSource};
 use ezdit_core::{AssetId, ClipId};
 use ezdit_scene::MatteFrame;
@@ -39,8 +39,15 @@ pub struct MatteHandle {
 struct Entry {
     handle: TextureHandle,
     identity: u64,
-    /// Owned texture for CPU uploads; `None` for external views.
+    /// Owned texture for CPU uploads or the GPU NV12 output; `None` for external views.
     texture: Option<wgpu::Texture>,
+    /// Reused NV12 plane textures for the GPU converter.
+    planes: Option<YuvPlanes>,
+}
+
+struct YuvPlanes {
+    y: wgpu::Texture,
+    uv: wgpu::Texture,
 }
 
 /// Per-asset frame texture cache.
@@ -49,6 +56,8 @@ pub(crate) struct TextureCache {
     /// Scratch buffer reused by YUV conversion so steady-state frames do not allocate twice.
     rgba_scratch: Vec<u8>,
     next_id: std::cell::Cell<u64>,
+    /// Lazily built GPU BT.709 converter for NV12 planes.
+    yuv: Option<YuvConverter>,
 }
 
 impl TextureCache {
@@ -57,6 +66,7 @@ impl TextureCache {
             entries: HashMap::new(),
             rgba_scratch: Vec::new(),
             next_id: std::cell::Cell::new(1),
+            yuv: None,
         }
     }
 
@@ -111,9 +121,23 @@ impl TextureCache {
                     handle: handle.clone(),
                     identity,
                     texture: None,
+                    planes: None,
                 },
             );
             return Some(handle);
+        }
+
+        if let FrameData::Nv12 { y, uv } = frame.data {
+            return self.ensure_nv12(
+                device,
+                queue,
+                asset,
+                identity,
+                y,
+                uv,
+                frame.width,
+                frame.height,
+            );
         }
 
         // Take the scratch buffer out so the returned slice does not borrow `self` while the
@@ -139,6 +163,7 @@ impl TextureCache {
                     },
                     identity,
                     texture: Some(texture),
+                    planes: None,
                 },
             );
         }
@@ -188,6 +213,96 @@ impl TextureCache {
         Some(handle)
     }
 
+    /// Uploads NV12 planes and converts them to RGBA on the GPU.
+    ///
+    /// Two plane textures feed the BT.709 converter into the entry's `Rgba8Unorm` output, which
+    /// the layer pass then samples exactly like a CPU-uploaded frame.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_nv12(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        asset: &AssetId,
+        identity: u64,
+        y: &[u8],
+        uv: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Option<TextureHandle> {
+        let (w, h) = (width as usize, height as usize);
+        let y_len = w.checked_mul(h)?;
+        let uv_len = w.checked_mul(h.div_ceil(2))?;
+        if width == 0 || height == 0 || y.len() < y_len || uv.len() < uv_len {
+            return None;
+        }
+        let uv_width = width.div_ceil(2).max(1);
+        let uv_height = height.div_ceil(2).max(1);
+
+        if !self.entries.contains_key(asset) {
+            let id = self.allocate_id();
+            let (texture, view) = create_rgba_texture(device, width, height);
+            self.entries.insert(
+                asset.clone(),
+                Entry {
+                    handle: TextureHandle {
+                        view,
+                        width,
+                        height,
+                        id,
+                    },
+                    identity,
+                    texture: Some(texture),
+                    planes: None,
+                },
+            );
+        }
+        let entry = self.entries.get_mut(asset)?;
+
+        let size_matches = entry.handle.width == width && entry.handle.height == height;
+        if !size_matches || entry.texture.is_none() {
+            let (texture, view) = create_rgba_texture(device, width, height);
+            entry.texture = Some(texture);
+            entry.handle = TextureHandle {
+                view,
+                width,
+                height,
+                id: self.next_id.get(),
+            };
+            entry.planes = None;
+        }
+
+        let planes_match = entry
+            .planes
+            .as_ref()
+            .is_some_and(|planes| planes.y.width() == width && planes.y.height() == height);
+        if !planes_match {
+            entry.planes = Some(YuvPlanes {
+                y: create_plane_texture(device, width, height, wgpu::TextureFormat::R8Unorm),
+                uv: create_plane_texture(
+                    device,
+                    uv_width,
+                    uv_height,
+                    wgpu::TextureFormat::Rg8Unorm,
+                ),
+            });
+        }
+
+        let planes = entry.planes.as_ref()?;
+        let id = self.next_id.get();
+        self.next_id.set(id.wrapping_add(1));
+        upload_plane(queue, &planes.y, y, width, height, 1);
+        upload_plane(queue, &planes.uv, uv, uv_width, uv_height, 2);
+        if self.yuv.is_none() {
+            self.yuv = Some(YuvConverter::new(device));
+        }
+        let converter = self.yuv.as_ref()?;
+        let output = entry.texture.as_ref()?;
+        converter.convert(device, queue, &planes.y, &planes.uv, output);
+        entry.identity = identity;
+        entry.handle.id = id;
+        Some(entry.handle.clone())
+    }
+
     /// Drops every cached texture.
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
@@ -227,11 +342,64 @@ fn create_rgba_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
+}
+
+fn create_plane_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ezdit-yuv-plane"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn upload_plane(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    components: u32,
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * components),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 fn matte_identity(frame: &MatteFrame) -> u64 {
@@ -431,6 +599,30 @@ mod tests {
                 .ensure(&context.device, &context.queue, &Missing, &asset, 0.0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn nv12_planes_convert_on_the_gpu() {
+        struct Planes;
+        impl FrameSource for Planes {
+            fn frame<'a>(&'a self, _asset: &AssetId, _time: f64) -> Option<FrameRef<'a>> {
+                // Neutral grey: limited-range mid luma and centred chroma.
+                Some(FrameRef::nv12(&[128; 4], &[128; 2], 2, 2))
+            }
+        }
+        let context = GpuContext::new().expect("headless device");
+        let mut cache = TextureCache::new();
+        let handle = cache
+            .ensure(
+                &context.device,
+                &context.queue,
+                &Planes,
+                &AssetId::from("clip"),
+                0.0,
+            )
+            .expect("the GPU converter produced a texture");
+        assert_eq!((handle.width, handle.height), (2, 2));
+        assert!(cache.yuv.is_some(), "the NV12 GPU pass is built lazily");
     }
 
     #[test]

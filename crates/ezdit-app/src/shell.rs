@@ -307,10 +307,25 @@ fn transport_bar(app: &App) -> El {
                 .font(TextStyle::new(10.5, 460.0).mono())
                 .color(p.faint),
         )
-        .child(ui::segmented(
-            &["Fit", "Fill"],
-            app.settings.fit,
-            |s: &mut App, index| s.set_fit(index),
+        .child(ui::button(
+            "Center",
+            Variant::Ghost,
+            Size::Sm,
+            |s: &mut App| {
+                if crate::preview::actions::center_canvas(&mut s.store, s.transport.time()) {
+                    s.preview.request_render();
+                }
+            },
+        ))
+        .child(ui::button(
+            "Fit",
+            Variant::Ghost,
+            Size::Sm,
+            |s: &mut App| {
+                if crate::preview::actions::fit_canvas(&mut s.store, s.transport.time()) {
+                    s.preview.request_render();
+                }
+            },
         ))
 }
 

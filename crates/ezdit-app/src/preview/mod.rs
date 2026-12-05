@@ -1,29 +1,31 @@
-//! The preview workstream: stage viewport, selection overlay and compositor feed.
+//! The preview workstream: stage viewport, selection overlay and zero-copy compositor feed.
 //!
-//! [`overlay::stage`] is the element tree the shell embeds in the centre column. It draws the
-//! Rune [`NativeSurface`](rune::NativeSurface) at the project aspect and layers direct
-//! manipulation on top: crisp resize/rotate handles, snapping guides, marquee selection, inline
-//! crop handles and blur-block editing.
+//! [`overlay::stage`] is the element tree the shell embeds in the centre column. It reserves an
+//! [`effect`](rune::El::effect) slot tagged [`PREVIEW_MARK`]; [`PreviewCompositor`] renders the
+//! project onto Rune's own GPU device and blits it into that slot. On top, direct manipulation
+//! draws crisp resize/rotate handles, snapping guides, marquee selection, inline crop handles and
+//! blur-block editing.
 //!
 //! Gestures mutate the document through [`Store`] transactions: one pointer drag is exactly one
-//! undo entry. All geometry is pure (`gesture`, `viewport`) and covered by headless tests; the
-//! GPU path lives in `render`.
+//! undo entry. All geometry is pure (`gesture`, `viewport`, `actions`) and covered by headless
+//! tests; the GPU path lives in `gpu`.
 
+pub mod actions;
 pub mod gesture;
+pub mod gpu;
 pub mod overlay;
 pub mod render;
 pub mod viewport;
 pub mod welcome;
 
+pub use gpu::{PREVIEW_MARK, PreviewCompositor};
 pub use overlay::stage;
 pub use viewport::{FitMode, ViewportState, cap_for_playback};
 pub use welcome::welcome;
 
-use std::sync::Arc;
-
 use ezdit_core::{Point, Rect, Viewport};
 use ezdit_editor::preview_gestures::{self, SnapGuide};
-use ezdit_model::{BlurBlockId, ClipId, CropRect, Project, Store, Transform};
+use ezdit_model::{BlurBlockId, ClipId, CropRect, Store, Transform};
 use rune::{Key, KeyEvent, NativeSurface};
 
 use crate::preview::render::PreviewRenderer;
@@ -50,15 +52,11 @@ pub struct Preview {
     pub marquee: Option<Rect>,
     /// Human-readable renderer status, shown over the stage.
     pub status: Option<String>,
-    /// The compositor feed.
+    /// The compositor feed (legacy CPU-upload path, kept for headless thumbnails).
     pub renderer: PreviewRenderer,
+    /// Last status reported to the shell, so `tick` only wakes the UI on a change.
+    reported_status: Option<String>,
     dirty: bool,
-    last_time: f64,
-    /// True while the transport is advancing frame by frame, so the target can be capped.
-    playing: bool,
-    /// Project snapshot rendered last, compared by pointer so any store edit (inspector,
-    /// background, timeline, undo) marks the preview dirty on the very next poll.
-    last_project: Option<Arc<Project>>,
 }
 
 impl Preview {
@@ -77,10 +75,8 @@ impl Preview {
             marquee: None,
             status: None,
             renderer: PreviewRenderer::new(),
+            reported_status: None,
             dirty: true,
-            last_time: f64::NAN,
-            playing: false,
-            last_project: None,
         }
     }
 
@@ -133,68 +129,20 @@ impl Preview {
         }
     }
 
-    /// Renders when the clock moved or the view changed.
+    /// Polls preview-owned state.
     ///
-    /// The GPU work happens on the render worker: this only posts the newest job (coalescing any
-    /// unstarted one) and presents a frame that finished since the last poll. Returns `true` when
-    /// the preview is animating so the shell keeps polling; it is never `true` while idle.
-    pub fn tick(&mut self, time: f64, store: &Store, surface: &NativeSurface, dpr: f64) -> bool {
+    /// The GPU work belongs to [`PreviewCompositor`], which reads the store, transport and view
+    /// directly and renders in Rune's own frame. This only returns `true` when the renderer's
+    /// status/error text changed, so a playing transport no longer rebuilds the whole UI tree at
+    /// 60 Hz. Synchronous edits already redraw through their own Rune handlers.
+    pub fn tick(&mut self, _time: f64, store: &Store, _surface: &NativeSurface, _dpr: f64) -> bool {
         self.sync_selection(store);
-        // Every store edit swaps the project `Arc`; identity is a cheap, exact revision check,
-        // so background/inspector/timeline changes redraw in this same poll cycle.
-        let project = store.project_arc();
-        let project_changed = self
-            .last_project
-            .as_ref()
-            .is_none_or(|last| !Arc::ptr_eq(last, &project));
-        if project_changed {
-            self.last_project = Some(Arc::clone(&project));
-            self.dirty = true;
+        self.dirty = false;
+        let changed = self.status != self.reported_status;
+        if changed {
+            self.reported_status.clone_from(&self.status);
         }
-        let delta = time - self.last_time;
-        let time_changed = delta.abs() >= 1e-9;
-        let must_render = self.dirty || time_changed;
-        if !must_render && !self.renderer.busy() {
-            self.playing = false;
-            return false;
-        }
-        if must_render {
-            // Playback advances the clock a display frame at a time; a jump or a still clock is a
-            // scrub or an edit, which keeps full resolution.
-            self.playing = time_changed && delta > 0.0 && delta <= 0.25;
-            let pixels = if self.playing {
-                cap_for_playback(self.view.render_size(dpr))
-            } else {
-                self.view.render_size(dpr)
-            };
-            let viewport = self.pixel_viewport(pixels);
-            self.last_time = time;
-            self.dirty = false;
-            if let Err(error) = self.renderer.submit(&project, time, pixels, viewport) {
-                if self.status.as_deref() != Some(error.as_str()) {
-                    tracing::error!(%error, "preview render failed");
-                }
-                self.status = Some(error);
-                return self.renderer.busy();
-            }
-        }
-        match self.renderer.present(surface) {
-            Ok(presented) => {
-                if self.renderer.error.is_none() {
-                    self.status = None;
-                } else {
-                    self.status = self.renderer.error.clone();
-                }
-                presented || self.renderer.busy()
-            }
-            Err(error) => {
-                if self.status.as_deref() != Some(error.as_str()) {
-                    tracing::error!(%error, "preview render failed");
-                }
-                self.status = Some(error);
-                self.renderer.busy()
-            }
-        }
+        changed
     }
 
     /// Handles preview-owned keys: Escape deselects, Delete removes, arrows nudge.
@@ -454,36 +402,43 @@ mod tests {
     }
 
     #[test]
-    fn idle_ticks_do_not_render() {
+    fn playback_ticks_do_not_rebuild_the_ui_tree() {
         let store = store();
         let surface = rune::NativeSurface::new();
         let mut preview = Preview::new(1920.0, 1080.0);
         preview.layout(960.0, 540.0);
         assert!(
+            !preview.tick(0.0, &store, &surface, 1.0),
+            "an unchanged status does not wake the UI"
+        );
+        assert!(
+            !preview.tick(1.0 / 60.0, &store, &surface, 1.0),
+            "a playing clock does not wake the UI"
+        );
+        assert!(
+            !preview.tick(2.0 / 60.0, &store, &surface, 1.0),
+            "playback never rebuilds the tree frame after frame"
+        );
+    }
+
+    #[test]
+    fn a_renderer_status_change_wakes_the_ui_once() {
+        let store = store();
+        let surface = rune::NativeSurface::new();
+        let mut preview = Preview::new(1920.0, 1080.0);
+        preview.layout(960.0, 540.0);
+        assert!(!preview.tick(0.0, &store, &surface, 1.0));
+        preview.status = Some("The preview renderer stopped.".to_string());
+        assert!(
             preview.tick(0.0, &store, &surface, 1.0),
-            "the first tick posts a frame"
-        );
-        // The worker presents asynchronously; poll until the first frame lands.
-        for _ in 0..2_000 {
-            if preview.renderer.frames > 0 {
-                break;
-            }
-            assert!(
-                preview.tick(0.0, &store, &surface, 1.0),
-                "the preview stays busy until the first frame lands"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert_eq!(preview.renderer.frames, 1, "one first frame is presented");
-        assert!(
-            !preview.tick(0.0, &store, &surface, 1.0),
-            "a tick with no clock or view change must not render"
+            "a new error text redraws the status overlay"
         );
         assert!(
             !preview.tick(0.0, &store, &surface, 1.0),
-            "idle preview stays idle frame after frame"
+            "the same status does not wake the UI again"
         );
-        assert_eq!(preview.renderer.frames, 1, "idle frames cost no GPU work");
+        preview.status = None;
+        assert!(preview.tick(0.0, &store, &surface, 1.0));
     }
 
     #[test]
@@ -509,21 +464,12 @@ mod tests {
     }
 
     #[test]
-    fn store_edits_re_render_the_preview_immediately() {
+    fn store_edits_redraw_through_their_handler_not_through_poll() {
         let mut store = store();
         let surface = rune::NativeSurface::new();
         let mut preview = Preview::new(1920.0, 1080.0);
         preview.layout(960.0, 540.0);
-        assert!(preview.tick(0.0, &store, &surface, 1.0));
-        for _ in 0..2_000 {
-            if preview.renderer.frames > 0 {
-                break;
-            }
-            preview.tick(0.0, &store, &surface, 1.0);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
         assert!(!preview.tick(0.0, &store, &surface, 1.0));
-        let frames = preview.renderer.frames;
 
         assert!(store.execute(
             "Rename project",
@@ -533,20 +479,8 @@ mod tests {
             }),
         ));
         assert!(
-            preview.tick(0.0, &store, &surface, 1.0),
-            "any store edit must request a new preview frame in the same poll"
-        );
-        for _ in 0..2_000 {
-            if preview.renderer.frames > frames {
-                break;
-            }
-            preview.tick(0.0, &store, &surface, 1.0);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert_eq!(
-            preview.renderer.frames,
-            frames + 1,
-            "the new frame is rendered, not just scheduled"
+            !preview.tick(0.0, &store, &surface, 1.0),
+            "the edit's own Rune handler redraws; poll must not rebuild the tree"
         );
     }
 
