@@ -291,45 +291,34 @@ pub(super) fn strip_lane(
     lane(app, key.to_owned(), top, height, label, Vec::new())
 }
 
-/// One track: header with mute/lock, clip lane and crossfade seams.
-pub(super) fn track_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64) -> El {
+/// The label column for a track: glyph, name and the mute/lock switches.
+fn track_header(
+    track_id: ezdit_model::TrackId,
+    glyph: &'static rune::text::Icon,
+    name: &str,
+    muted: bool,
+    locked: bool,
+    on_mute: impl Fn(&mut App) + 'static,
+    on_lock: impl Fn(&mut App) + 'static,
+) -> El {
     let p = palette();
-    let Some(track) = app
-        .store
-        .project()
-        .tracks
-        .iter()
-        .find(|track| track.id == row_layout.track_id)
-    else {
-        return el();
-    };
-    let top = row_layout.top - scroll_top;
-    let height = row_layout.height;
-    let track_id = track.id.clone();
-    let muted = track.muted;
-    let locked = track.locked;
-    let glyph = match track.kind {
-        TrackKind::Audio => &icons::Mic,
-        TrackKind::Video if track.name.eq_ignore_ascii_case("webcam") => &icons::Video,
-        TrackKind::Video => &icons::Monitor,
-    };
-    let label = row()
+    row()
         .grow(1.0)
         .min_w(0.0)
         .items_center()
         .gap(6.0)
         .child(rune::icon(glyph, 12.0).color(p.faint))
         .child(
-            text(track.name.clone())
+            text(name.to_owned())
                 .font(TextStyle::new(10.5, 500.0))
                 .color(if locked { p.ghost } else { p.muted })
                 .truncate(),
         )
         .child(el().grow(1.0))
         .child(
-            el().key(format!("timeline/track/{}/mute", track.id))
+            el().key(format!("timeline/track/{}/mute", track_id))
                 .role("switch")
-                .label(format!("Mute {}", track.name))
+                .label(format!("Mute {name}"))
                 .checked(muted)
                 .focusable(true)
                 .size(17.0, 15.0)
@@ -342,10 +331,7 @@ pub(super) fn track_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64
                     rune::Color::default()
                 })
                 .hover_fill(p.raised)
-                .on_press({
-                    let id = track_id.clone();
-                    move |s: &mut App| toggle_mute(s, &id)
-                })
+                .on_press(move |s: &mut App| on_mute(s))
                 .child(
                     text("M")
                         .font(TextStyle::new(8.5, 600.0).mono())
@@ -353,9 +339,9 @@ pub(super) fn track_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64
                 ),
         )
         .child(
-            el().key(format!("timeline/track/{}/lock", track.id))
+            el().key(format!("timeline/track/{}/lock", track_id))
                 .role("switch")
-                .label(format!("Lock {}", track.name))
+                .label(format!("Lock {name}"))
                 .checked(locked)
                 .focusable(true)
                 .size(17.0, 15.0)
@@ -363,16 +349,52 @@ pub(super) fn track_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64
                 .items_center()
                 .justify_center()
                 .hover_fill(p.raised)
-                .on_press({
-                    let id = track_id.clone();
-                    move |s: &mut App| toggle_lock(s, &id)
-                })
+                .on_press(move |s: &mut App| on_lock(s))
                 .child(rune::icon(&icons::Lock, 10.0).color(if locked {
                     p.steel
                 } else {
                     p.ghost
                 })),
-        );
+        )
+}
+
+/// One track: header with mute/lock, clip lane and crossfade seams.
+pub(super) fn track_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64) -> El {
+    let p = palette();
+    let Some(track) = app
+        .store
+        .project()
+        .tracks
+        .iter()
+        .find(|track| track.id == row_layout.track_id)
+    else {
+        return el();
+    };
+    if super::geometry::is_sfx_track(track) {
+        return sfx_lane(app, row_layout, scroll_top);
+    }
+    let top = row_layout.top - scroll_top;
+    let height = row_layout.height;
+    let glyph = match track.kind {
+        TrackKind::Audio => &icons::Mic,
+        TrackKind::Video if track.name.eq_ignore_ascii_case("webcam") => &icons::Video,
+        TrackKind::Video => &icons::Monitor,
+    };
+    let label = track_header(
+        track.id.clone(),
+        glyph,
+        &track.name,
+        track.muted,
+        track.locked,
+        {
+            let id = track.id.clone();
+            move |s: &mut App| toggle_mute(s, &id)
+        },
+        {
+            let id = track.id.clone();
+            move |s: &mut App| toggle_lock(s, &id)
+        },
+    );
 
     let range = app.timeline.visible_range();
     let mut blocks = Vec::new();
@@ -396,6 +418,68 @@ pub(super) fn track_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64
     lane(
         app,
         format!("timeline/track/{}", track.id),
+        top,
+        height,
+        label,
+        blocks,
+    )
+}
+
+/// The unified SFX lane: clicks and typing sounds share one clean row of solid blocks.
+pub(super) fn sfx_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64) -> El {
+    let Some(primary) = app
+        .store
+        .project()
+        .tracks
+        .iter()
+        .find(|track| track.id == row_layout.track_id)
+    else {
+        return el();
+    };
+    let top = row_layout.top - scroll_top;
+    let height = row_layout.height;
+    let muted = app
+        .store
+        .project()
+        .tracks
+        .iter()
+        .filter(|track| super::geometry::is_sfx_track(track))
+        .all(|track| track.muted);
+    let locked = app
+        .store
+        .project()
+        .tracks
+        .iter()
+        .filter(|track| super::geometry::is_sfx_track(track))
+        .all(|track| track.locked);
+    let label = track_header(
+        primary.id.clone(),
+        &icons::Volume,
+        "SFX",
+        muted,
+        locked,
+        super::toggle_sfx_mute,
+        super::toggle_sfx_lock,
+    );
+    let range = app.timeline.visible_range();
+    let mut blocks = Vec::new();
+    for track in app
+        .store
+        .project()
+        .tracks
+        .iter()
+        .filter(|track| super::geometry::is_sfx_track(track))
+    {
+        for clip in &track.clips {
+            if !clip_intersects_range(clip.start, clip.duration, range) {
+                continue;
+            }
+            blocks.push(clip_view(app, track, clip, height));
+        }
+    }
+    lane(
+        app,
+        "timeline/lane/sfx".to_owned(),
         top,
         height,
         label,
@@ -555,37 +639,6 @@ pub(super) fn blur_lane(app: &App, top: f64, scroll_top: f64, height: f64) -> El
         label,
         blocks,
     )
-}
-
-/// The add-track affordance under the lane stack.
-pub(super) fn add_track_row(_app: &App, top: f64) -> El {
-    let p = palette();
-    row()
-        .key("timeline/add-track")
-        .absolute(0.0, top as f32)
-        .w_full()
-        .h(super::ADD_TRACK_ROW_HEIGHT as f32)
-        .px(8.0)
-        .gap(8.0)
-        .items_center()
-        .child(lane_action(
-            "Add video track",
-            &icons::Plus,
-            "Add a video track",
-            |s: &mut App| add_track(s, TrackKind::Video),
-        ))
-        .child(lane_action(
-            "Add audio track",
-            &icons::Plus,
-            "Add an audio track",
-            |s: &mut App| add_track(s, TrackKind::Audio),
-        ))
-        .child(el().grow(1.0))
-        .child(
-            text("Drag clips to move them between tracks")
-                .font(TextStyle::new(9.0, 440.0))
-                .color(p.ghost),
-        )
 }
 
 /// The density used by the lane stack for a panel height.

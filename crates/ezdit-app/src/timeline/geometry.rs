@@ -6,8 +6,10 @@
 
 use ezdit_editor::TrackLayout;
 use ezdit_editor::timeline_math::{MAX_PIXELS_PER_SECOND, MIN_PIXELS_PER_SECOND};
+use ezdit_model::{Track, TrackKind};
 
-use super::{ADD_TRACK_ROW_GAP, ADD_TRACK_ROW_HEIGHT};
+/// Name prefix shared by the generated click and typing sound tracks.
+pub const SFX_TRACK_PREFIX: &str = "SFX";
 
 /// Stiffness of the zoom and scroll springs (1/s²).
 pub const SPRING_STIFFNESS: f64 = 210.0;
@@ -73,13 +75,61 @@ pub fn fit_pixels_per_second(duration: f64, visible_width: f64) -> f64 {
     ((width - 24.0).max(40.0) / seconds).clamp(MIN_PIXELS_PER_SECOND, MAX_PIXELS_PER_SECOND)
 }
 
-/// The exact stacked lane height: layout rows, keys, blur and the add-track row.
+/// Whether a track is a generated sound-effect track (clicks or typing).
+#[must_use]
+pub fn is_sfx_track(track: &Track) -> bool {
+    track.kind == TrackKind::Audio && track.name.trim().starts_with(SFX_TRACK_PREFIX)
+}
+
+/// Collapses every generated SFX track into one row so clicks and typing share a single lane.
+///
+/// The first SFX row keeps its position and height; every later SFX row is folded into it and the
+/// rows below move up by the removed heights. Section offsets and the total height shrink to
+/// match, so the lane stack ends flush with the last visible row.
+#[must_use]
+pub fn merge_sfx_rows(mut layout: TrackLayout, tracks: &[Track]) -> TrackLayout {
+    if tracks.iter().filter(|track| is_sfx_track(track)).count() < 2 {
+        return layout;
+    }
+    let mut rows = Vec::with_capacity(layout.rows.len());
+    let mut merged_top = None;
+    let mut removed = 0.0;
+    for row in layout.rows.drain(..) {
+        let sfx = tracks
+            .iter()
+            .any(|track| track.id == row.track_id && is_sfx_track(track));
+        if sfx {
+            if merged_top.is_none() {
+                merged_top = Some(row.top);
+                rows.push(row);
+            } else {
+                removed += row.height;
+            }
+        } else {
+            let mut row = row;
+            if merged_top.is_some_and(|top| row.top > top) {
+                row.top -= removed;
+            }
+            rows.push(row);
+        }
+    }
+    if removed > 0.0 {
+        layout.audio_height = (layout.audio_height - removed).max(0.0);
+        layout.bottom_top -= removed;
+        layout.captions_top -= removed;
+        layout.total_height -= removed;
+    }
+    layout.rows = rows;
+    layout
+}
+
+/// The exact stacked lane height: layout rows, keys and blur.
 ///
 /// This deliberately has no phantom padding: `scroll_top` may only reach
 /// `content_height - viewport_height`, so the last row can never reveal empty space.
 #[must_use]
 pub fn content_height(layout: &TrackLayout, keys_height: f64, blur_height: f64) -> f64 {
-    layout.total_height + keys_height + blur_height + ADD_TRACK_ROW_GAP + ADD_TRACK_ROW_HEIGHT
+    layout.total_height + keys_height + blur_height
 }
 
 #[cfg(test)]
@@ -122,6 +172,18 @@ mod tests {
         assert_eq!(clamp_scroll(f64::NAN, 100.0, 200.0), 0.0);
     }
 
+    fn audio_track(id: &str, name: &str) -> Track {
+        Track {
+            id: ezdit_model::TrackId::from(id),
+            kind: TrackKind::Audio,
+            name: name.to_owned(),
+            muted: false,
+            locked: false,
+            clips: Vec::new(),
+            extra: Default::default(),
+        }
+    }
+
     #[test]
     fn content_height_is_exactly_the_stacked_rows() {
         let layout = ezdit_editor::layout_tracks(
@@ -129,11 +191,40 @@ mod tests {
             ezdit_editor::TimelineDensityName::Normal,
             ezdit_editor::TimelineLaneVisibility::default(),
         );
-        let expected = layout.total_height + 30.0 + 26.0 + ADD_TRACK_ROW_GAP + ADD_TRACK_ROW_HEIGHT;
+        let expected = layout.total_height + 30.0 + 26.0;
         assert!((content_height(&layout, 30.0, 26.0) - expected).abs() < 1e-9);
         assert!(
-            (content_height(&layout, 30.0, 0.0) - (layout.total_height + 30.0 + 32.0)).abs() < 1e-9,
-            "no phantom padding is added past the add-track row"
+            (content_height(&layout, 30.0, 0.0) - (layout.total_height + 30.0)).abs() < 1e-9,
+            "no phantom padding is added past the last lane"
+        );
+    }
+
+    #[test]
+    fn sfx_rows_merge_into_one_clean_lane() {
+        let tracks = [
+            audio_track("track-sfx", "SFX"),
+            audio_track("track-sfx-keys", "SFX · keys"),
+        ];
+        let layout = ezdit_editor::layout_tracks(
+            &tracks,
+            ezdit_editor::TimelineDensityName::Normal,
+            ezdit_editor::TimelineLaneVisibility::default(),
+        );
+        assert_eq!(layout.rows.len(), 2);
+        let merged = merge_sfx_rows(layout.clone(), &tracks);
+        assert_eq!(merged.rows.len(), 1, "both SFX tracks share one row");
+        assert_eq!(merged.rows[0].track_id.as_str(), "track-sfx");
+        assert!(
+            (merged.audio_height - merged.rows[0].height).abs() < 1e-9,
+            "the lane keeps a single audio row height"
+        );
+        assert!(
+            (merged.total_height - (layout.total_height - layout.rows[1].height)).abs() < 1e-9,
+            "the removed row no longer contributes height"
+        );
+        assert!(
+            (merged.captions_top - (layout.captions_top - layout.rows[1].height)).abs() < 1e-9,
+            "lanes below move up by the removed height"
         );
     }
 

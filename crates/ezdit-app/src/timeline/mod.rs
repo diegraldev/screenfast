@@ -20,8 +20,9 @@ use std::collections::HashSet;
 
 use ezdit_editor::timeline_math::{RULER_HEIGHT, SNAP_THRESHOLD_PX, TIMELINE_TOOLBAR_HEIGHT};
 use ezdit_editor::{
-    CROSSFADE_EPSILON, ClipMove, TimelineSelection, collect_snap_targets, find_crossfades,
-    layout_tracks, move_clips, snap_move, snap_time, splittable_clips_at_time, timeline_density,
+    CROSSFADE_EPSILON, ClipMove, TimelineLaneVisibility, TimelineSelection, TrackLayout,
+    collect_snap_targets, find_crossfades, layout_tracks, move_clips, snap_move, snap_time,
+    splittable_clips_at_time, timeline_density,
 };
 use ezdit_model::{Clip, ClipId, Project, Track, TrackId, TrackKind, ZoomId};
 use rune::tok::TextStyle;
@@ -40,10 +41,6 @@ pub use self::state::TimelineState;
 pub const KEYS_LANE_HEIGHT: f64 = 30.0;
 /// Height of the blur lane when it has blocks.
 pub const BLUR_LANE_HEIGHT: f64 = 26.0;
-/// Height of the add-track affordance under the lane stack.
-pub const ADD_TRACK_ROW_HEIGHT: f64 = 28.0;
-/// Gap between the last lane and the add-track row.
-pub const ADD_TRACK_ROW_GAP: f64 = 4.0;
 
 /// The timeline panel, ready to mount in the shell.
 #[must_use]
@@ -101,7 +98,7 @@ fn body(app: &App) -> El {
     let density =
         timeline_density(f64::from(app.timeline_h) - TIMELINE_TOOLBAR_HEIGHT - RULER_HEIGHT);
     let metrics = ezdit_editor::density_metrics(density);
-    let layout = layout_tracks(&project.tracks, density, app.timeline.lanes);
+    let layout = lane_layout(project, app.timeline.lanes, app.timeline_h);
     let viewport = f64::from(app.timeline.viewport_height).max(1.0);
     let total_content = geometry::content_height(&layout, KEYS_LANE_HEIGHT, blur_height(app));
     let scroll_top = geometry::clamp_scroll(app.timeline.scroll_top, total_content, viewport);
@@ -161,11 +158,6 @@ fn body(app: &App) -> El {
     let blur_height = blur_height(app);
     if blur_height > 0.0 && visible(blur_top, blur_height) {
         children.push(lanes::blur_lane(app, blur_top, scroll_top, blur_height));
-    }
-
-    let add_top = blur_top + blur_height + ADD_TRACK_ROW_GAP;
-    if visible(add_top, ADD_TRACK_ROW_HEIGHT) {
-        children.push(lanes::add_track_row(app, add_top - scroll_top));
     }
 
     // A subtle boundary at the end of the project content makes the right edge unambiguous.
@@ -232,13 +224,18 @@ fn on_key(app: &mut App, event: &KeyEvent, _tx: &mut rune::Tx) -> bool {
     }
 }
 
-/// Full lane stack height in points (effects, tracks, captions, keys, blur, add row).
+/// Full lane stack height in points (effects, tracks, captions, keys, blur).
 #[must_use]
 pub fn content_height(app: &App) -> f64 {
-    let density =
-        timeline_density(f64::from(app.timeline_h) - TIMELINE_TOOLBAR_HEIGHT - RULER_HEIGHT);
-    let layout = layout_tracks(&app.store.project().tracks, density, app.timeline.lanes);
+    let layout = lane_layout(app.store.project(), app.timeline.lanes, app.timeline_h);
     geometry::content_height(&layout, KEYS_LANE_HEIGHT, blur_height(app))
+}
+
+/// The lane stack with every generated SFX track folded into one row.
+fn lane_layout(project: &Project, lanes: TimelineLaneVisibility, timeline_h: f32) -> TrackLayout {
+    let density = timeline_density(f64::from(timeline_h) - TIMELINE_TOOLBAR_HEIGHT - RULER_HEIGHT);
+    let layout = layout_tracks(&project.tracks, density, lanes);
+    geometry::merge_sfx_rows(layout, &project.tracks)
 }
 
 fn blur_height(app: &App) -> f64 {
@@ -443,9 +440,7 @@ fn clip_move(app: &mut App, d: &mut rune::Drag) {
             return;
         };
         let pps = app.timeline.pixels_per_second.max(1.0);
-        let density =
-            timeline_density(f64::from(app.timeline_h) - TIMELINE_TOOLBAR_HEIGHT - RULER_HEIGHT);
-        let layout = layout_tracks(&drag.original.tracks, density, app.timeline.lanes);
+        let layout = lane_layout(&drag.original, app.timeline.lanes, app.timeline_h);
         let source_kind = drag
             .original
             .tracks
@@ -617,6 +612,32 @@ pub(crate) fn toggle_mute(app: &mut App, track_id: &TrackId) {
         .is_some_and(|track| track.muted);
     let next = edit::set_track_muted(app.store.project(), track_id, !muted);
     commit(app, "Mute track", next);
+}
+
+/// Mutes or unmutes every generated SFX track from the unified lane header.
+pub(crate) fn toggle_sfx_mute(app: &mut App) {
+    let muted = app
+        .store
+        .project()
+        .tracks
+        .iter()
+        .filter(|track| geometry::is_sfx_track(track))
+        .all(|track| track.muted);
+    let next = edit::set_sfx_muted(app.store.project(), !muted);
+    commit(app, "Mute SFX", next);
+}
+
+/// Locks or unlocks every generated SFX track from the unified lane header.
+pub(crate) fn toggle_sfx_lock(app: &mut App) {
+    let locked = app
+        .store
+        .project()
+        .tracks
+        .iter()
+        .filter(|track| geometry::is_sfx_track(track))
+        .all(|track| track.locked);
+    let next = edit::set_sfx_locked(app.store.project(), !locked);
+    commit(app, "Lock SFX", next);
 }
 
 /// Locks or unlocks a track.
@@ -1172,6 +1193,114 @@ mod tests {
         assert!(
             rt.find("timeline/end-marker").is_some(),
             "the project end is marked on the right"
+        );
+    }
+
+    fn add_sfx_tracks(rt: &mut Runtime<App>) {
+        rt.update(|s, _| {
+            let mut project = (*s.store.project_arc()).clone();
+            let base = project
+                .tracks
+                .iter()
+                .find(|track| track.kind == TrackKind::Audio)
+                .and_then(|track| track.clips.first())
+                .cloned()
+                .expect("demo audio clip");
+            let mut click = base.clone();
+            click.id = ClipId::from("sfx-click-test");
+            click.name = "Click".to_owned();
+            click.start = 2.0;
+            click.duration = 0.07;
+            let mut typing = base;
+            typing.id = ClipId::from("sfx-keys-test");
+            typing.name = "Typing · 5 keys".to_owned();
+            typing.start = 4.0;
+            typing.duration = 1.0;
+            project.tracks.push(ezdit_model::Track {
+                id: ezdit_model::TrackId::from("track-sfx"),
+                kind: TrackKind::Audio,
+                name: "SFX".to_owned(),
+                muted: false,
+                locked: false,
+                clips: vec![click],
+                extra: Default::default(),
+            });
+            project.tracks.push(ezdit_model::Track {
+                id: ezdit_model::TrackId::from("track-sfx-keys"),
+                kind: TrackKind::Audio,
+                name: "SFX · keys".to_owned(),
+                muted: false,
+                locked: false,
+                clips: vec![typing],
+                extra: Default::default(),
+            });
+            s.store = ezdit_model::Store::new(project);
+        });
+    }
+
+    #[test]
+    fn click_and_typing_sounds_share_one_sfx_lane() {
+        let mut rt = runtime(1440.0, 900.0);
+        add_sfx_tracks(&mut rt);
+        rt.frame(0.05);
+
+        assert!(
+            rt.find("timeline/lane/sfx").is_some(),
+            "the merged SFX lane is laid out"
+        );
+        assert!(
+            rt.find("timeline/track/track-sfx-keys").is_none(),
+            "the typing track no longer gets its own lane"
+        );
+        assert!(
+            rt.find("timeline/clip/sfx-click-test").is_some(),
+            "click SFX render in the shared lane"
+        );
+        assert!(
+            rt.find("timeline/clip/sfx-keys-test").is_some(),
+            "typing SFX render in the shared lane"
+        );
+    }
+
+    #[test]
+    fn bottom_add_track_buttons_are_removed() {
+        let mut rt = runtime(1440.0, 900.0);
+        assert!(
+            rt.find("timeline/add-track").is_none(),
+            "the bottom video/audio add buttons are gone"
+        );
+        add_sfx_tracks(&mut rt);
+        rt.frame(0.05);
+        assert!(
+            rt.find("timeline/add-track").is_none(),
+            "no phantom add row appears with extra tracks"
+        );
+    }
+
+    #[test]
+    fn content_height_ends_flush_at_the_last_lane() {
+        let mut rt = runtime(1440.0, 900.0);
+        add_sfx_tracks(&mut rt);
+        rt.frame(0.05);
+        let layout = lane_layout(
+            rt.state.store.project(),
+            rt.state.timeline.lanes,
+            rt.state.timeline_h,
+        );
+        let content = content_height(&rt.state);
+        assert!(
+            (content - (layout.total_height + KEYS_LANE_HEIGHT + blur_height(&rt.state))).abs()
+                < 1e-9,
+            "content height is exactly the stacked lanes with no add-row padding"
+        );
+        let viewport = f64::from(rt.state.timeline.viewport_height);
+        let duration = rt.state.store.project().duration();
+        rt.state
+            .timeline
+            .scroll_by(0.0, 100_000.0, content, duration);
+        assert!(
+            (rt.state.timeline.scroll_top - (content - viewport).max(0.0)).abs() < 1e-9,
+            "vertical scroll stops exactly at the end of the last lane"
         );
     }
 

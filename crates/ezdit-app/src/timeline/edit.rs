@@ -301,6 +301,41 @@ pub fn set_track_locked(project: &Project, track_id: &TrackId, locked: bool) -> 
     set_track(project, track_id, |track| track.locked = locked)
 }
 
+/// Sets the mute flag on every generated SFX track at once (the unified SFX lane).
+#[must_use]
+pub fn set_sfx_muted(project: &Project, muted: bool) -> Project {
+    set_sfx(project, |track| track.muted = muted)
+}
+
+/// Sets the lock flag on every generated SFX track at once (the unified SFX lane).
+#[must_use]
+pub fn set_sfx_locked(project: &Project, locked: bool) -> Project {
+    set_sfx(project, |track| track.locked = locked)
+}
+
+fn set_sfx(project: &Project, mut edit: impl FnMut(&mut ezdit_model::Track)) -> Project {
+    let mut changed = false;
+    let tracks: Vec<ezdit_model::Track> = project
+        .tracks
+        .iter()
+        .map(|track| {
+            if !super::geometry::is_sfx_track(track) {
+                return track.clone();
+            }
+            let mut next = track.clone();
+            edit(&mut next);
+            if next != *track {
+                changed = true;
+            }
+            next
+        })
+        .collect();
+    if !changed {
+        return project.clone();
+    }
+    touch(project, tracks)
+}
+
 fn set_track(
     project: &Project,
     track_id: &TrackId,
