@@ -21,6 +21,9 @@ use std::thread::{self, JoinHandle};
 /// real scrub still repositions the decoder.
 const MAX_SEQUENTIAL_GAP: f64 = 2.0;
 
+/// Upper bound on frames decoded for one playback request, so a wide gap can never stall the pump.
+const MAX_ADVANCE_FRAMES: usize = 64;
+
 /// A decoded frame ready to enter the cache.
 #[derive(Debug)]
 pub(crate) struct DecodedFrame {
@@ -45,16 +48,33 @@ pub(crate) enum SeekMode {
     Exact,
     /// Seek to the preceding keyframe and decode that (fast scrub).
     Keyframe,
-    /// Continue decoding forward from the last frame when the request is just ahead, only
-    /// seeking for jumps and backward scrubs. Playback uses this so it never re-seeks every frame.
-    Play,
+}
+
+/// Pixel layout a decode request produces.
+///
+/// Playback asks for RGBA so FFmpeg's SIMD `swscale` does the YUV→RGB conversion once, on the
+/// decoder thread. The export and exact-frame paths keep NV12 because the compositor uploads the
+/// planes directly and never needs an RGB copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameOutput {
+    /// NV12 planes (`Y` + interleaved `UV`).
+    Nv12,
+    /// Tightly packed RGBA8.
+    Rgba,
 }
 
 enum Command {
     Frame {
         time: f64,
         mode: SeekMode,
+        output: FrameOutput,
         reply: SyncSender<Result<DecodedFrame, MediaError>>,
+    },
+    /// Decode sequential playback frames through the one covering `time`, returning every frame
+    /// decoded so the pump can cache intermediates instead of silently dropping them.
+    Preview {
+        time: f64,
+        reply: SyncSender<Result<Vec<DecodedFrame>, MediaError>>,
     },
     Prefetch {
         from: f64,
@@ -99,8 +119,37 @@ impl DecodeWorker {
 
     /// Requests one frame. Blocks until the worker answers.
     pub(crate) fn frame(&self, time: f64, mode: SeekMode) -> Result<DecodedFrame, MediaError> {
+        self.request(time, mode, FrameOutput::Nv12)
+    }
+
+    /// Requests the playback frame at `time` as RGBA.
+    ///
+    /// Playback never re-seeks for a forward step, and the decoder scales straight to RGBA with
+    /// `swscale`, so the preview pump never runs a per-pixel conversion on the UI path. Every
+    /// frame decoded on the way to `time` is returned, so a slightly late request still fills the
+    /// cache instead of losing the frames it stepped over.
+    pub(crate) fn preview_frames(&self, time: f64) -> Result<Vec<DecodedFrame>, MediaError> {
         let (reply, answer) = mpsc::sync_channel(1);
-        self.send(Command::Frame { time, mode, reply })?;
+        self.send(Command::Preview { time, reply })?;
+        answer.recv().map_err(|_| MediaError::Decode {
+            time,
+            message: "The decoder stopped unexpectedly.".to_owned(),
+        })?
+    }
+
+    fn request(
+        &self,
+        time: f64,
+        mode: SeekMode,
+        output: FrameOutput,
+    ) -> Result<DecodedFrame, MediaError> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.send(Command::Frame {
+            time,
+            mode,
+            output,
+            reply,
+        })?;
         answer.recv().map_err(|_| MediaError::Decode {
             time,
             message: "The decoder stopped unexpectedly.".to_owned(),
@@ -141,13 +190,20 @@ impl Drop for DecodeWorker {
 fn run(mut session: VideoSession, receiver: Receiver<Command>) {
     while let Ok(command) = receiver.recv() {
         match command {
-            Command::Frame { time, mode, reply } => {
+            Command::Frame {
+                time,
+                mode,
+                output,
+                reply,
+            } => {
                 let result = match mode {
-                    SeekMode::Exact => session.frame_at(time),
-                    SeekMode::Keyframe => session.keyframe_at(time),
-                    SeekMode::Play => session.playback_frame(time),
+                    SeekMode::Exact => session.frame_at(time, output),
+                    SeekMode::Keyframe => session.keyframe_at(time, output),
                 };
                 let _ = reply.send(result);
+            }
+            Command::Preview { time, reply } => {
+                let _ = reply.send(session.playback_window(time));
             }
             Command::Prefetch { from, count, reply } => {
                 let _ = reply.send(session.prefetch(from, count));
@@ -171,11 +227,14 @@ struct VideoSession {
     input: ffmpeg::format::context::Input,
     decoder: ffmpeg::decoder::Video,
     scaler: Scaler,
+    /// Lazily created RGB scaler used by playback frames.
+    rgba_scaler: Scaler,
     stream_index: usize,
     time_base: f64,
     start_offset: f64,
     decoded: Video,
     converted: Video,
+    converted_rgba: Video,
     eof: bool,
     fps: f64,
     duration: f64,
@@ -224,6 +283,19 @@ impl VideoSession {
             Flags::BILINEAR,
         )
         .map_err(|error| MediaError::open(path, error))?;
+        // `swscale` converts YUV→RGB with SIMD intrinsics, which is an order of magnitude faster
+        // than a scalar Rust loop over a 1080p frame and matches the matrix it picks for the
+        // source resolution by default.
+        let rgba_scaler = Scaler::get(
+            decoder.format(),
+            decoder.width(),
+            decoder.height(),
+            Pixel::RGBA,
+            width,
+            height,
+            Flags::BILINEAR,
+        )
+        .map_err(|error| MediaError::open(path, error))?;
 
         let fps = if fps.is_finite() && fps > 0.0 {
             fps
@@ -239,11 +311,13 @@ impl VideoSession {
             input,
             decoder,
             scaler,
+            rgba_scaler,
             stream_index,
             time_base,
             start_offset,
             decoded: Video::empty(),
             converted: Video::empty(),
+            converted_rgba: Video::empty(),
             eof: false,
             fps,
             duration,
@@ -254,28 +328,51 @@ impl VideoSession {
         })
     }
 
-    /// Decodes the frame at `target`, continuing forward from the last decoded frame when the
-    /// request is just ahead of it.
+    /// Decodes every sequential frame through the one covering `target`, all as RGBA.
     ///
-    /// Playback asks for a new timestamp every display frame. Without this a decoder would seek
-    /// back to the previous keyframe for every request, which is what made preview playback
-    /// stutter. Backward jumps and far-forward scrubs still seek.
-    fn playback_frame(&mut self, target: f64) -> Result<DecodedFrame, MediaError> {
+    /// Playback asks for a new timestamp every display frame. Without continuing forward a
+    /// decoder would seek back to the previous keyframe for every request, which is what made
+    /// preview playback stutter; backward jumps and far-forward scrubs still seek.
+    ///
+    /// The preview pump asks for the first missing instant each time. Returning the intermediate
+    /// frames matters when the playhead lands a little more than one source frame ahead: the
+    /// decoder steps over those frames on the way, and dropping them would make the picture hold
+    /// for an extra display frame every so often.
+    fn playback_window(&mut self, target: f64) -> Result<Vec<DecodedFrame>, MediaError> {
         let sequential = self.position.is_some_and(|position| {
             target >= position - 1e-3 && target <= position + MAX_SEQUENTIAL_GAP
         });
-        if sequential {
-            self.advance_to(target)
-        } else {
-            self.frame_at(target)
+        if !sequential {
+            return Ok(vec![self.frame_at(target, FrameOutput::Rgba)?]);
         }
+        let mut frames = Vec::new();
+        while let Some(frame) = self.next_frame(FrameOutput::Rgba)? {
+            let span = crate::frame_math::FrameSpan {
+                timestamp: frame.timestamp,
+                duration: frame.duration,
+            };
+            let covers = frame_covers(span, target);
+            let reached = frame.timestamp >= target - 1e-6;
+            frames.push(frame);
+            if covers || reached || frames.len() >= MAX_ADVANCE_FRAMES {
+                break;
+            }
+        }
+        if frames.is_empty() {
+            return Err(MediaError::Decode {
+                time: target,
+                message: "No frame is available at this position.".to_owned(),
+            });
+        }
+        self.log_backend_once();
+        Ok(frames)
     }
 
     /// Decodes forward until the frame covering `target` is reached, without seeking.
-    fn advance_to(&mut self, target: f64) -> Result<DecodedFrame, MediaError> {
+    fn advance_to(&mut self, target: f64, output: FrameOutput) -> Result<DecodedFrame, MediaError> {
         let mut fallback: Option<DecodedFrame> = None;
         loop {
-            match self.next_frame()? {
+            match self.next_frame(output)? {
                 Some(frame) => {
                     let span = crate::frame_math::FrameSpan {
                         timestamp: frame.timestamp,
@@ -318,11 +415,11 @@ impl VideoSession {
         Ok(())
     }
 
-    fn frame_at(&mut self, target: f64) -> Result<DecodedFrame, MediaError> {
+    fn frame_at(&mut self, target: f64, output: FrameOutput) -> Result<DecodedFrame, MediaError> {
         self.seek(target, false)?;
         let mut fallback: Option<DecodedFrame> = None;
         loop {
-            match self.next_frame()? {
+            match self.next_frame(output)? {
                 Some(frame) => {
                     let span = crate::frame_math::FrameSpan {
                         timestamp: frame.timestamp,
@@ -348,9 +445,13 @@ impl VideoSession {
         }
     }
 
-    fn keyframe_at(&mut self, target: f64) -> Result<DecodedFrame, MediaError> {
+    fn keyframe_at(
+        &mut self,
+        target: f64,
+        output: FrameOutput,
+    ) -> Result<DecodedFrame, MediaError> {
         self.seek(target, false)?;
-        self.next_frame()?.ok_or_else(|| MediaError::Decode {
+        self.next_frame(output)?.ok_or_else(|| MediaError::Decode {
             time: target,
             message: "No keyframe is available at this position.".to_owned(),
         })
@@ -366,15 +467,15 @@ impl VideoSession {
             from >= position - 1e-3 && from <= position + MAX_SEQUENTIAL_GAP
         });
         let first = if sequential {
-            self.advance_to(from)?
+            self.advance_to(from, FrameOutput::Nv12)?
         } else {
-            self.frame_at(from)?
+            self.frame_at(from, FrameOutput::Nv12)?
         };
         let mut frames = Vec::with_capacity(count);
         let mut timestamp = first.timestamp + first.duration.max(1.0 / self.fps);
         frames.push(first);
         while frames.len() < count && timestamp < self.duration.max(0.0) {
-            match self.next_frame()? {
+            match self.next_frame(FrameOutput::Nv12)? {
                 Some(frame) => {
                     timestamp = frame.timestamp + frame.duration.max(1.0 / self.fps);
                     frames.push(frame);
@@ -385,13 +486,10 @@ impl VideoSession {
         Ok(frames)
     }
 
-    fn next_frame(&mut self) -> Result<Option<DecodedFrame>, MediaError> {
+    fn next_frame(&mut self, output: FrameOutput) -> Result<Option<DecodedFrame>, MediaError> {
         loop {
             match self.decoder.receive_frame(&mut self.decoded) {
                 Ok(()) => {
-                    self.scaler
-                        .run(&self.decoded, &mut self.converted)
-                        .map_err(|error| MediaError::decode(self.source_time(), error))?;
                     let timestamp = self.frame_timestamp();
                     let duration = self.frame_duration();
                     let color = ColorInfo::from_stream(
@@ -401,9 +499,30 @@ impl VideoSession {
                         self.width,
                         self.height,
                     );
-                    let (width, height) = (self.converted.width(), self.converted.height());
-                    let pixels = pack_nv12(&self.converted)
-                        .map_err(|error| MediaError::decode(timestamp, error))?;
+                    let (pixels, width, height) = match output {
+                        FrameOutput::Nv12 => {
+                            self.scaler
+                                .run(&self.decoded, &mut self.converted)
+                                .map_err(|error| MediaError::decode(timestamp, error))?;
+                            (
+                                pack_nv12(&self.converted)
+                                    .map_err(|error| MediaError::decode(timestamp, error))?,
+                                self.converted.width(),
+                                self.converted.height(),
+                            )
+                        }
+                        FrameOutput::Rgba => {
+                            self.rgba_scaler
+                                .run(&self.decoded, &mut self.converted_rgba)
+                                .map_err(|error| MediaError::decode(timestamp, error))?;
+                            (
+                                pack_rgba(&self.converted_rgba)
+                                    .map_err(|error| MediaError::decode(timestamp, error))?,
+                                self.converted_rgba.width(),
+                                self.converted_rgba.height(),
+                            )
+                        }
+                    };
                     self.position = Some(timestamp);
                     return Ok(Some(DecodedFrame {
                         timestamp,
@@ -537,6 +656,43 @@ fn pack_nv12(frame: &Video) -> Result<FramePixels, String> {
         height: height as u32,
         y,
         uv,
+    })
+}
+
+/// Copies a swscale RGBA frame (which carries stride padding) into tightly packed RGBA8.
+///
+/// When swscale already produced a packed stride this is a single `memcpy` of the whole frame;
+/// otherwise it copies one row at a time, which is still a fraction of a millisecond at 1080p.
+fn pack_rgba(frame: &Video) -> Result<FramePixels, String> {
+    let width = frame.width() as usize;
+    let height = frame.height() as usize;
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or_else(|| "the RGBA frame is too wide".to_owned())?;
+    let stride = frame.stride(0);
+    let data = frame.data(0);
+    let mut pixels = Vec::with_capacity(row_bytes * height);
+    if stride == row_bytes {
+        let needed = row_bytes * height;
+        let slice = data
+            .get(..needed)
+            .ok_or_else(|| "the RGBA plane is shorter than expected".to_owned())?;
+        pixels.extend_from_slice(slice);
+    } else {
+        for row in 0..height {
+            let start = row * stride;
+            let end = start + row_bytes;
+            let slice = data
+                .get(start..end)
+                .ok_or_else(|| "the RGBA plane is shorter than expected".to_owned())?;
+            pixels.extend_from_slice(slice);
+        }
+    }
+
+    Ok(FramePixels::Rgba8 {
+        width: width as u32,
+        height: height as u32,
+        pixels,
     })
 }
 

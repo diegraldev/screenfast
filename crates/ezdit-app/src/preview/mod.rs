@@ -13,9 +13,11 @@ pub mod gesture;
 pub mod overlay;
 pub mod render;
 pub mod viewport;
+pub mod welcome;
 
 pub use overlay::stage;
-pub use viewport::{FitMode, ViewportState};
+pub use viewport::{FitMode, ViewportState, cap_for_playback};
+pub use welcome::welcome;
 
 use std::sync::Arc;
 
@@ -52,6 +54,8 @@ pub struct Preview {
     pub renderer: PreviewRenderer,
     dirty: bool,
     last_time: f64,
+    /// True while the transport is advancing frame by frame, so the target can be capped.
+    playing: bool,
     /// Project snapshot rendered last, compared by pointer so any store edit (inspector,
     /// background, timeline, undo) marks the preview dirty on the very next poll.
     last_project: Option<Arc<Project>>,
@@ -75,6 +79,7 @@ impl Preview {
             renderer: PreviewRenderer::new(),
             dirty: true,
             last_time: f64::NAN,
+            playing: false,
             last_project: None,
         }
     }
@@ -130,7 +135,9 @@ impl Preview {
 
     /// Renders when the clock moved or the view changed.
     ///
-    /// Returns `true` when the preview is animating, so the shell keeps polling.
+    /// The GPU work happens on the render worker: this only posts the newest job (coalescing any
+    /// unstarted one) and presents a frame that finished since the last poll. Returns `true` when
+    /// the preview is animating so the shell keeps polling; it is never `true` while idle.
     pub fn tick(&mut self, time: f64, store: &Store, surface: &NativeSurface, dpr: f64) -> bool {
         self.sync_selection(store);
         // Every store edit swaps the project `Arc`; identity is a cheap, exact revision check,
@@ -141,32 +148,53 @@ impl Preview {
             .as_ref()
             .is_none_or(|last| !Arc::ptr_eq(last, &project));
         if project_changed {
-            self.last_project = Some(project);
+            self.last_project = Some(Arc::clone(&project));
             self.dirty = true;
         }
-        let time_changed = (time - self.last_time).abs() >= 1e-9;
-        if !self.dirty && !time_changed {
+        let delta = time - self.last_time;
+        let time_changed = delta.abs() >= 1e-9;
+        let must_render = self.dirty || time_changed;
+        if !must_render && !self.renderer.busy() {
+            self.playing = false;
             return false;
         }
-        self.last_time = time;
-        self.dirty = false;
-        let pixels = self.view.render_size(dpr);
-        let viewport = self.pixel_viewport(pixels);
-        match self
-            .renderer
-            .render(store.project(), time, pixels, viewport, surface)
-        {
-            Ok(_millis) => {
-                self.status = None;
+        if must_render {
+            // Playback advances the clock a display frame at a time; a jump or a still clock is a
+            // scrub or an edit, which keeps full resolution.
+            self.playing = time_changed && delta > 0.0 && delta <= 0.25;
+            let pixels = if self.playing {
+                cap_for_playback(self.view.render_size(dpr))
+            } else {
+                self.view.render_size(dpr)
+            };
+            let viewport = self.pixel_viewport(pixels);
+            self.last_time = time;
+            self.dirty = false;
+            if let Err(error) = self.renderer.submit(&project, time, pixels, viewport) {
+                if self.status.as_deref() != Some(error.as_str()) {
+                    tracing::error!(%error, "preview render failed");
+                }
+                self.status = Some(error);
+                return self.renderer.busy();
+            }
+        }
+        match self.renderer.present(surface) {
+            Ok(presented) => {
+                if self.renderer.error.is_none() {
+                    self.status = None;
+                } else {
+                    self.status = self.renderer.error.clone();
+                }
+                presented || self.renderer.busy()
             }
             Err(error) => {
                 if self.status.as_deref() != Some(error.as_str()) {
                     tracing::error!(%error, "preview render failed");
                 }
                 self.status = Some(error);
+                self.renderer.busy()
             }
         }
-        true
     }
 
     /// Handles preview-owned keys: Escape deselects, Delete removes, arrows nudge.
@@ -433,8 +461,20 @@ mod tests {
         preview.layout(960.0, 540.0);
         assert!(
             preview.tick(0.0, &store, &surface, 1.0),
-            "the first tick renders the preview"
+            "the first tick posts a frame"
         );
+        // The worker presents asynchronously; poll until the first frame lands.
+        for _ in 0..2_000 {
+            if preview.renderer.frames > 0 {
+                break;
+            }
+            assert!(
+                preview.tick(0.0, &store, &surface, 1.0),
+                "the preview stays busy until the first frame lands"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(preview.renderer.frames, 1, "one first frame is presented");
         assert!(
             !preview.tick(0.0, &store, &surface, 1.0),
             "a tick with no clock or view change must not render"
@@ -475,6 +515,13 @@ mod tests {
         let mut preview = Preview::new(1920.0, 1080.0);
         preview.layout(960.0, 540.0);
         assert!(preview.tick(0.0, &store, &surface, 1.0));
+        for _ in 0..2_000 {
+            if preview.renderer.frames > 0 {
+                break;
+            }
+            preview.tick(0.0, &store, &surface, 1.0);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert!(!preview.tick(0.0, &store, &surface, 1.0));
         let frames = preview.renderer.frames;
 
@@ -489,6 +536,13 @@ mod tests {
             preview.tick(0.0, &store, &surface, 1.0),
             "any store edit must request a new preview frame in the same poll"
         );
+        for _ in 0..2_000 {
+            if preview.renderer.frames > frames {
+                break;
+            }
+            preview.tick(0.0, &store, &surface, 1.0);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert_eq!(
             preview.renderer.frames,
             frames + 1,

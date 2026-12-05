@@ -1,19 +1,32 @@
 //! Feeds compositor frames into Rune's preview surface.
 //!
-//! `ezdit-render` owns the GPU; Rune owns the window swapchain. One [`PreviewRenderer`] per
-//! app builds a [`Scene`] from the project, renders it offscreen at the stage's real pixel size
-//! and hands the BGRA bytes to [`crate::app::present_bgra`]. The renderer lives only on the UI
-//! thread and is created lazily, so a project with no preview work never pays for a device.
+//! `ezdit-render` owns the GPU; Rune owns the window swapchain. One [`PreviewRenderer`] per app
+//! drives a **dedicated render worker thread** that builds the [`Scene`], renders it offscreen at
+//! the stage's real pixel size and copies the BGRA bytes back. The UI thread only posts the latest
+//! job (coalesced, so a slow frame never queues a backlog) and presents finished frames with
+//! [`crate::app::present_bgra`]. It never waits on `device.poll`, never blocks on a GPU→CPU copy
+//! and never drops the last good picture while a frame is in flight.
 //!
-//! Frames come from the shared [`ezdit_media::MediaEngine`] through
-//! [`CombinedSource`]: registered media (imports, recordings, opened bundles)
-//! decodes through FFmpeg, while clips that carry no `mediaId` fall back to
-//! `ezdit-media`'s procedural demo frames.
+//! Frames come from the shared [`ezdit_media::MediaEngine`] through [`CombinedSource`]: registered
+//! media (imports, recordings, opened bundles) decodes through FFmpeg on the engine's own pump,
+//! while clips that carry no `mediaId` fall back to `ezdit-media`'s procedural demo frames.
+//!
+//! # Why not zero-copy?
+//!
+//! Rune can draw into its own swapchain from a custom `rune::compose::Compositor`, which would
+//! avoid the readback entirely. That compositor is passed when the `AppSpec` is built in
+//! `app.rs`; this module cannot install it. Everything here is already asynchronous and smooth, and
+//! the worker reuses its readback buffer, so the only remaining cost is the unavoidable
+//! GPU→CPU→GPU trip that `NativeSurface::push_bytes` requires.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use ezdit_autoedit::{CameraState, CursorPath, ZoomPlan, camera_at};
 use ezdit_core::{AssetId, Viewport};
@@ -22,30 +35,33 @@ use ezdit_media::{FramePixels, MediaEngine};
 use ezdit_model::Project;
 use ezdit_render::{
     CaptionTheme, Compositor, FrameRef, FrameSource, GpuContext, OffscreenTarget, Overlays,
-    RenderError, RenderOptions,
+    RenderError, RenderOptions, TargetReader,
 };
 use ezdit_scene::{BuildSceneOptions, Camera, SceneBuilder, ZoomSpotlightSample};
 use rune::NativeSurface;
 
-/// A lazily created preview compositor.
+/// A lazily created, asynchronous preview compositor.
+///
+/// The renderer never touches the GPU on the UI thread after the first frame: a persistent worker
+/// keeps its own device, compositor and readback buffer, and the UI thread only posts jobs and
+/// presents finished frames.
 #[derive(Default)]
 pub struct PreviewRenderer {
-    gpu: Option<GpuContext>,
-    compositor: Option<Compositor>,
-    target: Option<OffscreenTarget>,
-    builder: Option<SceneBuilder>,
-    source: CombinedSource,
-    project_epoch: usize,
-    zoom_plan: ZoomPlan,
-    camera_state: CameraState,
-    size: (u32, u32),
+    worker: Option<RenderWorker>,
+    /// Shared media engine forwarded with each job.
+    media_engine: Option<Arc<MediaEngine>>,
+    /// Jobs posted but not yet answered. Drives [`Self::busy`] so the shell keeps polling.
+    outstanding: usize,
     frame_id: u64,
     /// Last render error, already phrased for a status line.
     pub error: Option<String>,
-    /// Compositor plus readback cost of the last frame, in milliseconds.
+    /// Compositor plus readback cost of the last presented frame, in milliseconds.
     pub last_frame_ms: f64,
     /// Frames presented since start.
     pub frames: u64,
+    /// Last presented pixels, for colour checks in tests.
+    #[cfg(test)]
+    last_bgra: Option<Vec<u8>>,
 }
 
 impl PreviewRenderer {
@@ -55,124 +71,387 @@ impl PreviewRenderer {
         Self::default()
     }
 
-    /// True once a device and compositor were created.
+    /// True once the render worker exists.
     #[cfg(test)]
     #[must_use]
     pub fn ready(&self) -> bool {
-        self.compositor.is_some()
+        self.worker.is_some()
     }
 
     /// Wires the shared media engine as the real frame source.
     ///
-    /// Demo clips keep their procedural frames; anything the engine has
-    /// registered (imported, recorded or opened from a bundle) decodes
-    /// through FFmpeg.
+    /// Demo clips keep their procedural frames; anything the engine has registered
+    /// (imported, recorded or opened from a bundle) decodes through FFmpeg.
     pub fn set_media_engine(&mut self, engine: Arc<MediaEngine>) {
-        self.source.engine = Some(engine);
-        self.source.frames.clear();
+        self.media_engine = Some(engine);
     }
 
     /// Whether a real media engine is wired in.
     #[must_use]
     pub fn has_media_engine(&self) -> bool {
-        self.source.engine.is_some()
+        self.media_engine.is_some()
     }
 
-    fn ensure(&mut self) -> Result<(), RenderError> {
-        if self.compositor.is_some() {
-            return Ok(());
-        }
-        let gpu = match GpuContext::new() {
-            Ok(gpu) => gpu,
-            Err(primary) => GpuContext::new_software().map_err(|_| primary)?,
-        };
-        tracing::info!(adapter = %gpu.summary, "preview compositor ready");
-        let (device, queue) = gpu.parts();
-        self.compositor = Some(Compositor::new(device, queue));
-        self.gpu = Some(gpu);
-        Ok(())
+    /// True while a frame is queued or being rendered.
+    ///
+    /// The preview loop returns this to the shell so it keeps polling until the frame lands,
+    /// without ever blocking the UI thread.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        self.outstanding > 0
     }
 
-    fn resize(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
-        if self.size == (width, height) && self.target.is_some() {
-            return Ok(());
-        }
-        let Some(compositor) = self.compositor.as_mut() else {
-            return Err(RenderError::DeviceLost);
-        };
-        compositor.resize(width, height)?;
-        let Some(gpu) = self.gpu.as_ref() else {
-            return Err(RenderError::DeviceLost);
-        };
-        self.target = Some(OffscreenTarget::new(
-            &gpu.device,
+    /// Posts a frame to the render worker, replacing any job that has not started yet.
+    ///
+    /// Returns immediately. At most one job runs and at most one waits, so a fast playhead can
+    /// never build a backlog of stale frames.
+    pub fn submit(
+        &mut self,
+        project: &Arc<Project>,
+        time: f64,
+        pixels: [u32; 2],
+        viewport: Option<Viewport>,
+    ) -> Result<(), String> {
+        let width = pixels[0].max(1);
+        let height = pixels[1].max(1);
+        let job = FrameJob {
+            project: Arc::clone(project),
+            time,
             width,
             height,
-            rune_image_format(),
-        )?);
-        self.size = (width, height);
+            viewport,
+            engine: self.media_engine.clone(),
+        };
+        let worker = self.ensure_worker()?;
+        let replaced = worker.mailbox.post(job);
+        if !replaced {
+            self.outstanding = self.outstanding.saturating_add(1);
+        }
         Ok(())
     }
 
-    /// Renders one frame and presents it on `surface`.
+    /// Drains finished frames and presents the newest one on `surface`.
     ///
-    /// `pixels` is the compositor target size from
-    /// [`ViewportState::render_size`](super::viewport::ViewportState::render_size). Returns the
-    /// frame time in milliseconds.
-    pub fn render(
+    /// Returns `true` when a frame was presented. Never blocks except for the very first frame,
+    /// where waiting once keeps the first paint deterministic instead of flashing empty.
+    pub fn present(&mut self, surface: &NativeSurface) -> Result<bool, String> {
+        let Some(worker) = self.worker.as_ref() else {
+            return Ok(false);
+        };
+        let mut newest: Option<Presented> = None;
+        let mut failure: Option<String> = None;
+        let mut disconnected = false;
+        loop {
+            match worker.results.try_recv() {
+                Ok(Finished::Frame(frame)) => {
+                    self.outstanding = self.outstanding.saturating_sub(1);
+                    newest = Some(frame);
+                }
+                Ok(Finished::Failed(error)) => {
+                    self.outstanding = self.outstanding.saturating_sub(1);
+                    failure = Some(error);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        // The first frame blocks once so the stage never flashes empty while shaders compile.
+        if !disconnected
+            && newest.is_none()
+            && failure.is_none()
+            && self.frames == 0
+            && self.outstanding > 0
+        {
+            match worker.results.recv_timeout(Duration::from_millis(2_500)) {
+                Ok(Finished::Frame(frame)) => {
+                    self.outstanding = self.outstanding.saturating_sub(1);
+                    newest = Some(frame);
+                }
+                Ok(Finished::Failed(error)) => {
+                    self.outstanding = self.outstanding.saturating_sub(1);
+                    failure = Some(error);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+
+        if disconnected {
+            // The worker died (a panic in a GPU driver, or a lost device). Drop it so the next
+            // tick starts a fresh one instead of waiting forever on a dead channel.
+            self.outstanding = 0;
+            self.worker = None;
+            let error = "The preview renderer stopped unexpectedly.".to_string();
+            self.error = Some(error.clone());
+            return Err(error);
+        }
+
+        if let Some(frame) = newest {
+            self.last_frame_ms = frame.millis;
+            crate::app::present_bgra(
+                surface,
+                frame.width,
+                frame.height,
+                frame.bgra,
+                self.frame_id,
+            )
+            .map_err(|error| {
+                self.error = Some(error.clone());
+                tracing::error!(%error, "preview present failed");
+                error
+            })?;
+            self.frame_id = self.frame_id.wrapping_add(1);
+            self.frames = self.frames.saturating_add(1);
+            self.error = None;
+            return Ok(true);
+        }
+        if let Some(error) = failure {
+            self.error = Some(error.clone());
+            return Err(error);
+        }
+        Ok(false)
+    }
+
+    /// Blocks until this job is rendered and presented. Test and thumbnail helper only.
+    #[cfg(test)]
+    fn render(
         &mut self,
-        project: &Project,
+        project: &Arc<Project>,
         time: f64,
         pixels: [u32; 2],
         viewport: Option<Viewport>,
         surface: &NativeSurface,
     ) -> Result<f64, String> {
-        let started = Instant::now();
-        let width = pixels[0].max(1);
-        let height = pixels[1].max(1);
-        self.ensure().map_err(render_error)?;
-        self.resize(width, height).map_err(render_error)?;
-
-        let epoch = project as *const Project as usize;
-        if !self.source.demo_ready {
-            self.source.demo = Some(DemoFrameSource::new(project));
-            self.source.demo_ready = true;
-        } else if self.project_epoch != epoch {
-            if let Some(demo) = self.source.demo.as_mut() {
-                demo.update(project);
+        self.submit(project, time, pixels, viewport)?;
+        let mut queued = Vec::new();
+        if let Some(worker) = self.worker.as_ref() {
+            while let Ok(message) = worker.results.try_recv() {
+                queued.push(message);
             }
-            self.source.frames.clear();
         }
-        if self.project_epoch != epoch {
-            self.zoom_plan = ZoomPlan {
-                segments: project.zooms.clone().unwrap_or_default(),
-                keyframes: Vec::new(),
-                duration: project.duration(),
-                cursor: CursorPath::default(),
-            };
+        let mut presented = false;
+        for message in queued {
+            self.outstanding = self.outstanding.saturating_sub(1);
+            match message {
+                Finished::Frame(frame) => {
+                    self.show(surface, frame)?;
+                    presented = true;
+                }
+                Finished::Failed(error) => return Err(error),
+            }
         }
-        self.project_epoch = epoch;
+        if !presented {
+            let message = self
+                .worker
+                .as_ref()
+                .ok_or("The preview worker is not ready.")?
+                .results
+                .recv_timeout(Duration::from_secs(10));
+            self.outstanding = self.outstanding.saturating_sub(1);
+            match message {
+                Ok(Finished::Frame(frame)) => self.show(surface, frame)?,
+                Ok(Finished::Failed(error)) => return Err(error),
+                Err(_) => return Err("The preview worker stopped responding.".to_string()),
+            }
+        }
+        Ok(self.last_frame_ms)
+    }
 
-        if self.builder.is_none() {
-            self.builder = Some(SceneBuilder::new(
-                project.canvas.width.max(1),
-                project.canvas.height.max(1),
-            ));
+    #[cfg(test)]
+    fn show(&mut self, surface: &NativeSurface, frame: Presented) -> Result<(), String> {
+        self.last_frame_ms = frame.millis;
+        crate::app::present_bgra(
+            surface,
+            frame.width,
+            frame.height,
+            frame.bgra.clone(),
+            self.frame_id,
+        )?;
+        self.last_bgra = Some(frame.bgra);
+        self.frame_id = self.frame_id.wrapping_add(1);
+        self.frames = self.frames.saturating_add(1);
+        self.error = None;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn last_bgra(&self) -> Option<&[u8]> {
+        self.last_bgra.as_deref()
+    }
+
+    fn ensure_worker(&mut self) -> Result<&mut RenderWorker, String> {
+        if self.worker.is_none() {
+            self.worker = Some(RenderWorker::spawn()?);
         }
-        // The preview passes its effective Fit/Fill/zoom viewport in target pixels; tests and
-        // other callers get the plain "composition fills the target" default.
-        let scale = f64::from(width) / f64::from(project.canvas.width.max(1));
-        let viewport = viewport.unwrap_or(Viewport {
+        self.worker
+            .as_mut()
+            .ok_or_else(|| "The preview worker is not ready.".to_string())
+    }
+}
+
+/// One frame request from the UI thread.
+struct FrameJob {
+    project: Arc<Project>,
+    time: f64,
+    width: u32,
+    height: u32,
+    viewport: Option<Viewport>,
+    engine: Option<Arc<MediaEngine>>,
+}
+
+/// A finished frame, owned by the UI thread.
+struct Presented {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+    millis: f64,
+}
+
+enum Finished {
+    Frame(Presented),
+    Failed(String),
+}
+
+/// Coalescing mailbox between the UI thread and the render worker.
+///
+/// A new job overwrites one that has not started yet, so the worker always renders the newest
+/// playhead instead of a queue of stale ones.
+struct Mailbox {
+    slot: Mutex<Option<FrameJob>>,
+    wake: Condvar,
+    stopped: AtomicBool,
+}
+
+impl Mailbox {
+    fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            wake: Condvar::new(),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    /// Stores a job. Returns `true` when it replaced an unstarted one.
+    fn post(&self, job: FrameJob) -> bool {
+        let mut slot = self.slot.lock().unwrap_or_else(|error| error.into_inner());
+        let replaced = slot.is_some();
+        *slot = Some(job);
+        self.wake.notify_one();
+        replaced
+    }
+
+    fn wait(&self) -> Option<FrameJob> {
+        let mut slot = self.slot.lock().unwrap_or_else(|error| error.into_inner());
+        while slot.is_none() {
+            if self.stopped.load(Ordering::Relaxed) {
+                return None;
+            }
+            slot = self
+                .wake
+                .wait(slot)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        if self.stopped.load(Ordering::Relaxed) {
+            return None;
+        }
+        slot.take()
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.wake.notify_all();
+    }
+}
+
+/// The persistent render worker and its result channel.
+struct RenderWorker {
+    mailbox: Arc<Mailbox>,
+    results: Receiver<Finished>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl RenderWorker {
+    fn spawn() -> Result<Self, String> {
+        let mailbox = Arc::new(Mailbox::new());
+        let (sender, results) = mpsc::channel();
+        let shared = Arc::clone(&mailbox);
+        let thread = thread::Builder::new()
+            .name("ezdit-preview-render".to_string())
+            .spawn(move || run_worker(shared, sender))
+            .map_err(|error| format!("Could not start the preview renderer: {error}"))?;
+        Ok(Self {
+            mailbox,
+            results,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for RenderWorker {
+    fn drop(&mut self) {
+        self.mailbox.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn run_worker(mailbox: Arc<Mailbox>, results: Sender<Finished>) {
+    let mut state = WorkerState::default();
+    while let Some(job) = mailbox.wait() {
+        let outcome = state.render(&job);
+        let message = match outcome {
+            Ok(frame) => Finished::Frame(frame),
+            Err(error) => Finished::Failed(error),
+        };
+        if results.send(message).is_err() {
+            break;
+        }
+    }
+    state.dispose();
+}
+
+/// GPU resources owned exclusively by the render worker.
+#[derive(Default)]
+struct WorkerState {
+    gpu: Option<GpuContext>,
+    compositor: Option<Compositor>,
+    target: Option<OffscreenTarget>,
+    reader: Option<TargetReader>,
+    builder: Option<SceneBuilder>,
+    source: CombinedSource,
+    project_epoch: Option<usize>,
+    zoom_plan: ZoomPlan,
+    camera_state: CameraState,
+    size: (u32, u32),
+}
+
+impl WorkerState {
+    fn render(&mut self, job: &FrameJob) -> Result<Presented, String> {
+        let started = Instant::now();
+        self.ensure().map_err(render_error)?;
+        self.resize(job.width, job.height).map_err(render_error)?;
+        self.source.engine = job.engine.clone();
+        self.prepare_source(&job.project)?;
+
+        let project = job.project.as_ref();
+        let (width, height) = self.size;
+        let canvas_width = f64::from(project.canvas.width.max(1));
+        let canvas_height = f64::from(project.canvas.height.max(1));
+        let scale = f64::from(width) / canvas_width;
+        let viewport = job.viewport.unwrap_or(Viewport {
             offset_x: 0.0,
             offset_y: 0.0,
             scale,
         });
 
-        let canvas_width = f64::from(project.canvas.width.max(1));
-        let canvas_height = f64::from(project.canvas.height.max(1));
         // Same camera and spotlight resolution the exporter uses, so preview zooms match the
         // final render frame for frame.
-        camera_at(&self.zoom_plan, time, &mut self.camera_state);
+        camera_at(&self.zoom_plan, job.time, &mut self.camera_state);
         let zoomed = self.camera_state.scale > 1.0001;
         let camera = zoomed.then_some(Camera {
             scale: self.camera_state.scale,
@@ -211,14 +490,12 @@ impl PreviewRenderer {
             ..RenderOptions::default()
         };
 
-        let size = self.size;
-        let frame_id = self.frame_id;
         profiling::scope!("ezdit.scene_build");
         let scene = {
             let Some(builder) = self.builder.as_mut() else {
                 return Err("The preview scene builder is not ready.".to_string());
             };
-            builder.build(project, time, &build_options)
+            builder.build(project, job.time, &build_options)
         };
         // Decode this frame's layers through the real engine first; demo
         // clips resolve to the procedural fixtures inside `prepare`.
@@ -236,20 +513,97 @@ impl PreviewRenderer {
         let Some(gpu) = self.gpu.as_ref() else {
             return Err("The preview device is not ready.".to_string());
         };
-        let bgra = target.read_rgba(&gpu.device, &gpu.queue);
+        let Some(reader) = self.reader.as_mut() else {
+            return Err("The preview readback buffer is not ready.".to_string());
+        };
         // `Bgra8Unorm` memory order is B, G, R, A on every backend, which is exactly what
         // Rune's `Format::Bgra` surface import expects: no channel swap and no shift.
-        crate::app::present_bgra(surface, size.0, size.1, bgra, frame_id).map_err(|error| {
-            self.error = Some(error.clone());
-            tracing::error!(%error, "preview present failed");
-            error
-        })?;
-        self.frame_id = frame_id.wrapping_add(1);
-        self.frames = self.frames.saturating_add(1);
-        let millis = started.elapsed().as_secs_f64() * 1000.0;
-        self.last_frame_ms = millis;
-        self.error = None;
-        Ok(millis)
+        let bgra = reader.read(&gpu.device, &gpu.queue, target);
+
+        Ok(Presented {
+            width,
+            height,
+            bgra,
+            millis: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn ensure(&mut self) -> Result<(), RenderError> {
+        if self.compositor.is_some() {
+            return Ok(());
+        }
+        let gpu = match GpuContext::new() {
+            Ok(gpu) => gpu,
+            Err(primary) => GpuContext::new_software().map_err(|_| primary)?,
+        };
+        tracing::info!(adapter = %gpu.summary, "preview compositor ready");
+        let (device, queue) = gpu.parts();
+        self.compositor = Some(Compositor::new(device, queue));
+        self.gpu = Some(gpu);
+        Ok(())
+    }
+
+    fn resize(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
+        if self.size == (width, height) && self.target.is_some() {
+            return Ok(());
+        }
+        let Some(compositor) = self.compositor.as_mut() else {
+            return Err(RenderError::DeviceLost);
+        };
+        compositor.resize(width, height)?;
+        let Some(gpu) = self.gpu.as_ref() else {
+            return Err(RenderError::DeviceLost);
+        };
+        let target = OffscreenTarget::new(&gpu.device, width, height, rune_image_format())?;
+        self.reader = Some(TargetReader::new(&gpu.device, &target)?);
+        self.target = Some(target);
+        self.size = (width, height);
+        Ok(())
+    }
+
+    /// Rebuilds the demo fixtures and zoom plan when the project revision changes.
+    fn prepare_source(&mut self, project: &Arc<Project>) -> Result<(), String> {
+        let epoch = Arc::as_ptr(project) as usize;
+        match self.project_epoch {
+            None => {
+                self.source.demo = Some(DemoFrameSource::new(project));
+                self.source.demo_ready = true;
+                self.zoom_plan = zoom_plan(project);
+            }
+            Some(previous) if previous != epoch => {
+                if let Some(demo) = self.source.demo.as_mut() {
+                    demo.update(project);
+                }
+                self.source.frames.clear();
+                self.zoom_plan = zoom_plan(project);
+            }
+            Some(_) => {}
+        }
+        self.project_epoch = Some(epoch);
+        if self.builder.is_none() {
+            self.builder = Some(SceneBuilder::new(
+                project.canvas.width.max(1),
+                project.canvas.height.max(1),
+            ));
+        }
+        Ok(())
+    }
+
+    fn dispose(&mut self) {
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.dispose();
+        }
+        self.reader = None;
+        self.target = None;
+    }
+}
+
+fn zoom_plan(project: &Project) -> ZoomPlan {
+    ZoomPlan {
+        segments: project.zooms.clone().unwrap_or_default(),
+        keyframes: Vec::new(),
+        duration: project.duration(),
+        cursor: CursorPath::default(),
     }
 }
 
@@ -283,7 +637,7 @@ struct PreparedFrame {
 ///
 /// [`CombinedSource::prepare_scene`] asks the engine for the current frame without blocking. The
 /// engine returns the latest decoded RGBA frame (or `None` before the first one) and schedules
-/// decoding on its own pump, so the UI thread never waits on FFmpeg.
+/// decoding on its own pump, so the render thread never waits on FFmpeg.
 #[derive(Default)]
 struct CombinedSource {
     engine: Option<Arc<MediaEngine>>,
@@ -448,10 +802,11 @@ mod tests {
     #[test]
     fn renders_a_demo_frame_onto_the_surface() {
         let store = store();
+        let project = Arc::new(store.project().clone());
         let surface = rune::NativeSurface::new();
         let mut renderer = PreviewRenderer::new();
         let millis = renderer
-            .render(store.project(), 0.0, [640, 360], None, &surface)
+            .render(&project, 0.0, [640, 360], None, &surface)
             .expect("the demo scene renders");
         assert!(millis.is_finite());
         assert!(renderer.ready());
@@ -467,18 +822,16 @@ mod tests {
         project.tracks.clear();
         project.background.kind = ezdit_model::BackgroundType::Color;
         project.background.from = "#336699".to_string();
-        let store = Store::new(project);
+        let project = Arc::new(project);
         let surface = rune::NativeSurface::new();
         let mut renderer = PreviewRenderer::new();
         renderer
-            .render(store.project(), 0.0, [64, 64], None, &surface)
+            .render(&project, 0.0, [64, 64], None, &surface)
             .expect("a solid background renders");
 
         let latest = surface.latest().expect("a frame was presented");
         assert_eq!(latest.format, Format::Bgra);
-        let gpu = renderer.gpu.as_ref().expect("the device is ready");
-        let target = renderer.target.as_ref().expect("the target is ready");
-        let bytes = target.read_rgba(&gpu.device, &gpu.queue);
+        let bytes = renderer.last_bgra().expect("the frame was read back");
         let centre = (32 * 64 + 32) * 4;
         // #336699 is R=0x33 G=0x66 B=0x99. A non-sRGB target leaves the display-encoded
         // values untouched, so the byte order in memory is exactly BGRA.
@@ -486,15 +839,38 @@ mod tests {
     }
 
     #[test]
+    fn submit_never_blocks_and_presents_when_ready() {
+        let store = store();
+        let project = Arc::new(store.project().clone());
+        let surface = rune::NativeSurface::new();
+        let mut renderer = PreviewRenderer::new();
+        renderer
+            .submit(&project, 0.0, [320, 180], None)
+            .expect("the job is posted");
+        assert!(renderer.busy(), "the worker still owns a frame");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !renderer.present(&surface).expect("presenting works") {
+            assert!(
+                Instant::now() < deadline,
+                "the worker never delivered a frame"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!renderer.busy());
+        assert_eq!(renderer.frames, 1);
+    }
+
+    #[test]
     fn demo_scene_renders_at_sixty_fps_on_average() {
         let store = store();
+        let project = Arc::new(store.project().clone());
         let surface = rune::NativeSurface::new();
         let mut renderer = PreviewRenderer::new();
         // Warm up shader compilation and texture uploads.
         for step in 0..3 {
             renderer
                 .render(
-                    store.project(),
+                    &project,
                     f64::from(step) * 0.016,
                     [960, 540],
                     None,
@@ -507,7 +883,7 @@ mod tests {
         for step in 0..frames {
             renderer
                 .render(
-                    store.project(),
+                    &project,
                     f64::from(step) * 1.0 / 60.0,
                     [960, 540],
                     None,

@@ -197,6 +197,11 @@ impl FramePixels {
 }
 
 /// Converts tightly packed NV12 planes to RGBA8 with the frame's colour metadata.
+///
+/// NV12 gives every 2×2 block one chroma pair, so the loop walks blocks and converts four pixels
+/// per loaded `u`/`v`; that halves the row/column arithmetic and removes three quarters of the
+/// chroma loads compared to a pixel-by-pixel pass. The preview path skips this entirely by asking
+/// FFmpeg for RGBA; this remains the fallback for callers that cached YUV planes.
 fn nv12_to_rgba(
     width: u32,
     height: u32,
@@ -218,25 +223,44 @@ fn nv12_to_rgba(
         ColorRange::Full => (0.0_f32, 1.0_f32, 1.0_f32),
         ColorRange::Limited => (16.0_f32, 255.0 / 219.0, 255.0 / 224.0),
     };
+    let red_gain = 2.0 * (1.0 - kr);
+    let blue_gain = 2.0 * (1.0 - kb);
+    let green_kr = kr;
+    let green_kb = kb;
+    let green_denominator = (1.0 - kr - kb).max(0.01);
     let mut rgba = vec![0_u8; width * height * 4];
-    for row in 0..height {
-        for col in 0..width {
-            let y = f32::from(y_plane[row * width + col]);
+    let mut row = 0;
+    while row < height {
+        let mut col = 0;
+        while col < width {
             let uv_index = (row / 2) * width + (col / 2) * 2;
-            let u = f32::from(uv_plane[uv_index]) - 128.0;
-            let v = f32::from(uv_plane[uv_index + 1]) - 128.0;
-            let yy = (y - y_offset) * y_scale;
+            let u_byte = *uv_plane.get(uv_index)?;
+            let v_byte = *uv_plane.get(uv_index + 1)?;
+            let u = f32::from(u_byte) - 128.0;
+            let v = f32::from(v_byte) - 128.0;
             let uu = u * uv_scale;
             let vv = v * uv_scale;
-            let r = yy + vv * 2.0 * (1.0 - kr);
-            let b = yy + uu * 2.0 * (1.0 - kb);
-            let g = (yy - kr * r - kb * b) / (1.0 - kr - kb).max(0.01);
-            let at = (row * width + col) * 4;
-            rgba[at] = clamp_byte(r);
-            rgba[at + 1] = clamp_byte(g);
-            rgba[at + 2] = clamp_byte(b);
-            rgba[at + 3] = 255;
+            let red = vv * red_gain;
+            let blue = uu * blue_gain;
+
+            let columns = (width - col).min(2);
+            for column in 0..columns {
+                for line in 0..(height - row).min(2) {
+                    let at = (row + line) * width + col + column;
+                    let yy = (f32::from(y_plane[at]) - y_offset) * y_scale;
+                    let r = yy + red;
+                    let b = yy + blue;
+                    let g = (yy - green_kr * r - green_kb * b) / green_denominator;
+                    let target = at * 4;
+                    rgba[target] = clamp_byte(r);
+                    rgba[target + 1] = clamp_byte(g);
+                    rgba[target + 2] = clamp_byte(b);
+                    rgba[target + 3] = 255;
+                }
+            }
+            col += 2;
         }
+        row += 2;
     }
     Some(rgba)
 }
@@ -520,6 +544,40 @@ mod tests {
             panic!("conversion returns RGBA");
         };
         assert!(pixels.chunks(4).all(|pixel| pixel[..3] == [255, 255, 255]));
+    }
+
+    #[test]
+    fn nv12_conversion_handles_two_by_two_blocks() {
+        // Four luma samples sharing one chroma pair, both rows in one block.
+        let frame = FramePixels::Nv12 {
+            width: 4,
+            height: 2,
+            y: vec![16, 235, 16, 235, 235, 16, 235, 16],
+            uv: vec![128, 128, 128, 128],
+        };
+        let FramePixels::Rgba8 { pixels, .. } = frame.to_rgba8(&ColorInfo::default()) else {
+            panic!("conversion returns RGBA");
+        };
+        assert_eq!(pixels.len(), 4 * 2 * 4);
+        assert_eq!(&pixels[0..4], [0, 0, 0, 255], "limited-range black");
+        assert_eq!(&pixels[4..8], [255, 255, 255, 255], "limited-range white");
+        assert_eq!(&pixels[16..20], [255, 255, 255, 255]);
+        assert_eq!(&pixels[20..24], [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn nv12_conversion_rejects_truncated_chroma() {
+        let frame = FramePixels::Nv12 {
+            width: 3,
+            height: 2,
+            y: vec![16; 6],
+            uv: vec![128; 3],
+        };
+        let FramePixels::Rgba8 { pixels, .. } = frame.to_rgba8(&ColorInfo::default()) else {
+            panic!("conversion returns RGBA");
+        };
+        assert_eq!(pixels.len(), 3 * 2 * 4);
+        assert!(pixels.chunks(4).all(|pixel| pixel[..3] == [0, 0, 0]));
     }
 
     #[test]

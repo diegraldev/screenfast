@@ -249,50 +249,7 @@ fn stage(app: &App) -> El {
 }
 
 fn welcome_state() -> El {
-    let p = palette();
-    el().key("welcome")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(p.canvas.alpha(0.94))
-        .items_center()
-        .justify_center()
-        .child(
-            col()
-                .w(380.0)
-                .gap(10.0)
-                .child(
-                    text("Drop a recording.")
-                        .font(TextStyle::new(26.0, 560.0).tracking(-0.8))
-                        .color(p.ink),
-                )
-                .child(
-                    text("Get a demo.")
-                        .font(TextStyle::new(26.0, 560.0).tracking(-0.8))
-                        .color(p.steel),
-                )
-                .child(
-                    text("Import a screen capture, then zoom, frame and caption it.")
-                        .font(TextStyle::new(12.5, 420.0))
-                        .color(p.muted),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .mt(6.0)
-                        .child(ui::button_with_icon(
-                            &icons::Upload,
-                            "Import media",
-                            Variant::Primary,
-                            Size::Lg,
-                            |s: &mut App| s.import_media(),
-                        ))
-                        .child(ui::button(
-                            "Shortcuts",
-                            Variant::Ghost,
-                            Size::Lg,
-                            |s: &mut App| s.open_cheatsheet(),
-                        )),
-                ),
-        )
+    crate::preview::welcome()
 }
 
 fn transport_bar(app: &App) -> El {
