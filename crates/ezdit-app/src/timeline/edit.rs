@@ -190,6 +190,12 @@ pub fn segment_bounds(project: &Project, target: &SegmentRef) -> Option<(f64, f6
     }
 }
 
+/// Removes several clips in one project edit (one undo entry upstream).
+#[must_use]
+pub fn delete_clips(project: &Project, ids: &[ClipId]) -> Project {
+    remove_clips(project, ids)
+}
+
 /// Removes the selected block, or every selected clip.
 #[must_use]
 pub fn delete_selection(project: &Project, selection: &TimelineSelection) -> Project {

@@ -20,9 +20,9 @@ use std::collections::HashSet;
 
 use ezdit_editor::timeline_math::{RULER_HEIGHT, SNAP_THRESHOLD_PX, TIMELINE_TOOLBAR_HEIGHT};
 use ezdit_editor::{
-    CROSSFADE_EPSILON, ClipMove, TimelineLaneVisibility, TimelineSelection, TrackLayout,
-    collect_snap_targets, find_crossfades, layout_tracks, move_clips, snap_move, snap_time,
-    splittable_clips_at_time, timeline_density,
+    CROSSFADE_EPSILON, ClipMove, TimeRange, TimelineLaneVisibility, TimelineSelection, TrackLayout,
+    TrackLayoutRow, clip_intersects_range, collect_snap_targets, find_crossfades, layout_tracks,
+    move_clips, snap_move, snap_time, splittable_clips_at_time, timeline_density,
 };
 use ezdit_model::{Clip, ClipId, Project, Track, TrackId, TrackKind, ZoomId};
 use rune::tok::TextStyle;
@@ -94,6 +94,7 @@ fn rail(app: &App) -> El {
 }
 
 fn body(app: &App) -> El {
+    let p = palette();
     let project = app.store.project();
     let density =
         timeline_density(f64::from(app.timeline_h) - TIMELINE_TOOLBAR_HEIGHT - RULER_HEIGHT);
@@ -173,6 +174,19 @@ fn body(app: &App) -> El {
         );
     }
 
+    // The marquee rides over the lanes while a rubber-band drag is in flight.
+    if let Some([x, y, w, h]) = app.timeline.marquee_bounds() {
+        children.push(
+            el().key("timeline/marquee")
+                .absolute(x, y)
+                .w(w.max(1.0))
+                .h(h.max(1.0))
+                .radius(2.0)
+                .fill(p.steel.alpha(0.12))
+                .border(1.0, p.steel.alpha(0.6)),
+        );
+    }
+
     // The playhead rides over every lane; its translation is a live value.
     children.push(
         el().key("timeline/playhead")
@@ -207,6 +221,7 @@ fn body(app: &App) -> El {
             wheel(s, event);
             true
         })
+        .on_drag(|s: &mut App, d, tx| lanes_drag(s, d, tx))
         .children(children)
 }
 
@@ -316,13 +331,17 @@ fn commit(app: &mut App, label: &'static str, next: Project) {
     );
 }
 
-/// Splits the selected clip, or every clip under the playhead when nothing is selected.
+/// Splits every selected clip, or every clip under the playhead when nothing is selected.
 pub fn split_at_playhead(app: &mut App) {
     let time = app.transport.time();
     let project = app.store.project();
-    let candidates: Vec<ClipId> = match &app.timeline.selection {
-        Some(TimelineSelection::Clip(id)) => vec![ClipId::from(id.clone())],
-        _ => project.clips().map(|clip| clip.id.clone()).collect(),
+    let candidates: Vec<ClipId> = if app.timeline.selected_clips.is_empty() {
+        match &app.timeline.selection {
+            Some(TimelineSelection::Clip(id)) => vec![ClipId::from(id.clone())],
+            _ => project.clips().map(|clip| clip.id.clone()).collect(),
+        }
+    } else {
+        app.timeline.selected_clips.iter().cloned().collect()
     };
     let targets = splittable_clips_at_time(project, &candidates, time);
     if targets.is_empty() {
@@ -333,8 +352,15 @@ pub fn split_at_playhead(app: &mut App) {
     commit(app, "Split clips", next);
 }
 
-/// Deletes the selected clip or lane block.
+/// Deletes every selected clip and lane block, all in one undo entry.
 pub fn delete_selected(app: &mut App) {
+    if !app.timeline.selected_clips.is_empty() {
+        let ids: Vec<ClipId> = app.timeline.selected_clips.iter().cloned().collect();
+        let next = edit::delete_clips(app.store.project(), &ids);
+        commit(app, "Delete clips", next);
+        app.timeline.clear_selection(&mut app.store);
+        return;
+    }
     if let Some(id) = app.timeline.selected_blur.clone() {
         let next = edit::delete_blur(app.store.project(), &id);
         commit(app, "Delete blur", next);
@@ -376,10 +402,181 @@ pub(crate) fn scrub(app: &mut App, d: &mut rune::Drag) {
     }
 }
 
-pub(crate) fn clip_drag(app: &mut App, d: &mut rune::Drag, clip_id: &ClipId, track_id: &TrackId) {
+/// Rubber-band selection on empty lane space.
+fn lanes_drag(app: &mut App, d: &mut rune::Drag, tx: &mut rune::Tx) {
     match d.phase {
         Phase::Down => {
-            select_clip(app, clip_id);
+            let x = f64::from(d.x);
+            let y = f64::from(d.y);
+            // The label column never starts a box.
+            if x < state::LABEL_WIDTH {
+                return;
+            }
+            if !row_at(app, y) {
+                return;
+            }
+            // A press on a clip belongs to that clip's own gesture.
+            if clip_at(app, x, y) {
+                return;
+            }
+            let mods = tx.mods();
+            let additive = mods.shift || mods.cmd || mods.ctrl;
+            if !additive {
+                app.timeline.clear_selection(&mut app.store);
+            }
+            app.timeline.begin_marquee(x, y, additive);
+        }
+        Phase::Move => {
+            if app.timeline.marquee.is_none() {
+                return;
+            }
+            app.timeline.update_marquee(f64::from(d.x), f64::from(d.y));
+            marquee_select(app);
+        }
+        Phase::Up => {
+            if app.timeline.marquee.is_some() {
+                marquee_select(app);
+                app.timeline.end_drag();
+            }
+        }
+    }
+}
+
+/// The lane stack scroll offset actually applied by the last view pass.
+fn lane_scroll(app: &App, layout: &TrackLayout) -> f64 {
+    let viewport = f64::from(app.timeline.viewport_height).max(1.0);
+    geometry::clamp_scroll(
+        app.timeline.scroll_top,
+        geometry::content_height(layout, KEYS_LANE_HEIGHT, blur_height(app)),
+        viewport,
+    )
+}
+
+/// The layout row that owns a track, folding every SFX track into the merged SFX row.
+fn row_for<'a>(
+    layout: &'a TrackLayout,
+    tracks: &[Track],
+    track: &Track,
+) -> Option<&'a TrackLayoutRow> {
+    layout
+        .rows
+        .iter()
+        .find(|row| row.track_id == track.id)
+        .or_else(|| {
+            if geometry::is_sfx_track(track) {
+                layout.rows.iter().find(|row| {
+                    tracks
+                        .iter()
+                        .any(|other| other.id == row.track_id && geometry::is_sfx_track(other))
+                })
+            } else {
+                None
+            }
+        })
+}
+
+/// Whether `y` (lane coordinates) falls inside a track row.
+fn row_at(app: &App, y: f64) -> bool {
+    let project = app.store.project();
+    let layout = lane_layout(project, app.timeline.lanes, app.timeline_h);
+    let scroll = lane_scroll(app, &layout);
+    layout.rows.iter().any(|row| {
+        let top = row.top - scroll;
+        y >= top && y < top + row.height
+    })
+}
+
+/// Whether a clip block covers `(x, y)` in lane coordinates.
+fn clip_at(app: &App, x: f64, y: f64) -> bool {
+    let project = app.store.project();
+    let layout = lane_layout(project, app.timeline.lanes, app.timeline_h);
+    let scroll = lane_scroll(app, &layout);
+    for track in &project.tracks {
+        let Some(row) = row_for(&layout, &project.tracks, track) else {
+            continue;
+        };
+        let top = row.top - scroll;
+        if y < top + 3.0 || y > top + row.height - 3.0 {
+            continue;
+        }
+        for clip in &track.clips {
+            let (offset, width) = block_span(app, clip.start, clip.start + clip.duration);
+            let left = state::LABEL_WIDTH + f64::from(offset);
+            if x >= left && x <= left + f64::from(width) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Selects every clip whose time span and track row intersect the live box.
+fn marquee_select(app: &mut App) {
+    let Some(marquee) = app.timeline.marquee.clone() else {
+        return;
+    };
+    let [x, y, w, h] = marquee.bounds();
+    let x0 = f64::from(x).max(state::LABEL_WIDTH);
+    let x1 = (f64::from(x) + f64::from(w)).max(x0);
+    let y0 = f64::from(y);
+    let y1 = f64::from(y) + f64::from(h);
+    let a = app.timeline.time_at(x0);
+    let b = app.timeline.time_at(x1);
+    let range = TimeRange {
+        start: a.min(b),
+        end: a.max(b),
+    };
+    let mut ids = Vec::new();
+    {
+        let project = app.store.project();
+        let layout = lane_layout(project, app.timeline.lanes, app.timeline_h);
+        let scroll = lane_scroll(app, &layout);
+        for track in &project.tracks {
+            let Some(row) = row_for(&layout, &project.tracks, track) else {
+                continue;
+            };
+            let top = row.top - scroll;
+            if top + row.height < y0 || top > y1 {
+                continue;
+            }
+            for clip in &track.clips {
+                if clip_intersects_range(clip.start, clip.duration, range) {
+                    ids.push(clip.id.clone());
+                }
+            }
+        }
+    }
+    app.timeline.apply_marquee(ids, &mut app.store);
+}
+
+fn clip_drag(
+    app: &mut App,
+    d: &mut rune::Drag,
+    tx: &mut rune::Tx,
+    clip_id: &ClipId,
+    track_id: &TrackId,
+) {
+    match d.phase {
+        Phase::Down => {
+            let mods = tx.mods();
+            if mods.cmd || mods.ctrl {
+                // Ctrl / Cmd click toggles this clip without starting a move.
+                app.timeline.toggle_clip(clip_id, &mut app.store);
+                return;
+            }
+            if mods.shift {
+                // Shift click extends the selection from the last anchor.
+                let project = app.store.project_arc();
+                app.timeline
+                    .select_clip_range(&project, clip_id, &mut app.store);
+                return;
+            }
+            // Dragging a clip that is already part of a multi-selection keeps the whole set.
+            let keep_multi = app.timeline.selected_clips.contains(clip_id)
+                && app.timeline.selected_clips.len() > 1;
+            if !keep_multi {
+                select_clip(app, clip_id);
+            }
             let edge = if d.w > 18.0 && d.x <= 7.0 {
                 Some(Edge::Start)
             } else if d.w > 18.0 && d.x >= d.w - 7.0 {
@@ -435,11 +632,12 @@ fn apply_pending_drop(app: &mut App) {
 
 fn clip_move(app: &mut App, d: &mut rune::Drag) {
     let time = app.transport.time();
-    let (next, guide, target, start) = {
+    let (next, guide, target, start, multi) = {
         let Some(Gesture::Clip(drag)) = app.timeline.drag.as_ref() else {
             return;
         };
         let pps = app.timeline.pixels_per_second.max(1.0);
+        let multi = drag.members.len() > 1;
         let layout = lane_layout(&drag.original, app.timeline.lanes, app.timeline_h);
         let source_kind = drag
             .original
@@ -452,50 +650,66 @@ fn clip_move(app: &mut App, d: &mut rune::Drag) {
             .iter()
             .find(|row| row.track_id == drag.source_track);
         let center = source_row.map_or(0.0, |row| row.top + row.height * 0.5) + f64::from(d.dy);
-        let target = layout
-            .rows
-            .iter()
-            .find(|row| {
-                center >= row.top
-                    && center < row.top + row.height
-                    && Some(row.kind) == source_kind
-                    && !drag
-                        .original
-                        .tracks
-                        .iter()
-                        .any(|track| track.id == row.track_id && track.locked)
-            })
-            .map_or_else(|| drag.source_track.clone(), |row| row.track_id.clone());
+        // A multi-clip drag keeps every clip on its own track; a single drag may change tracks.
+        let target = if multi {
+            drag.source_track.clone()
+        } else {
+            layout
+                .rows
+                .iter()
+                .find(|row| {
+                    center >= row.top
+                        && center < row.top + row.height
+                        && Some(row.kind) == source_kind
+                        && !drag
+                            .original
+                            .tracks
+                            .iter()
+                            .any(|track| track.id == row.track_id && track.locked)
+                })
+                .map_or_else(|| drag.source_track.clone(), |row| row.track_id.clone())
+        };
 
         let raw = drag.origin_start + f64::from(d.dx) / pps;
         let (start, guide) = if app.timeline.snapping {
-            let excluded: HashSet<ClipId> = [drag.clip_id.clone()].into_iter().collect();
+            let excluded: HashSet<ClipId> =
+                drag.members.iter().map(|m| m.clip_id.clone()).collect();
             let targets = collect_snap_targets(&drag.original, &excluded, time);
             let snapped = snap_move(raw, drag.duration, &targets, SNAP_THRESHOLD_PX / pps, None);
             (snapped.start, snapped.guide)
         } else {
             (raw.max(0.0), None)
         };
-        let same_track = target == drag.source_track;
+        let same_track = multi || target == drag.source_track;
         let next = if same_track {
-            move_clips(
-                &drag.original,
-                &[ClipMove {
+            let delta = start - drag.origin_start;
+            let moves: Vec<ClipMove> = if multi {
+                drag.members
+                    .iter()
+                    .map(|member| ClipMove {
+                        clip_id: member.clip_id.clone(),
+                        track_id: Some(member.track_id.clone()),
+                        start: (member.origin_start + delta).max(0.0),
+                    })
+                    .collect()
+            } else {
+                vec![ClipMove {
                     clip_id: drag.clip_id.clone(),
                     track_id: Some(target.clone()),
                     start,
-                }],
-            )
+                }]
+            };
+            move_clips(&drag.original, &moves)
         } else {
             drag.original.clone()
         };
-        (next, guide, target, start)
+        (next, guide, target, start, multi)
     };
-    let cross_track = app
-        .timeline
-        .drag
-        .as_ref()
-        .is_some_and(|drag| matches!(drag, Gesture::Clip(clip) if clip.source_track != target));
+    let cross_track =
+        !multi
+            && app.timeline.drag.as_ref().is_some_and(
+                |drag| matches!(drag, Gesture::Clip(clip) if clip.source_track != target),
+            );
     if cross_track {
         if let Some(Gesture::Clip(drag)) = app.timeline.drag.as_mut() {
             drag.pending_track = Some(target);
@@ -770,7 +984,7 @@ pub(crate) fn clip_view(app: &App, track: &Track, clip: &Clip, height: f64) -> E
         .role("button")
         .label(format!("{} clip, {duration_label}", clip.name))
         .focusable(true)
-        .on_drag(move |s: &mut App, d, _| clip_drag(s, d, &clip_id, &track_id))
+        .on_drag(move |s: &mut App, d, tx| clip_drag(s, d, tx, &clip_id, &track_id))
         .child(
             row()
                 .absolute(7.0, 0.0)
@@ -925,6 +1139,290 @@ mod tests {
         rt.frame(0.05);
         rt.pointer_up(start_x + dx, start_y + dy);
         rt.frame(0.1);
+    }
+
+    fn set_mods(rt: &mut Runtime<App>, mods: rune::Mods) {
+        rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+        rt.frame(0.02);
+    }
+
+    fn click(rt: &mut Runtime<App>, key: &str) {
+        let (rect, _) = rt
+            .presented(key)
+            .unwrap_or_else(|| panic!("{key} is laid out"));
+        let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.05);
+    }
+
+    fn tall_timeline(rt: &mut Runtime<App>) {
+        rt.update(|s, _| s.timeline_h = crate::theme::metrics::TIMELINE_MAX);
+        rt.frame(0.05);
+    }
+
+    fn zoom_out_for_marquee(rt: &mut Runtime<App>) {
+        tall_timeline(rt);
+        rt.update(|s, _| {
+            s.timeline.pixels_per_second = 30.0;
+            s.timeline.target_pixels_per_second = 30.0;
+            s.timeline.scroll_left = 0.0;
+            s.timeline.target_scroll_left = 0.0;
+        });
+        rt.frame(0.05);
+    }
+
+    /// Rubber-band drag over the webcam, screen and microphone rows, starting on empty lane space.
+    fn marquee_all_clips(rt: &mut Runtime<App>) {
+        let mic = rt
+            .presented("timeline/track/track-narration")
+            .expect("mic row")
+            .0;
+        let webcam = rt
+            .presented("timeline/track/track-webcam")
+            .expect("webcam row")
+            .0;
+        let mic_clip = rt
+            .presented("timeline/clip/clip-narration")
+            .expect("mic clip")
+            .0;
+        let lanes = rt.presented("timeline/lanes").expect("lanes").0;
+        let start_x = mic_clip[0] + mic_clip[2] + 30.0;
+        let start_y = mic[1] + mic[3] * 0.5;
+        let end_x = lanes[0] + 320.0;
+        let end_y = webcam[1] + webcam[3] * 0.5;
+        rt.pointer_down(start_x, start_y);
+        rt.frame(0.02);
+        rt.pointer_move(end_x, end_y);
+        rt.frame(0.05);
+        assert!(
+            rt.find("timeline/marquee").is_some(),
+            "the marquee box is painted while dragging"
+        );
+        rt.pointer_up(end_x, end_y);
+        rt.frame(0.1);
+    }
+
+    #[test]
+    fn ctrl_click_toggles_clips_in_and_out_of_the_selection() {
+        let mut rt = runtime(1440.0, 900.0);
+        click(&mut rt, "timeline/clip/clip-screen");
+        assert_eq!(rt.state.timeline.selected_clips.len(), 1);
+
+        set_mods(
+            &mut rt,
+            rune::Mods {
+                ctrl: true,
+                ..rune::Mods::default()
+            },
+        );
+        click(&mut rt, "timeline/clip/clip-webcam");
+        assert_eq!(
+            rt.state.timeline.selected_clips.len(),
+            2,
+            "ctrl click adds the webcam clip"
+        );
+        assert!(
+            rt.state
+                .timeline
+                .selected_clips
+                .contains(&ClipId::from("clip-screen"))
+        );
+
+        click(&mut rt, "timeline/clip/clip-webcam");
+        assert_eq!(
+            rt.state.timeline.selected_clips.len(),
+            1,
+            "ctrl click again removes it"
+        );
+        assert!(
+            !rt.state
+                .timeline
+                .selected_clips
+                .contains(&ClipId::from("clip-webcam"))
+        );
+        set_mods(&mut rt, rune::Mods::default());
+    }
+
+    #[test]
+    fn shift_click_selects_the_range_from_the_anchor() {
+        let mut rt = runtime(1440.0, 900.0);
+        tall_timeline(&mut rt);
+        click(&mut rt, "timeline/clip/clip-webcam");
+        set_mods(
+            &mut rt,
+            rune::Mods {
+                shift: true,
+                ..rune::Mods::default()
+            },
+        );
+        click(&mut rt, "timeline/clip/clip-narration");
+        assert_eq!(
+            rt.state.timeline.selected_clips.len(),
+            3,
+            "shift click selects webcam through microphone"
+        );
+        for id in ["clip-webcam", "clip-screen", "clip-narration"] {
+            assert!(
+                rt.state.timeline.selected_clips.contains(&ClipId::from(id)),
+                "{id} is in the range"
+            );
+        }
+        set_mods(&mut rt, rune::Mods::default());
+    }
+
+    #[test]
+    fn marquee_box_selects_clips_it_covers() {
+        let mut rt = runtime(1440.0, 900.0);
+        zoom_out_for_marquee(&mut rt);
+        marquee_all_clips(&mut rt);
+        assert_eq!(
+            rt.state.timeline.selected_clips.len(),
+            3,
+            "the box catches all three rows"
+        );
+        assert!(
+            rt.find("timeline/marquee").is_none(),
+            "the box disappears on release"
+        );
+        assert_eq!(rt.state.store.history_len(), 0, "selection is not an edit");
+    }
+
+    #[test]
+    fn dragging_a_multi_selection_moves_every_clip_in_one_entry() {
+        let mut rt = runtime(1440.0, 900.0);
+        zoom_out_for_marquee(&mut rt);
+        marquee_all_clips(&mut rt);
+        rt.update(|s, _| s.timeline.snapping = false);
+        rt.frame(0.02);
+        let before: Vec<f64> = ["clip-webcam", "clip-screen", "clip-narration"]
+            .iter()
+            .map(|id| {
+                rt.state
+                    .store
+                    .project()
+                    .find_clip(&ClipId::from(*id))
+                    .expect("clip")
+                    .start
+            })
+            .collect();
+        let history = rt.state.store.history_len();
+        drag(&mut rt, "timeline/clip/clip-screen", 60.0, 0.0);
+        let after: Vec<f64> = ["clip-webcam", "clip-screen", "clip-narration"]
+            .iter()
+            .map(|id| {
+                rt.state
+                    .store
+                    .project()
+                    .find_clip(&ClipId::from(*id))
+                    .expect("clip")
+                    .start
+            })
+            .collect();
+        let delta = after[1] - before[1];
+        assert!(delta > 0.5, "the grabbed clip moved: {delta}");
+        for (i, id) in ["clip-webcam", "clip-screen", "clip-narration"]
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                (after[i] - before[i] - delta).abs() < 1e-6,
+                "{id} moved by the same delta"
+            );
+        }
+        assert_eq!(
+            rt.state.store.history_len(),
+            history + 1,
+            "one undo entry for the whole move"
+        );
+        rt.state.undo();
+        rt.frame(0.2);
+        for (i, id) in ["clip-webcam", "clip-screen", "clip-narration"]
+            .iter()
+            .enumerate()
+        {
+            let restored = rt
+                .state
+                .store
+                .project()
+                .find_clip(&ClipId::from(*id))
+                .expect("clip")
+                .start;
+            assert!((restored - before[i]).abs() < 1e-9, "{id} undo restores it");
+        }
+    }
+
+    #[test]
+    fn deleting_a_multi_selection_is_one_undo_entry() {
+        let mut rt = runtime(1440.0, 900.0);
+        tall_timeline(&mut rt);
+        click(&mut rt, "timeline/clip/clip-screen");
+        set_mods(
+            &mut rt,
+            rune::Mods {
+                ctrl: true,
+                ..rune::Mods::default()
+            },
+        );
+        click(&mut rt, "timeline/clip/clip-webcam");
+        click(&mut rt, "timeline/clip/clip-narration");
+        set_mods(&mut rt, rune::Mods::default());
+        assert_eq!(rt.state.timeline.selected_clips.len(), 3);
+
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Delete,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.1);
+        for id in ["clip-webcam", "clip-screen", "clip-narration"] {
+            assert!(
+                rt.state
+                    .store
+                    .project()
+                    .find_clip(&ClipId::from(id))
+                    .is_none(),
+                "{id} was deleted"
+            );
+        }
+        assert_eq!(rt.state.store.history_len(), 1, "one undo entry");
+        assert!(rt.state.timeline.selected_clips.is_empty());
+        rt.state.undo();
+        rt.frame(0.15);
+        for id in ["clip-webcam", "clip-screen", "clip-narration"] {
+            assert!(
+                rt.state
+                    .store
+                    .project()
+                    .find_clip(&ClipId::from(id))
+                    .is_some(),
+                "{id} comes back on undo"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_click_on_empty_lane_space_clears_the_selection() {
+        let mut rt = runtime(1440.0, 900.0);
+        zoom_out_for_marquee(&mut rt);
+        click(&mut rt, "timeline/clip/clip-screen");
+        assert_eq!(rt.state.timeline.selected_clips.len(), 1);
+        let mic = rt
+            .presented("timeline/track/track-narration")
+            .expect("mic row")
+            .0;
+        let mic_clip = rt
+            .presented("timeline/clip/clip-narration")
+            .expect("mic clip")
+            .0;
+        let x = mic_clip[0] + mic_clip[2] + 40.0;
+        let y = mic[1] + mic[3] * 0.5;
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.05);
+        assert!(
+            rt.state.timeline.selected_clips.is_empty(),
+            "empty lane press clears the selection"
+        );
     }
 
     #[test]
