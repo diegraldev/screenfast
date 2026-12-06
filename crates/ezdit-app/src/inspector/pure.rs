@@ -24,8 +24,16 @@ pub const MAX_CAPTION_DURATION: f64 = 120.0;
 pub const ZOOM_MIN: f64 = 1.0;
 /// Highest zoom factor a segment may hold.
 pub const ZOOM_MAX: f64 = 5.0;
+/// Default zoom factor when creating a segment.
+pub const ZOOM_DEFAULT_SCALE: f64 = 1.25;
+/// Default lead-in ramp before a zoom segment reaches full scale, in seconds.
+pub const ZOOM_DEFAULT_LEAD_IN: f64 = 1.0;
+/// Default tail ramp when a zoom segment exits, in seconds.
+pub const ZOOM_DEFAULT_TAIL: f64 = 1.0;
 /// Default segment length when created at the playhead, in seconds.
 pub const ZOOM_DEFAULT_DURATION: f64 = 2.5;
+/// Default duration for a manually added caption, in seconds.
+pub const DEFAULT_CAPTION_DURATION: f64 = 2.0;
 /// Default morph length between two camera shapes, in seconds.
 pub const DEFAULT_MASK_TRANSITION: f64 = 0.4;
 /// Shortest morph allowed, in seconds.
@@ -121,6 +129,50 @@ fn scale_words(words: &[CaptionWord], from: (f64, f64), to: (f64, f64)) -> Vec<C
             }
         })
         .collect()
+}
+
+/// Creates an editable caption block at `start` with default 2.0 s duration.
+#[must_use]
+pub fn create_caption(start: f64) -> Caption {
+    let start = ((finite(start, 0.0) * 100.0).round() / 100.0).max(0.0);
+    Caption {
+        id: ezdit_model::CaptionId::from(ezdit_model::fresh_id().as_str()),
+        start,
+        end: start + DEFAULT_CAPTION_DURATION,
+        text: "New caption".to_owned(),
+        words: Vec::new(),
+        style: None,
+        extra: Extra::new(),
+    }
+}
+
+/// Updates a caption's text and keeps word timings aligned with the new words.
+#[must_use]
+pub fn retext_caption(caption: &Caption, text: &str) -> Caption {
+    if caption.text == text {
+        return caption.clone();
+    }
+    let mut next = caption.clone();
+    next.text = text.to_owned();
+    if !caption.words.is_empty() {
+        let tokens: Vec<&str> = text.split_whitespace().collect();
+        if tokens.is_empty() {
+            next.words = Vec::new();
+        } else {
+            let span = (caption.end - caption.start).max(MIN_CAPTION_DURATION);
+            let slice = span / tokens.len() as f64;
+            next.words = tokens
+                .into_iter()
+                .enumerate()
+                .map(|(index, word)| CaptionWord {
+                    text: word.to_owned(),
+                    start: caption.start + slice * index as f64,
+                    end: caption.start + slice * (index + 1) as f64,
+                })
+                .collect();
+        }
+    }
+    next
 }
 
 /// Moves and resizes a caption block, keeping word timings proportional to the block.
@@ -294,12 +346,12 @@ pub fn create_zoom_segment(time: f64, duration: f64, scale: f64) -> ZoomSegment 
         id: ZoomId::from(ezdit_model::fresh_id().as_str()),
         start,
         end,
-        scale: clamp(finite(scale, 1.5), ZOOM_MIN, ZOOM_MAX),
+        scale: clamp(finite(scale, ZOOM_DEFAULT_SCALE), ZOOM_MIN, ZOOM_MAX),
         focus: ZoomFocus::default(),
         spotlight: Some(default_spotlight()),
         ease: Some(ZoomEase::Spring),
-        ramp_in: None,
-        ramp_out: None,
+        ramp_in: Some(ZOOM_DEFAULT_LEAD_IN),
+        ramp_out: Some(ZOOM_DEFAULT_TAIL),
         clicks: None,
         focus_width: None,
         focus_height: None,
@@ -344,6 +396,27 @@ pub fn create_keystroke(start: f64) -> KeystrokeChip {
         key_count: 1,
         extra: Extra::new(),
     }
+}
+
+/// Updates a keystroke chip's displayed text and parses `+`-separated key parts.
+#[must_use]
+pub fn retext_keystroke(chip: &KeystrokeChip, text: &str) -> KeystrokeChip {
+    if chip.text == text {
+        return chip.clone();
+    }
+    let mut next = chip.clone();
+    next.text = text.to_owned();
+    let mut keys: Vec<String> = text
+        .split('+')
+        .map(|part| part.trim().to_owned())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if keys.is_empty() && !text.is_empty() {
+        keys.push(text.to_owned());
+    }
+    next.key_count = keys.len().max(1) as u32;
+    next.keys = keys;
+    next
 }
 
 /// One background swatch in the inspector's preset grid.
@@ -520,5 +593,24 @@ mod tests {
         let style = resolve_caption_style(&caption());
         assert_eq!(style.size, DEFAULT_CAPTION_SIZE);
         assert_eq!(style.font, CaptionFont::Sans);
+    }
+
+    #[test]
+    fn create_and_retext_caption_and_keystroke() {
+        let created = create_caption(1.5);
+        assert_eq!(created.text, "New caption");
+        assert!((created.start - 1.5).abs() < 1e-9);
+        assert!((created.end - 3.5).abs() < 1e-9);
+
+        let edited = retext_caption(&caption(), "alpha beta gamma");
+        assert_eq!(edited.text, "alpha beta gamma");
+        assert_eq!(edited.words.len(), 3);
+        assert_eq!(edited.words[1].text, "beta");
+
+        let chip = create_keystroke(2.0);
+        let edited_chip = retext_keystroke(&chip, "Cmd + Shift + P");
+        assert_eq!(edited_chip.text, "Cmd + Shift + P");
+        assert_eq!(edited_chip.keys, vec!["Cmd", "Shift", "P"]);
+        assert_eq!(edited_chip.key_count, 3);
     }
 }

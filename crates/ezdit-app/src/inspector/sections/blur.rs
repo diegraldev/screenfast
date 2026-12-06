@@ -138,10 +138,6 @@ pub fn view<S: Host>(state: &S) -> El {
     let mut fields = col().w_full().gap(8.0);
     fields = fields.child(follow);
     let pairs = [
-        ("Center X", "blur/x", block.x, 0.0, 100.0, 1.0, "%"),
-        ("Center Y", "blur/y", block.y, 0.0, 100.0, 1.0, "%"),
-        ("Width", "blur/width", block.width, 1.0, 150.0, 1.0, "%"),
-        ("Height", "blur/height", block.height, 1.0, 150.0, 1.0, "%"),
         (
             "Rotation",
             "blur/rotation",
@@ -177,10 +173,6 @@ pub fn view<S: Host>(state: &S) -> El {
                     suffix,
                     move |s, value| {
                         update(s, &id, label, timeline, |block| match key {
-                            "blur/x" => block.x = value / 100.0,
-                            "blur/y" => block.y = value / 100.0,
-                            "blur/width" => block.width = value / 100.0,
-                            "blur/height" => block.height = value / 100.0,
                             "blur/rotation" => block.rotation = value,
                             _ => block.radius = Some(value / 100.0),
                         });

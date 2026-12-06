@@ -15,8 +15,8 @@ use crate::state::{
     elapsed_seconds, freeze_clock, pause_clock, resume_clock,
 };
 use crate::telemetry_recorder::{
-    HudRect, HudRectMapping, TelemetryRecorder, hud_position, is_plausible_hud_rect,
-    is_tiled_hud_size,
+    HUD_HEIGHT, HUD_WIDTH, HudRect, HudRectMapping, HudRectSpace, TelemetryRecorder, hud_position,
+    is_plausible_hud_rect, is_tiled_hud_size,
 };
 use crate::writer::{ChunkBacklog, EncodedSample, Mp4AssetWriter, VideoSpec, WavAssetWriter};
 use crate::{
@@ -248,6 +248,7 @@ pub struct RecordingSession {
     mic: Option<Box<dyn AudioCapture>>,
     mic_started: bool,
     screen_size: Arc<Mutex<Option<(u32, u32)>>>,
+    hud_mask_rect: Arc<Mutex<Option<HudRect>>>,
     snapshot: RecordingSnapshot,
     listeners: Vec<SnapshotListener>,
 }
@@ -280,6 +281,7 @@ impl RecordingSession {
             mic: None,
             mic_started: false,
             screen_size: Arc::new(Mutex::new(None)),
+            hud_mask_rect: Arc::new(Mutex::new(None)),
             snapshot: RecordingSnapshot::default(),
             listeners: Vec::new(),
         }
@@ -289,6 +291,12 @@ impl RecordingSession {
     #[must_use]
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Returns the latest captured screen frame dimensions, if any frame has arrived.
+    #[must_use]
+    pub fn screen_size(&self) -> Option<(u32, u32)> {
+        self.screen_size.lock().ok().and_then(|size| *size)
     }
 
     /// Registers a snapshot listener (the HUD and the recorder window).
@@ -330,6 +338,10 @@ impl RecordingSession {
         self.countdown_started_at = 0.0;
         self.started_at_epoch = 0;
         self.mic_started = false;
+        self.hud_mask_rect
+            .lock()
+            .map(|mut rect| *rect = None)
+            .unwrap_or(());
         self.warnings
             .lock()
             .map(|mut warnings| warnings.clear())
@@ -433,16 +445,26 @@ impl RecordingSession {
         false
     }
 
-    /// Records one HUD rectangle for the editor's mask.
+    /// Records one HUD rectangle for the editor's mask and live frame masking.
     ///
     /// A zero timestamp is filled with the current take time.
     pub fn sample_hud(&mut self, mut rect: HudRect) {
         if rect.t <= 0.0 {
             rect.t = elapsed_seconds(self.clock, self.config.clock.now());
         }
+        if rect.space == HudRectSpace::Screen
+            && let Ok(mut mask) = self.hud_mask_rect.lock()
+        {
+            *mask = Some(rect);
+        }
         if let Some(telemetry) = self.telemetry.as_mut() {
             telemetry.sample_hud(rect);
         }
+    }
+
+    /// Records the floating HUD's screen-space rectangle during a take.
+    pub fn record_hud_rect(&mut self, rect: HudRect) {
+        self.sample_hud(rect);
     }
 
     /// Finalises files and returns the take.
@@ -496,6 +518,16 @@ impl RecordingSession {
             self.emit();
             return Err(missing_screen_error());
         };
+
+        if self.panel_mode == PanelMode::Pip
+            && self.options.hud_capture_excluded == Some(false)
+            && self.surface != CaptureSurface::Window
+            && let Some(rect) = self.hud_mask_rect.lock().ok().and_then(|rect| *rect)
+            && let Some(telemetry) = self.telemetry.as_mut()
+            && telemetry.pip_rects().is_empty()
+        {
+            telemetry.sample_hud(rect);
+        }
 
         let pip_rects = if self.panel_mode == PanelMode::Pip {
             self.telemetry
@@ -599,6 +631,16 @@ impl RecordingSession {
         let session_id = self.session_id.clone();
         let warnings = Arc::clone(&self.warnings);
         let screen_size = Arc::clone(&self.screen_size);
+        let hud_mask_rect = Arc::clone(&self.hud_mask_rect);
+        let mask_hud = self.panel_mode == PanelMode::Pip
+            && self.options.hud_capture_excluded == Some(false)
+            && self.surface != CaptureSurface::Window;
+        let hud_origin = self
+            .config
+            .hud_mapping
+            .map_or(self.config.hud_origin, |mapping| {
+                (mapping.origin_x, mapping.origin_y)
+            });
         let frame_rate = self.frame_rate();
         let (tx, rx) = channel::<MediaMessage>();
         let join = std::thread::Builder::new()
@@ -612,6 +654,9 @@ impl RecordingSession {
                     frame_rate,
                     warnings,
                     screen_size,
+                    mask_hud,
+                    hud_origin,
+                    hud_mask_rect,
                 );
             })
             .map_err(|error| CaptureError::Start {
@@ -955,7 +1000,7 @@ impl RecordingController for RecordingSession {
     }
 }
 
-#[allow(clippy::map_entry)]
+#[allow(clippy::map_entry, clippy::too_many_arguments)]
 fn worker_loop(
     rx: Receiver<MediaMessage>,
     encoder: Arc<dyn EncoderFactory>,
@@ -964,6 +1009,9 @@ fn worker_loop(
     frame_rate: f64,
     warnings: Arc<Mutex<Vec<String>>>,
     screen_size: Arc<Mutex<Option<(u32, u32)>>>,
+    mask_hud: bool,
+    hud_origin: (f64, f64),
+    hud_mask_rect: Arc<Mutex<Option<HudRect>>>,
 ) {
     let mut videos: HashMap<AssetKind, VideoPipeline> = HashMap::new();
     let mut audio: HashMap<AssetKind, WavAssetWriter> = HashMap::new();
@@ -979,12 +1027,15 @@ fn worker_loop(
 
     loop {
         match rx.recv() {
-            Ok(MediaMessage::Video(frame)) => {
+            Ok(MediaMessage::Video(mut frame)) => {
                 let kind = frame.kind;
                 if kind == AssetKind::Screen
                     && let Ok(mut size) = screen_size.lock()
                 {
                     *size = Some((frame.width, frame.height));
+                }
+                if mask_hud && kind == AssetKind::Screen {
+                    apply_hud_mask(&mut frame, hud_origin, &hud_mask_rect);
                 }
                 if !videos.contains_key(&kind) {
                     match encoder.video(kind, frame.width, frame.height, frame_rate) {
@@ -1211,6 +1262,142 @@ pub fn default_hud_position(width: f64, height: f64, mapping: HudRectMapping) ->
 #[must_use]
 pub fn hud_rect_is_usable(width: f64, height: f64, mapping: HudRectMapping) -> bool {
     !is_tiled_hud_size(width, height) && is_plausible_hud_rect(width, height, mapping)
+}
+
+fn apply_hud_mask(
+    frame: &mut CapturedFrame,
+    hud_origin: (f64, f64),
+    hud_mask_rect: &Arc<Mutex<Option<HudRect>>>,
+) {
+    let mapping = HudRectMapping {
+        origin_x: hud_origin.0,
+        origin_y: hud_origin.1,
+        width: f64::from(frame.width),
+        height: f64::from(frame.height),
+    };
+    let rect = match hud_mask_rect.lock() {
+        Ok(mut slot) => {
+            if let Some(existing) = *slot {
+                existing
+            } else {
+                let (x, y) = default_hud_position(HUD_WIDTH, HUD_HEIGHT, mapping);
+                let derived = HudRect {
+                    t: frame.timestamp,
+                    x,
+                    y,
+                    w: HUD_WIDTH,
+                    h: HUD_HEIGHT,
+                    space: HudRectSpace::Screen,
+                    collapsed: false,
+                };
+                *slot = Some(derived);
+                derived
+            }
+        }
+        Err(_) => return,
+    };
+    if !is_plausible_hud_rect(rect.w, rect.h, mapping) {
+        return;
+    }
+    mask_hud_rect_rgba(
+        &mut frame.rgba,
+        frame.width,
+        frame.height,
+        rect.x - hud_origin.0,
+        rect.y - hud_origin.1,
+        rect.w,
+        rect.h,
+    );
+}
+
+/// Replaces pixels inside `[rect_x, rect_x + rect_w) x [rect_y, rect_y + rect_h)` with a smooth
+/// 4-edge border interpolation from the clean pixels immediately outside the rectangle.
+pub(crate) fn mask_hud_rect_rgba(
+    rgba: &mut [u8],
+    frame_width: u32,
+    frame_height: u32,
+    rect_x: f64,
+    rect_y: f64,
+    rect_w: f64,
+    rect_h: f64,
+) {
+    let fw = frame_width as usize;
+    let fh = frame_height as usize;
+    if fw == 0 || fh == 0 || rgba.len() < fw * fh * 4 {
+        return;
+    }
+    if !rect_x.is_finite()
+        || !rect_y.is_finite()
+        || !rect_w.is_finite()
+        || !rect_h.is_finite()
+        || rect_w <= 0.0
+        || rect_h <= 0.0
+    {
+        return;
+    }
+    let x0 = (rect_x.floor().max(0.0) as usize).min(fw);
+    let y0 = (rect_y.floor().max(0.0) as usize).min(fh);
+    let x1 = ((rect_x + rect_w).ceil().max(0.0) as usize).min(fw);
+    let y1 = ((rect_y + rect_h).ceil().max(0.0) as usize).min(fh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let has_top = y0 > 0;
+    let has_bottom = y1 < fh;
+    let has_left = x0 > 0;
+    let has_right = x1 < fw;
+    if !has_top && !has_bottom && !has_left && !has_right {
+        return;
+    }
+
+    let rw = (x1 - x0) as u32;
+    let rh = (y1 - y0) as u32;
+    let top_row = if has_top { y0 - 1 } else { 0 };
+    let bottom_row = if has_bottom { y1 } else { 0 };
+    let left_col = if has_left { x0 - 1 } else { 0 };
+    let right_col = if has_right { x1 } else { 0 };
+
+    // Read only from clean border pixels outside [x0..x1, y0..y1], so mutating pixels inside
+    // [x0..x1, y0..y1] in-place never feeds back into the interpolation.
+    for py in y0..y1 {
+        let dy = (py - y0) as u32;
+        let wt = if has_top { (rh - dy) * rw } else { 0 };
+        let wb = if has_bottom { (dy + 1) * rw } else { 0 };
+        let left_idx = (py * fw + left_col) * 4;
+        let right_idx = (py * fw + right_col) * 4;
+
+        for px in x0..x1 {
+            let dx = (px - x0) as u32;
+            let wl = if has_left { (rw - dx) * rh } else { 0 };
+            let wr = if has_right { (dx + 1) * rh } else { 0 };
+            let w_sum = wt + wb + wl + wr;
+            if w_sum == 0 {
+                continue;
+            }
+
+            let top_idx = (top_row * fw + px) * 4;
+            let bottom_idx = (bottom_row * fw + px) * 4;
+            let dst_idx = (py * fw + px) * 4;
+
+            for c in 0..4 {
+                let mut acc = 0_u32;
+                if has_top {
+                    acc += u32::from(rgba[top_idx + c]) * wt;
+                }
+                if has_bottom {
+                    acc += u32::from(rgba[bottom_idx + c]) * wb;
+                }
+                if has_left {
+                    acc += u32::from(rgba[left_idx + c]) * wl;
+                }
+                if has_right {
+                    acc += u32::from(rgba[right_idx + c]) * wr;
+                }
+                rgba[dst_idx + c] = ((acc + w_sum / 2) / w_sum) as u8;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1591,5 +1778,199 @@ mod tests {
         }
         session.cancel().expect("cancel");
         let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn mask_hud_rect_inpaints_pill_without_touching_surroundings() {
+        let (w, h) = (640_u32, 360_u32);
+        let mut rgba = vec![0_u8; (w * h * 4) as usize];
+        // Clean desktop background: teal (20, 120, 160, 255).
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[20, 120, 160, 255]);
+        }
+        // Paint a bright red HUD pill at bottom-right (316..616, 292..336).
+        let (rx, ry, rw, rh) = (316_usize, 292_usize, 300_usize, 44_usize);
+        for py in ry..(ry + rh) {
+            for px in rx..(rx + rw) {
+                let idx = (py * w as usize + px) * 4;
+                rgba[idx..idx + 4].copy_from_slice(&[240, 20, 20, 255]);
+            }
+        }
+
+        mask_hud_rect_rgba(&mut rgba, w, h, rx as f64, ry as f64, rw as f64, rh as f64);
+
+        // Every pixel inside the HUD rect now matches the clean teal background.
+        for py in ry..(ry + rh) {
+            for px in rx..(rx + rw) {
+                let idx = (py * w as usize + px) * 4;
+                assert_eq!(&rgba[idx..idx + 4], &[20, 120, 160, 255]);
+            }
+        }
+        // Pixels outside remain untouched.
+        let outside = ((ry - 1) * w as usize + rx) * 4;
+        assert_eq!(&rgba[outside..outside + 4], &[20, 120, 160, 255]);
+    }
+
+    #[test]
+    fn session_masks_hud_rect_only_when_not_capture_excluded() {
+        struct CaptureInspectorEncoder {
+            spec: VideoSpec,
+            last_frame: Arc<Mutex<Option<Vec<u8>>>>,
+        }
+
+        impl VideoEncoder for CaptureInspectorEncoder {
+            fn spec(&self) -> &VideoSpec {
+                &self.spec
+            }
+
+            fn encode(
+                &mut self,
+                frame: &CapturedFrame,
+                pts: f64,
+            ) -> Result<Vec<EncodedSample>, CaptureError> {
+                if let Ok(mut slot) = self.last_frame.lock() {
+                    *slot = Some(frame.rgba.clone());
+                }
+                Ok(vec![EncodedSample {
+                    timestamp: pts,
+                    duration: 1.0 / 30.0,
+                    keyframe: true,
+                    data: vec![0, 0, 0, 1],
+                }])
+            }
+        }
+
+        struct CaptureInspectorFactory {
+            last_frame: Arc<Mutex<Option<Vec<u8>>>>,
+        }
+
+        impl EncoderFactory for CaptureInspectorFactory {
+            fn video(
+                &self,
+                _kind: AssetKind,
+                width: u32,
+                height: u32,
+                frame_rate: f64,
+            ) -> Result<Box<dyn VideoEncoder>, CaptureError> {
+                Ok(Box::new(CaptureInspectorEncoder {
+                    spec: VideoSpec::new(
+                        width.max(2),
+                        height.max(2),
+                        frame_rate,
+                        vec![1, 0x42, 0, 0x1E, 0xFF, 0xE1, 0, 0],
+                    )
+                    .expect("spec"),
+                    last_frame: Arc::clone(&self.last_frame),
+                }))
+            }
+        }
+
+        let (fw, fh) = (640_u32, 360_u32);
+        let mut frame_rgba = vec![0_u8; (fw * fh * 4) as usize];
+        for pixel in frame_rgba.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[30, 80, 140, 255]);
+        }
+        // Bottom-right default HUD pill for 640x360: x = 640 - 300 - 24 = 316, y = 360 - 44 - 24 = 292.
+        let pill_center = (310_usize * fw as usize + 460_usize) * 4;
+        for py in 292_usize..336 {
+            for px in 316_usize..616 {
+                let idx = (py * fw as usize + px) * 4;
+                frame_rgba[idx..idx + 4].copy_from_slice(&[250, 10, 10, 255]);
+            }
+        }
+
+        // Case 1: Linux (!capture_excluded) -> HUD rect is masked and recorded in telemetry.
+        let env_linux = env("hud-mask-linux");
+        let encoded_linux = Arc::new(Mutex::new(None));
+        let mut session_linux = RecordingSession::new(
+            Box::new(FakeBackend {
+                started: Arc::clone(&env_linux.started),
+                prepared: Arc::clone(&env_linux.prepared),
+                stopped: Arc::clone(&env_linux.stopped),
+                sink: Arc::clone(&env_linux.sink),
+                audio: Arc::new(Mutex::new(None)),
+                fail: false,
+                cancel_prepare: false,
+            }),
+            SessionConfig::new(&env_linux.dir)
+                .with_clock(Arc::clone(&env_linux.clock) as Arc<dyn Clock>)
+                .with_encoder(Arc::new(CaptureInspectorFactory {
+                    last_frame: Arc::clone(&encoded_linux),
+                })),
+        );
+        let linux_options = RecordingOptions {
+            countdown_seconds: Some(0.0),
+            prefer_surface: Some(CaptureSurface::Monitor),
+            floating_panel: Some(true),
+            hud_capture_excluded: Some(false),
+            ..options()
+        };
+        session_linux.start(&linux_options).expect("start");
+        env_linux.sink.lock().expect("sink").as_mut().expect("sink")(CapturedFrame {
+            timestamp: 0.02,
+            kind: AssetKind::Screen,
+            width: fw,
+            height: fh,
+            rgba: frame_rgba.clone(),
+        });
+        let result_linux = session_linux.stop().expect("stop").expect("result");
+        let encoded_pixels = encoded_linux
+            .lock()
+            .expect("frame")
+            .clone()
+            .expect("encoded");
+        assert_eq!(
+            &encoded_pixels[pill_center..pill_center + 4],
+            &[30, 80, 140, 255],
+            "HUD pill must be masked out on Linux when !capture_excluded"
+        );
+        assert!(
+            result_linux.telemetry.hud_rects.is_some(),
+            "HUD rect must be recorded in telemetry"
+        );
+        let _ = std::fs::remove_dir_all(&env_linux.dir);
+
+        // Case 2: Windows/macOS (capture_excluded = true) -> frame is left untouched.
+        let env_win = env("hud-mask-win");
+        let encoded_win = Arc::new(Mutex::new(None));
+        let mut session_win = RecordingSession::new(
+            Box::new(FakeBackend {
+                started: Arc::clone(&env_win.started),
+                prepared: Arc::clone(&env_win.prepared),
+                stopped: Arc::clone(&env_win.stopped),
+                sink: Arc::clone(&env_win.sink),
+                audio: Arc::new(Mutex::new(None)),
+                fail: false,
+                cancel_prepare: false,
+            }),
+            SessionConfig::new(&env_win.dir)
+                .with_clock(Arc::clone(&env_win.clock) as Arc<dyn Clock>)
+                .with_encoder(Arc::new(CaptureInspectorFactory {
+                    last_frame: Arc::clone(&encoded_win),
+                })),
+        );
+        let win_options = RecordingOptions {
+            countdown_seconds: Some(0.0),
+            prefer_surface: Some(CaptureSurface::Monitor),
+            floating_panel: Some(true),
+            hud_capture_excluded: Some(true),
+            ..options()
+        };
+        session_win.start(&win_options).expect("start");
+        env_win.sink.lock().expect("sink").as_mut().expect("sink")(CapturedFrame {
+            timestamp: 0.02,
+            kind: AssetKind::Screen,
+            width: fw,
+            height: fh,
+            rgba: frame_rgba,
+        });
+        let _ = session_win.stop().expect("stop").expect("result");
+        let encoded_win_pixels = encoded_win.lock().expect("frame").clone().expect("encoded");
+        assert_eq!(
+            &encoded_win_pixels[pill_center..pill_center + 4],
+            &[250, 10, 10, 255],
+            "Native capture-excluded platforms must not alter frame pixels"
+        );
+        let _ = std::fs::remove_dir_all(&env_win.dir);
     }
 }

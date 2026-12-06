@@ -47,6 +47,7 @@ pub struct PreviewCompositor {
     device_key: Option<DeviceKey>,
     compositor: Option<Compositor>,
     scene: Option<SceneBuilder>,
+    scene_size: (u32, u32),
     source: CombinedSource,
     target: Option<OffscreenTarget>,
     blit: Option<Blit>,
@@ -68,6 +69,7 @@ impl PreviewCompositor {
             device_key: None,
             compositor: None,
             scene: None,
+            scene_size: (0, 0),
             source: CombinedSource::default(),
             target: None,
             blit: None,
@@ -93,6 +95,7 @@ impl PreviewCompositor {
         }
         self.compositor = None;
         self.scene = None;
+        self.scene_size = (0, 0);
         self.source.clear_frames();
         self.target = None;
         self.blit = None;
@@ -213,11 +216,10 @@ impl PreviewCompositor {
             ..RenderOptions::default()
         };
 
-        if self.scene.is_none() {
-            self.scene = Some(SceneBuilder::new(
-                project.canvas.width.max(1),
-                project.canvas.height.max(1),
-            ));
+        let builder_size = (project.canvas.width.max(1), project.canvas.height.max(1));
+        if self.scene.is_none() || self.scene_size != builder_size {
+            self.scene = Some(SceneBuilder::new(builder_size.0, builder_size.1));
+            self.scene_size = builder_size;
         }
         let scene = self
             .scene
@@ -265,7 +267,7 @@ impl RuneCompositor<App> for PreviewCompositor {
         }
 
         let clear = f.rt.clear_color();
-        let (project, time, playing, viewport, engine) = {
+        let (project, time, playing, render_pixels, viewport, engine) = {
             let app = &f.rt.state;
             let playing = app.transport.is_playing();
             let time = app.transport.time();
@@ -273,16 +275,17 @@ impl RuneCompositor<App> for PreviewCompositor {
                 rect[2].round().max(16.0) as u32,
                 rect[3].round().max(16.0) as u32,
             ];
-            let pixels = if playing {
+            let render_pixels = if playing {
                 cap_for_playback(requested)
             } else {
                 requested
             };
-            let viewport = app.preview.pixel_viewport(pixels);
+            let viewport = app.preview.pixel_viewport(render_pixels);
             (
                 app.store.project_arc(),
                 time,
                 playing,
+                render_pixels,
                 viewport,
                 Some(Arc::clone(&app.media_engine)),
             )
@@ -301,16 +304,6 @@ impl RuneCompositor<App> for PreviewCompositor {
                     v.scale.to_bits(),
                 ]
             }),
-        };
-        let pixels = if signature.width > 0 {
-            [signature.width, signature.height]
-        } else {
-            [16, 9]
-        };
-        let render_pixels = if playing {
-            cap_for_playback(pixels)
-        } else {
-            pixels
         };
 
         if self.signature != Some(signature) || self.target.is_none() {

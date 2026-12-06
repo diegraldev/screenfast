@@ -35,14 +35,20 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
         (count > 0).then(|| count.to_string())
     };
 
+    let default_scale = state.ui().zoom_default_scale;
+    let default_lead_in = state.ui().zoom_default_lead_in;
+    let default_tail = state.ui().zoom_default_tail;
+
     let add_segment = {
         let segments = segments.clone();
         move |s: &mut S| {
-            let segment = super::super::pure::create_zoom_segment(
+            let mut segment = super::super::pure::create_zoom_segment(
                 playhead,
                 super::super::pure::ZOOM_DEFAULT_DURATION,
-                1.5,
+                default_scale,
             );
+            segment.ramp_in = Some(default_lead_in);
+            segment.ramp_out = Some(default_tail);
             let selected = segment.id.clone();
             let mut next = segments.clone();
             next.push(segment);
@@ -50,6 +56,46 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
             s.ui_mut().selected_zoom = Some(selected);
         }
     };
+
+    let default_scale_slider = widgets::slider(
+        state,
+        "zoom/default-scale",
+        "Intensity",
+        (default_scale * 100.0) as f32,
+        105.0,
+        250.0,
+        "%",
+        false,
+        |s, value| {
+            s.ui_mut().zoom_default_scale = value as f64 / 100.0;
+        },
+    );
+    let default_lead_in_scrub = widgets::scrub(
+        state,
+        "zoom/default-lead-in",
+        "Lead-in",
+        default_lead_in,
+        0.0,
+        3.0,
+        0.05,
+        "s",
+        |s, value| {
+            s.ui_mut().zoom_default_lead_in = value;
+        },
+    );
+    let default_tail_scrub = widgets::scrub(
+        state,
+        "zoom/default-tail",
+        "Tail",
+        default_tail,
+        0.0,
+        3.0,
+        0.05,
+        "s",
+        |s, value| {
+            s.ui_mut().zoom_default_tail = value;
+        },
+    );
 
     let mut segment_list = col().w_full().gap(3.0);
     for segment in &segments {
@@ -101,7 +147,7 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
         let value = if clip.transform.scale > 1.0 {
             clip.transform.scale
         } else {
-            1.5
+            super::super::pure::ZOOM_DEFAULT_SCALE
         };
         let mut frames = clip.keyframes.scale.clone().unwrap_or_default();
         frames.retain(|frame| (frame.time - playhead).abs() > 0.05);
@@ -189,6 +235,8 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
         .gap(8.0)
         .child(crate::ui::section_label("SEGMENTS"))
         .child(segment_list)
+        .child(default_scale_slider)
+        .child(widgets::pair(default_lead_in_scrub, default_tail_scrub))
         .child(widgets::action(
             state,
             "Add segment here",

@@ -17,6 +17,7 @@ use ezdit_model::{
     BlurBlockId, Caption, CaptionId, CaptionPatch, Clip, ClipFades, ClipId, ClipKind, ClipPatch,
     KeystrokeId, KeystrokeStylePatch, Project, TransformPatch, ZoomId, ZoomSegment,
 };
+use rune::edit::TextEdit;
 use rune::tok::TextStyle;
 use rune::{El, col, el, icon, row, text};
 
@@ -206,6 +207,20 @@ pub struct InspectorUi {
     pub selected_blur: Option<BlurBlockId>,
     /// Selected keystroke chip.
     pub selected_keystroke: Option<KeystrokeId>,
+    /// Transient text buffer for the selected caption.
+    pub caption_edit: TextEdit,
+    /// Caption ID currently mirrored into `caption_edit`.
+    pub caption_edit_id: Option<CaptionId>,
+    /// Transient text buffer for the selected keystroke chip.
+    pub keystroke_edit: TextEdit,
+    /// Keystroke ID currently mirrored into `keystroke_edit`.
+    pub keystroke_edit_id: Option<KeystrokeId>,
+    /// Default scale for newly added zoom segments.
+    pub zoom_default_scale: f64,
+    /// Default lead-in ramp (seconds) for newly added zoom segments.
+    pub zoom_default_lead_in: f64,
+    /// Default tail ramp (seconds) for newly added zoom segments.
+    pub zoom_default_tail: f64,
     open: [bool; Section::ALL.len()],
 }
 
@@ -228,6 +243,13 @@ impl InspectorUi {
             selected_caption: None,
             selected_blur: None,
             selected_keystroke: None,
+            caption_edit: TextEdit::new(""),
+            caption_edit_id: None,
+            keystroke_edit: TextEdit::new(""),
+            keystroke_edit_id: None,
+            zoom_default_scale: pure::ZOOM_DEFAULT_SCALE,
+            zoom_default_lead_in: pure::ZOOM_DEFAULT_LEAD_IN,
+            zoom_default_tail: pure::ZOOM_DEFAULT_TAIL,
             open: [true; Section::ALL.len()],
         }
     }
@@ -312,6 +334,13 @@ pub trait Host: 'static {
     fn edit_caption(&mut self, label: &'static str, caption_id: &CaptionId, patch: CaptionPatch) {
         let project = self.project_arc();
         let next = ezdit_model::update_caption(&project, caption_id, patch);
+        self.commit(label, next);
+    }
+
+    /// Replaces the caption track.
+    fn set_captions(&mut self, label: &'static str, captions: Vec<Caption>) {
+        let project = self.project_arc();
+        let next = ezdit_model::set_project_captions(&project, captions);
         self.commit(label, next);
     }
 
@@ -958,11 +987,76 @@ mod tests {
         let segments = rt.state.store.project().zooms.clone().unwrap_or_default();
         assert_eq!(segments.len(), 1, "segment added at the playhead");
         assert!((segments[0].start - 4.0).abs() < 1e-9);
+        assert!((segments[0].scale - 1.25).abs() < 1e-9);
+        assert!((segments[0].ramp_in.unwrap_or(0.0) - 1.0).abs() < 1e-9);
+        assert!((segments[0].ramp_out.unwrap_or(0.0) - 1.0).abs() < 1e-9);
         assert_eq!(rt.state.store.history_len(), 1);
         assert!(
             rt.find("zoom-segment/scale").is_some(),
             "the new segment opens its editor"
         );
+        drag(&mut rt, "zoom-segment/lead-in", 16.0);
+        let segments = rt.state.store.project().zooms.clone().unwrap_or_default();
+        assert!(
+            (segments[0].ramp_in.unwrap_or(1.0) - 1.0).abs() > 1e-6,
+            "lead-in ramp edited"
+        );
+        assert_eq!(rt.state.store.history_len(), 2);
+    }
+
+    #[test]
+    fn caption_add_edit_and_delete_are_undoable() {
+        let mut rt = runtime(screen());
+        show_project_group(&mut rt, ProjectGroup::Captions);
+        tap(&mut rt, "action/Add caption");
+        assert_eq!(rt.state.store.project().captions.len(), 1);
+        assert_eq!(rt.state.store.project().captions[0].text, "New caption");
+        assert_eq!(rt.state.store.history_len(), 1);
+
+        rt.update(|app, _| {
+            app.ui.caption_edit = TextEdit::new("Edited caption");
+        });
+        rt.frame(0.02);
+        tap(&mut rt, "captions/apply");
+        assert_eq!(rt.state.store.project().captions[0].text, "Edited caption");
+        assert_eq!(rt.state.store.history_len(), 2);
+
+        tap(&mut rt, "action/Delete caption");
+        assert!(rt.state.store.project().captions.is_empty());
+        assert_eq!(rt.state.store.history_len(), 3);
+    }
+
+    #[test]
+    fn keystroke_add_and_edit_are_undoable() {
+        let mut rt = runtime(screen());
+        show_project_group(&mut rt, ProjectGroup::Keys);
+        tap(&mut rt, "action/Add block at playhead");
+        let blocks = rt
+            .state
+            .store
+            .project()
+            .keystrokes
+            .clone()
+            .unwrap_or_default();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text, "Enter");
+        assert_eq!(rt.state.store.history_len(), 1);
+
+        rt.update(|app, _| {
+            app.ui.keystroke_edit = TextEdit::new("Cmd + K");
+        });
+        rt.frame(0.02);
+        tap(&mut rt, "keys/apply");
+        let blocks = rt
+            .state
+            .store
+            .project()
+            .keystrokes
+            .clone()
+            .unwrap_or_default();
+        assert_eq!(blocks[0].text, "Cmd + K");
+        assert_eq!(blocks[0].keys, vec!["Cmd", "K"]);
+        assert_eq!(rt.state.store.history_len(), 2);
     }
 
     #[test]
@@ -1033,9 +1127,16 @@ mod tests {
         assert_eq!(blocks.len(), 1, "blur block added");
         assert!((blocks[0].start - 4.0).abs() < 1e-9);
         assert_eq!(rt.state.store.history_len(), 1);
-        drag(&mut rt, "blur/x", 20.0);
+        assert!(
+            rt.find("blur/x").is_none()
+                && rt.find("blur/y").is_none()
+                && rt.find("blur/width").is_none()
+                && rt.find("blur/height").is_none(),
+            "position and size scrubbers are removed from the inspector"
+        );
+        drag(&mut rt, "blur/rotation", 20.0);
         let blocks = rt.state.store.project().blurs.clone().unwrap_or_default();
-        assert!(blocks[0].x != 0.5, "the centre moved");
+        assert!(blocks[0].rotation != 0.0, "the rotation changed");
         assert_eq!(rt.state.store.history_len(), 2);
     }
 

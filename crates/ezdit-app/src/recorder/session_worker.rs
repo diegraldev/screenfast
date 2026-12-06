@@ -14,13 +14,14 @@ use std::time::Duration;
 
 use ezdit_capture::{
     CaptureBackend, CaptureError, CaptureSurface, Clock, CpalMicCapture, InputTelemetryProvider,
-    RecordingOptions, RecordingResult, RecordingSession, RecordingSnapshot, SessionConfig,
-    SystemClock, list_devices,
+    RecorderPhase, RecordingOptions, RecordingResult, RecordingSession, RecordingSnapshot,
+    SessionConfig, SystemClock, list_devices,
 };
 use rune::Waker;
 
 use super::encode::FfmpegEncoderFactory;
-use super::state::{Devices, SurfaceItem};
+use super::hud::{HudState, overlay_rect};
+use super::state::{Devices, HudMode, SurfaceItem};
 
 /// Commands from the UI to the recording thread.
 pub enum RecorderCommand {
@@ -75,6 +76,7 @@ pub fn run(
     wake: Option<Waker>,
 ) {
     let mut session: Option<RecordingSession> = None;
+    let mut hud_mask_enabled = false;
     let mut last_key = String::new();
 
     let emit = |session: &RecordingSession,
@@ -147,8 +149,12 @@ pub fn run(
                     let _ = old.cancel();
                 }
                 last_key.clear();
+                let next_hud_mask = options.floating_panel == Some(true)
+                    && options.hud_capture_excluded == Some(false);
                 match start_session(*options, media_dir, events.clone(), wake.clone()) {
-                    Ok(fresh) => {
+                    Ok(mut fresh) => {
+                        hud_mask_enabled = next_hud_mask;
+                        record_hud_if_needed(&mut fresh, hud_mask_enabled);
                         emit(&fresh, &mut last_key, &events, wake.as_ref());
                         session = Some(fresh);
                     }
@@ -198,17 +204,20 @@ pub fn run(
                         }
                     }
                     last_key.clear();
+                    hud_mask_enabled = false;
                 }
             }
             Ok(RecorderCommand::Cancel) => {
                 if let Some(mut active) = session.take() {
                     let _ = active.cancel();
                     last_key.clear();
+                    hud_mask_enabled = false;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(active) = session.as_mut() {
                     let _ = active.tick();
+                    record_hud_if_needed(active, hud_mask_enabled);
                     emit(active, &mut last_key, &events, wake.as_ref());
                 }
             }
@@ -220,6 +229,30 @@ pub fn run(
             }
         }
     }
+}
+
+/// Records the floating HUD's screen-space rectangle when the OS cannot exclude it from capture.
+fn record_hud_if_needed(session: &mut RecordingSession, hud_mask_enabled: bool) {
+    if !hud_mask_enabled {
+        return;
+    }
+    let snapshot = session.snapshot();
+    if snapshot.phase != RecorderPhase::Recording {
+        return;
+    }
+    let Some(size) = session.screen_size() else {
+        return;
+    };
+    let hud_state = HudState {
+        phase: snapshot.phase,
+        elapsed: snapshot.elapsed,
+        countdown: snapshot.countdown,
+        mic: snapshot.mic_enabled,
+        camera: snapshot.cam_enabled,
+        mode: HudMode::CollapsedDot,
+        collapsed: false,
+    };
+    session.record_hud_rect(overlay_rect(size, &hud_state));
 }
 
 /// Builds and starts one session from the UI's options.

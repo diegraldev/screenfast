@@ -633,6 +633,7 @@ pub(crate) struct CombinedSource {
     demo: Option<DemoFrameSource>,
     demo_ready: bool,
     frames: HashMap<AssetId, PreparedFrame>,
+    wanted: std::collections::HashSet<AssetId>,
 }
 
 impl CombinedSource {
@@ -662,14 +663,14 @@ impl CombinedSource {
     pub(crate) fn prepare_scene(&mut self, scene: &ezdit_scene::Scene) {
         // Keep the cache to the current frame's layers; a scrub session would otherwise grow it
         // without bound.
-        let mut wanted = std::collections::HashSet::new();
+        self.wanted.clear();
         if let Some(asset) = scene.background.asset_id.as_ref() {
-            wanted.insert(asset.clone());
+            self.wanted.insert(asset.clone());
         }
         for layer in scene.active_layers() {
-            wanted.insert(layer.asset_id.clone());
+            self.wanted.insert(layer.asset_id.clone());
         }
-        self.frames.retain(|asset, _| wanted.contains(asset));
+        self.frames.retain(|asset, _| self.wanted.contains(asset));
 
         if let Some(asset) = scene.background.asset_id.as_ref() {
             self.prepare(asset, scene.background.source_time);
@@ -753,9 +754,7 @@ impl FrameSource for CombinedSource {
         let prepared = self.frames.get(asset)?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         asset.hash(&mut hasher);
-        #[allow(clippy::cast_possible_truncation)]
-        let micros = (prepared.timestamp.max(0.0) * 1_000_000.0).round() as i64;
-        micros.hash(&mut hasher);
+        prepared.timestamp.to_bits().hash(&mut hasher);
         prepared.width.hash(&mut hasher);
         prepared.height.hash(&mut hasher);
         Some(hasher.finish())
