@@ -144,6 +144,9 @@ impl HudMsg {
     }
 }
 
+/// Default margin (in pixels) between the floating HUD and the screen edges.
+pub const HUD_MARGIN: f64 = 24.0;
+
 /// Places the HUD in the bottom-right of a work area, inset by `margin`.
 #[must_use]
 pub fn position(work_area: ((f64, f64), (f64, f64)), size: (u32, u32), margin: f64) -> (i32, i32) {
@@ -151,6 +154,29 @@ pub fn position(work_area: ((f64, f64), (f64, f64)), size: (u32, u32), margin: f
     let right = x + w - f64::from(size.0) - margin;
     let bottom = y + h - f64::from(size.1) - margin;
     (right.max(x) as i32, bottom.max(y) as i32)
+}
+
+/// Computes the floating HUD's screen-space rectangle for `screen_size` using
+/// [`ezdit_capture::hud_position`] and [`HUD_MARGIN`].
+#[must_use]
+pub fn overlay_rect(screen_size: (u32, u32), hud: &HudState) -> ezdit_capture::HudRect {
+    let (w, h) = hud.window_size();
+    let mapping = ezdit_capture::HudRectMapping {
+        origin_x: 0.0,
+        origin_y: 0.0,
+        width: f64::from(screen_size.0),
+        height: f64::from(screen_size.1),
+    };
+    let (x, y) = ezdit_capture::hud_position(f64::from(w), f64::from(h), mapping, HUD_MARGIN);
+    ezdit_capture::HudRect {
+        t: 0.0,
+        x,
+        y,
+        w: f64::from(w),
+        h: f64::from(h),
+        space: ezdit_capture::HudRectSpace::Screen,
+        collapsed: hud.collapsed,
+    }
 }
 
 fn dot<S: 'static>(hud: &HudState, on: impl Fn(&mut S, HudMsg) + 'static) -> El {
@@ -550,6 +576,27 @@ mod tests {
         assert_eq!((x, y), (1596, 1012));
         let (x, y) = position(((100.0, 50.0), (800.0, 600.0)), (64, 64), 16.0);
         assert_eq!((x, y), (820, 570));
+    }
+
+    #[test]
+    fn overlay_rect_matches_bottom_right_pill_and_dot() {
+        let expanded = hud(RecorderPhase::Recording, false, HudMode::CollapsedDot);
+        assert!(!expanded.capture_excluded());
+        let rect = overlay_rect((1920, 1080), &expanded);
+        assert_eq!(rect.x, 1596.0);
+        assert_eq!(rect.y, 1012.0);
+        assert_eq!(rect.w, HUD_WIDTH);
+        assert_eq!(rect.h, HUD_HEIGHT);
+        assert_eq!(rect.space, ezdit_capture::HudRectSpace::Screen);
+        assert!(!rect.collapsed);
+
+        let dot = hud(RecorderPhase::Recording, true, HudMode::CollapsedDot);
+        let dot_rect = overlay_rect((1920, 1080), &dot);
+        assert_eq!(dot_rect.x, 1832.0);
+        assert_eq!(dot_rect.y, 992.0);
+        assert_eq!(dot_rect.w, HUD_DOT_WIDTH);
+        assert_eq!(dot_rect.h, HUD_DOT_HEIGHT);
+        assert!(dot_rect.collapsed);
     }
 
     /// Visual sanity check for the HUD. Run with:

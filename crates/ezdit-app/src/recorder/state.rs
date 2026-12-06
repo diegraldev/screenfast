@@ -876,6 +876,7 @@ impl Recorder {
             mic_device_id: self.preferences.microphone.device_id().map(str::to_owned),
             system_audio_device_id: self.preferences.system_audio_device.clone(),
             floating_panel: Some(self.hud_mode != HudMode::InApp),
+            hud_capture_excluded: Some(self.hud().capture_excluded()),
             shortcuts: Some(self.preferences.hotkeys),
             ..RecordingOptions::default()
         }
@@ -1148,6 +1149,20 @@ mod tests {
         let recorder = Recorder::new(RecorderPreferences::default(), Platform::Windows);
         assert_eq!(recorder.hud_mode, HudMode::Floating);
         assert!(recorder.platform.excludes_hud_from_capture());
+        assert_eq!(
+            recorder.recording_options().hud_capture_excluded,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn linux_recording_options_mark_hud_not_capture_excluded() {
+        let recorder = Recorder::new(RecorderPreferences::default(), Platform::LinuxWayland);
+        assert_eq!(
+            recorder.recording_options().hud_capture_excluded,
+            Some(false)
+        );
+        assert_eq!(recorder.recording_options().floating_panel, Some(true));
     }
 
     #[test]

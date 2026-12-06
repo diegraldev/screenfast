@@ -205,6 +205,11 @@ pub struct RecordingOptions {
     pub video_bits_per_second: Option<u64>,
     pub audio_bits_per_second: Option<u64>,
     pub floating_panel: Option<bool>,
+    /// Whether the OS/compositor natively excludes the floating HUD from screen capture.
+    ///
+    /// `Some(false)` enables live HUD-rectangle masking on captured screen frames.
+    #[serde(default)]
+    pub hud_capture_excluded: Option<bool>,
     pub shortcuts: Option<bool>,
     pub file_name_prefix: Option<String>,
 }
@@ -230,6 +235,7 @@ impl Default for RecordingOptions {
             video_bits_per_second: None,
             audio_bits_per_second: None,
             floating_panel: None,
+            hud_capture_excluded: None,
             shortcuts: None,
             file_name_prefix: None,
         }
