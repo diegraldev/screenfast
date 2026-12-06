@@ -2,12 +2,12 @@
 
 use ezdit_core::AssetId;
 
-/// Default pixel budget for cached frames (128 MiB).
-pub const DEFAULT_FRAME_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Default pixel budget for cached frames (192 MiB).
+pub const DEFAULT_FRAME_CACHE_BYTES: usize = 192 * 1024 * 1024;
 /// Default hard cap on cached frames.
 pub const DEFAULT_FRAME_CACHE_ENTRIES: usize = 120;
 /// Default number of frames decoded ahead during playback.
-pub const DEFAULT_LOOK_AHEAD_FRAMES: usize = 8;
+pub const DEFAULT_LOOK_AHEAD_FRAMES: usize = 24;
 
 const EPSILON: f64 = 1e-4;
 

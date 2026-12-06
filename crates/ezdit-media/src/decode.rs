@@ -67,10 +67,13 @@ enum Command {
         output: FrameOutput,
         reply: SyncSender<Result<DecodedFrame, MediaError>>,
     },
-    /// Decode sequential playback frames through the one covering `time`, returning every frame
-    /// decoded so the pump can cache intermediates instead of silently dropping them.
-    Preview {
-        time: f64,
+    /// Decode sequential playback frames through `horizon`, returning every kept frame so the
+    /// pump can cache ahead without per-frame channel round-trips.
+    PreviewBatch {
+        start_time: f64,
+        horizon: f64,
+        min_keep_time: f64,
+        max_frames: usize,
         reply: SyncSender<Result<Vec<DecodedFrame>, MediaError>>,
     },
     Prefetch {
@@ -119,17 +122,27 @@ impl DecodeWorker {
         self.request(time, mode, FrameOutput::Nv12)
     }
 
-    /// Requests the playback frame at `time` as NV12 planes.
+    /// Requests a batch of sequential playback frames from `start_time` through `horizon`.
     ///
-    /// Playback never re-seeks for a forward step, so a new playhead keeps the decoder moving
-    /// forward instead of jumping back to a keyframe. Every frame decoded on the way to `time` is
-    /// returned, so a slightly late request still fills the cache instead of losing the frames it
-    /// stepped over.
-    pub(crate) fn preview_frames(&self, time: f64) -> Result<Vec<DecodedFrame>, MediaError> {
+    /// Frames earlier than `min_keep_time` are skipped without pixel conversion when catching up,
+    /// except for the final frame if no newer frame is reached.
+    pub(crate) fn preview_batch(
+        &self,
+        start_time: f64,
+        horizon: f64,
+        min_keep_time: f64,
+        max_frames: usize,
+    ) -> Result<Vec<DecodedFrame>, MediaError> {
         let (reply, answer) = mpsc::sync_channel(1);
-        self.send(Command::Preview { time, reply })?;
+        self.send(Command::PreviewBatch {
+            start_time,
+            horizon,
+            min_keep_time,
+            max_frames,
+            reply,
+        })?;
         answer.recv().map_err(|_| MediaError::Decode {
-            time,
+            time: start_time,
             message: "The decoder stopped unexpectedly.".to_owned(),
         })?
     }
@@ -199,8 +212,19 @@ fn run(mut session: VideoSession, receiver: Receiver<Command>) {
                 };
                 let _ = reply.send(result);
             }
-            Command::Preview { time, reply } => {
-                let _ = reply.send(session.playback_window(time));
+            Command::PreviewBatch {
+                start_time,
+                horizon,
+                min_keep_time,
+                max_frames,
+                reply,
+            } => {
+                let _ = reply.send(session.playback_batch(
+                    start_time,
+                    horizon,
+                    min_keep_time,
+                    max_frames,
+                ));
             }
             Command::Prefetch { from, count, reply } => {
                 let _ = reply.send(session.prefetch(from, count));
@@ -307,41 +331,56 @@ impl VideoSession {
         })
     }
 
-    /// Decodes every sequential frame through the one covering `target`, all as NV12.
+    /// Decodes a batch of sequential frames from `start_time` through `horizon` as NV12.
     ///
-    /// Playback asks for a new timestamp every display frame. Without continuing forward a
-    /// decoder would seek back to the previous keyframe for every request, which is what made
-    /// preview playback stutter; backward jumps and far-forward scrubs still seek.
-    ///
-    /// The preview pump asks for the first missing instant each time. Returning the intermediate
-    /// frames matters when the playhead lands a little more than one source frame ahead: the
-    /// decoder steps over those frames on the way, and dropping them would make the picture hold
-    /// for an extra display frame every so often.
-    fn playback_window(&mut self, target: f64) -> Result<Vec<DecodedFrame>, MediaError> {
+    /// Frames whose span ends before `min_keep_time` skip pixel conversion during catch-up so
+    /// the decoder catches up to the playhead without wasting CPU/allocations on stale frames.
+    fn playback_batch(
+        &mut self,
+        start_time: f64,
+        horizon: f64,
+        min_keep_time: f64,
+        max_frames: usize,
+    ) -> Result<Vec<DecodedFrame>, MediaError> {
+        let limit = max_frames.clamp(1, MAX_ADVANCE_FRAMES);
         let sequential = self.position.is_some_and(|position| {
-            target >= position - 1e-3 && target <= position + MAX_SEQUENTIAL_GAP
+            start_time >= position - 1e-3 && start_time <= position + MAX_SEQUENTIAL_GAP
         });
+        let mut frames = Vec::with_capacity(limit);
         if !sequential {
-            return Ok(vec![self.frame_at(target, FrameOutput::Nv12)?]);
+            let first = self.frame_at(start_time, FrameOutput::Nv12)?;
+            let last_ts = first.timestamp + first.duration;
+            frames.push(first);
+            if last_ts >= horizon {
+                return Ok(frames);
+            }
         }
-        let mut frames = Vec::new();
-        while let Some(frame) = self.next_frame(FrameOutput::Nv12)? {
-            let span = crate::frame_math::FrameSpan {
-                timestamp: frame.timestamp,
-                duration: frame.duration,
+
+        let mut catchup_count = 0usize;
+        while frames.len() < limit {
+            let Some((timestamp, duration)) = self.receive_decoded_frame()? else {
+                break;
             };
-            let covers = frame_covers(span, target);
-            let reached = frame.timestamp >= target - 1e-6;
+            self.position = Some(timestamp);
+            let span_end = timestamp + duration;
+            // Skip converting frames that are already behind `min_keep_time`, unless we've
+            // decoded many frames without emitting anything or we're at the target horizon.
+            if span_end < min_keep_time && catchup_count < MAX_ADVANCE_FRAMES {
+                catchup_count += 1;
+                continue;
+            }
+            let frame = self.convert_decoded_frame(timestamp, duration, FrameOutput::Nv12)?;
             frames.push(frame);
-            if covers || reached || frames.len() >= MAX_ADVANCE_FRAMES {
+            if span_end >= horizon {
                 break;
             }
         }
-        if frames.is_empty() {
-            return Err(MediaError::Decode {
-                time: target,
-                message: "No frame is available at this position.".to_owned(),
-            });
+        if frames.is_empty() && catchup_count > 0 {
+            // If every frame decoded was before `min_keep_time` (e.g. near EOF), return the last
+            // decoded frame so the caller still gets a picture.
+            let timestamp = self.frame_timestamp();
+            let duration = self.frame_duration();
+            frames.push(self.convert_decoded_frame(timestamp, duration, FrameOutput::Nv12)?);
         }
         self.log_backend_once();
         Ok(frames)
@@ -349,26 +388,28 @@ impl VideoSession {
 
     /// Decodes forward until the frame covering `target` is reached, without seeking.
     fn advance_to(&mut self, target: f64, output: FrameOutput) -> Result<DecodedFrame, MediaError> {
-        let mut fallback: Option<DecodedFrame> = None;
+        let mut saw_frame = false;
         loop {
-            match self.next_frame(output)? {
-                Some(frame) => {
+            match self.receive_decoded_frame()? {
+                Some((timestamp, duration)) => {
+                    saw_frame = true;
+                    self.position = Some(timestamp);
                     let span = crate::frame_math::FrameSpan {
-                        timestamp: frame.timestamp,
-                        duration: frame.duration,
+                        timestamp,
+                        duration,
                     };
-                    if frame_covers(span, target) {
+                    if frame_covers(span, target) || timestamp >= target {
                         self.log_backend_once();
-                        return Ok(frame);
+                        return self.convert_decoded_frame(timestamp, duration, output);
                     }
-                    if frame.timestamp >= target {
-                        self.log_backend_once();
-                        return Ok(frame);
-                    }
-                    fallback = Some(frame);
                 }
                 None => {
-                    return fallback.ok_or_else(|| MediaError::Decode {
+                    if saw_frame {
+                        let timestamp = self.frame_timestamp();
+                        let duration = self.frame_duration();
+                        return self.convert_decoded_frame(timestamp, duration, output);
+                    }
+                    return Err(MediaError::Decode {
                         time: target,
                         message: "No frame is available at this position.".to_owned(),
                     });
@@ -396,26 +437,28 @@ impl VideoSession {
 
     fn frame_at(&mut self, target: f64, output: FrameOutput) -> Result<DecodedFrame, MediaError> {
         self.seek(target, false)?;
-        let mut fallback: Option<DecodedFrame> = None;
+        let mut saw_frame = false;
         loop {
-            match self.next_frame(output)? {
-                Some(frame) => {
+            match self.receive_decoded_frame()? {
+                Some((timestamp, duration)) => {
+                    saw_frame = true;
+                    self.position = Some(timestamp);
                     let span = crate::frame_math::FrameSpan {
-                        timestamp: frame.timestamp,
-                        duration: frame.duration,
+                        timestamp,
+                        duration,
                     };
-                    if frame_covers(span, target) {
+                    if frame_covers(span, target) || timestamp >= target {
                         self.log_backend_once();
-                        return Ok(frame);
+                        return self.convert_decoded_frame(timestamp, duration, output);
                     }
-                    if frame.timestamp >= target {
-                        self.log_backend_once();
-                        return Ok(frame);
-                    }
-                    fallback = Some(frame);
                 }
                 None => {
-                    return fallback.ok_or_else(|| MediaError::Decode {
+                    if saw_frame {
+                        let timestamp = self.frame_timestamp();
+                        let duration = self.frame_duration();
+                        return self.convert_decoded_frame(timestamp, duration, output);
+                    }
+                    return Err(MediaError::Decode {
                         time: target,
                         message: "No frame is available at this position.".to_owned(),
                     });
@@ -465,41 +508,13 @@ impl VideoSession {
         Ok(frames)
     }
 
-    fn next_frame(&mut self, output: FrameOutput) -> Result<Option<DecodedFrame>, MediaError> {
+    fn receive_decoded_frame(&mut self) -> Result<Option<(f64, f64)>, MediaError> {
         loop {
             match self.decoder.receive_frame(&mut self.decoded) {
                 Ok(()) => {
                     let timestamp = self.frame_timestamp();
                     let duration = self.frame_duration();
-                    let color = ColorInfo::from_stream(
-                        self.decoded.color_space(),
-                        self.decoded.color_transfer_characteristic(),
-                        self.decoded.color_range(),
-                        self.width,
-                        self.height,
-                    );
-                    let (pixels, width, height) = match output {
-                        FrameOutput::Nv12 => {
-                            self.scaler
-                                .run(&self.decoded, &mut self.converted)
-                                .map_err(|error| MediaError::decode(timestamp, error))?;
-                            (
-                                pack_nv12(&self.converted)
-                                    .map_err(|error| MediaError::decode(timestamp, error))?,
-                                self.converted.width(),
-                                self.converted.height(),
-                            )
-                        }
-                    };
-                    self.position = Some(timestamp);
-                    return Ok(Some(DecodedFrame {
-                        timestamp,
-                        duration,
-                        width,
-                        height,
-                        pixels,
-                        color,
-                    }));
+                    return Ok(Some((timestamp, duration)));
                 }
                 Err(ffmpeg::Error::Eof) => return Ok(None),
                 Err(error) if is_again(&error) => {
@@ -511,6 +526,74 @@ impl VideoSession {
                 Err(error) => return Err(MediaError::decode(self.source_time(), error)),
             }
         }
+    }
+
+    fn convert_decoded_frame(
+        &mut self,
+        timestamp: f64,
+        duration: f64,
+        output: FrameOutput,
+    ) -> Result<DecodedFrame, MediaError> {
+        let color = ColorInfo::from_stream(
+            self.decoded.color_space(),
+            self.decoded.color_transfer_characteristic(),
+            self.decoded.color_range(),
+            self.width,
+            self.height,
+        );
+        let (pixels, width, height) = match output {
+            FrameOutput::Nv12 => {
+                let fmt = self.decoded.format();
+                if fmt == Pixel::NV12
+                    && self.decoded.width() == self.width
+                    && self.decoded.height() == self.height
+                {
+                    (
+                        pack_nv12(&self.decoded)
+                            .map_err(|error| MediaError::decode(timestamp, error))?,
+                        self.width,
+                        self.height,
+                    )
+                } else if fmt == Pixel::YUV420P
+                    && self.decoded.width() == self.width
+                    && self.decoded.height() == self.height
+                {
+                    (
+                        pack_yuv420p_to_nv12(&self.decoded)
+                            .map_err(|error| MediaError::decode(timestamp, error))?,
+                        self.width,
+                        self.height,
+                    )
+                } else {
+                    self.scaler
+                        .run(&self.decoded, &mut self.converted)
+                        .map_err(|error| MediaError::decode(timestamp, error))?;
+                    (
+                        pack_nv12(&self.converted)
+                            .map_err(|error| MediaError::decode(timestamp, error))?,
+                        self.converted.width(),
+                        self.converted.height(),
+                    )
+                }
+            }
+        };
+        Ok(DecodedFrame {
+            timestamp,
+            duration,
+            width,
+            height,
+            pixels,
+            color,
+        })
+    }
+
+    fn next_frame(&mut self, output: FrameOutput) -> Result<Option<DecodedFrame>, MediaError> {
+        let Some((timestamp, duration)) = self.receive_decoded_frame()? else {
+            return Ok(None);
+        };
+        self.position = Some(timestamp);
+        self.convert_decoded_frame(timestamp, duration, output)
+            .map(Some)
     }
 
     fn feed_packet(&mut self) -> Result<(), MediaError> {
@@ -596,6 +679,53 @@ fn try_hardware_decoder(
 
 fn is_again(error: &ffmpeg::Error) -> bool {
     matches!(error, ffmpeg::Error::Other { errno } if *errno == ffmpeg_next::util::error::EAGAIN)
+}
+
+/// Packs YUV420P planes directly into NV12 without invoking swscale.
+fn pack_yuv420p_to_nv12(frame: &Video) -> Result<FramePixels, String> {
+    let width = frame.width() as usize;
+    let height = frame.height() as usize;
+    let mut y = Vec::with_capacity(width * height);
+    let y_stride = frame.stride(0);
+    let y_data = frame.data(0);
+    for row in 0..height {
+        let start = row * y_stride;
+        let end = start + width;
+        let slice = y_data
+            .get(start..end)
+            .ok_or_else(|| "the luma plane is shorter than expected".to_owned())?;
+        y.extend_from_slice(slice);
+    }
+
+    let uv_width = width / 2;
+    let uv_height = height / 2;
+    let u_stride = frame.stride(1);
+    let v_stride = frame.stride(2);
+    let u_data = frame.data(1);
+    let v_data = frame.data(2);
+    let mut uv = vec![0u8; width * uv_height];
+    for row in 0..uv_height {
+        let u_start = row * u_stride;
+        let v_start = row * v_stride;
+        let u_row = u_data
+            .get(u_start..u_start + uv_width)
+            .ok_or_else(|| "the U chroma plane is shorter than expected".to_owned())?;
+        let v_row = v_data
+            .get(v_start..v_start + uv_width)
+            .ok_or_else(|| "the V chroma plane is shorter than expected".to_owned())?;
+        let dst = &mut uv[row * width..(row + 1) * width];
+        for (idx, (&u, &v)) in u_row.iter().zip(v_row.iter()).enumerate() {
+            dst[idx * 2] = u;
+            dst[idx * 2 + 1] = v;
+        }
+    }
+
+    Ok(FramePixels::Nv12 {
+        width: width as u32,
+        height: height as u32,
+        y,
+        uv,
+    })
 }
 
 /// Copies swscale planes (which carry stride padding) into packed NV12.

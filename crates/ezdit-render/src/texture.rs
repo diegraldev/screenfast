@@ -48,6 +48,7 @@ struct Entry {
 struct YuvPlanes {
     y: wgpu::Texture,
     uv: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
 }
 
 /// Per-asset frame texture cache.
@@ -271,19 +272,20 @@ impl TextureCache {
             entry.planes = None;
         }
 
+        let converter = self.yuv.get_or_insert_with(|| YuvConverter::new(device));
         let planes_match = entry
             .planes
             .as_ref()
             .is_some_and(|planes| planes.y.width() == width && planes.y.height() == height);
         if !planes_match {
+            let y_tex = create_plane_texture(device, width, height, wgpu::TextureFormat::R8Unorm);
+            let uv_tex =
+                create_plane_texture(device, uv_width, uv_height, wgpu::TextureFormat::Rg8Unorm);
+            let bind_group = converter.create_bind_group(device, &y_tex, &uv_tex);
             entry.planes = Some(YuvPlanes {
-                y: create_plane_texture(device, width, height, wgpu::TextureFormat::R8Unorm),
-                uv: create_plane_texture(
-                    device,
-                    uv_width,
-                    uv_height,
-                    wgpu::TextureFormat::Rg8Unorm,
-                ),
+                y: y_tex,
+                uv: uv_tex,
+                bind_group,
             });
         }
 
@@ -292,12 +294,7 @@ impl TextureCache {
         self.next_id.set(id.wrapping_add(1));
         upload_plane(queue, &planes.y, y, width, height, 1);
         upload_plane(queue, &planes.uv, uv, uv_width, uv_height, 2);
-        if self.yuv.is_none() {
-            self.yuv = Some(YuvConverter::new(device));
-        }
-        let converter = self.yuv.as_ref()?;
-        let output = entry.texture.as_ref()?;
-        converter.convert(device, queue, &planes.y, &planes.uv, output);
+        converter.convert_with_bind_group(device, queue, &planes.bind_group, &entry.handle.view);
         entry.identity = identity;
         entry.handle.id = id;
         Some(entry.handle.clone())
