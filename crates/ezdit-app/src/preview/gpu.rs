@@ -11,16 +11,21 @@
 //! slot's viewport. No readback, no second `wgpu::Device`, no cross-GPU copy.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ezdit_autoedit::{CameraState, ZoomPlan, camera_at};
-use ezdit_core::Viewport;
+use ezdit_autoedit::{
+    CameraState, CursorOptions, CursorOverlay, CursorOverlayOptions, CursorOverlaySample,
+    CursorPath, ZoomPlan, build_cursor_path, camera_at,
+};
+use ezdit_core::{AssetId, ClipId, TelemetryTrack, Viewport};
 use ezdit_media::MediaEngine;
-use ezdit_model::Project;
+use ezdit_model::{Clip, ClipKind, CursorStyle, Project, timeline_to_source};
 use ezdit_render::{
     CaptionTheme, Compositor, OffscreenTarget, Overlays, RenderOptions, RenderTarget,
 };
-use ezdit_scene::{BuildSceneOptions, Camera, SceneBuilder, ZoomSpotlightSample};
+use ezdit_scene::{BuildSceneOptions, Camera, RenderCursor, SceneBuilder, ZoomSpotlightSample};
+use ezdit_storage::{BundlePaths, load_telemetry, parse_telemetry};
 use rune::compose::{Compositor as RuneCompositor, DeviceKey, Frame};
 use rune::render::EffectSite;
 use rune::wgpu;
@@ -42,6 +47,178 @@ struct FrameSignature {
     viewport: Option<[u64; 3]>,
 }
 
+struct CachedCursorOverlay {
+    asset_id: AssetId,
+    style: CursorStyle,
+    size: f64,
+    overlay: CursorOverlay,
+}
+
+#[derive(Default)]
+struct PreviewCursorState {
+    telemetry: HashMap<AssetId, Option<TelemetryTrack>>,
+    overlays: HashMap<ClipId, CachedCursorOverlay>,
+}
+
+impl PreviewCursorState {
+    fn load_telemetry(
+        &mut self,
+        asset_id: &AssetId,
+        project: &Project,
+        engine: Option<&MediaEngine>,
+    ) -> Option<&TelemetryTrack> {
+        if !self.telemetry.contains_key(asset_id) {
+            let loaded = find_telemetry(asset_id, project, engine);
+            self.telemetry.insert(asset_id.clone(), loaded);
+        }
+        self.telemetry.get(asset_id).and_then(Option::as_ref)
+    }
+
+    fn clear(&mut self) {
+        self.telemetry.clear();
+        self.overlays.clear();
+    }
+
+    fn cursor_path_for_project(
+        &mut self,
+        project: &Project,
+        engine: Option<&MediaEngine>,
+    ) -> CursorPath {
+        for track in &project.tracks {
+            for clip in &track.clips {
+                if clip.kind == ClipKind::Screen
+                    && clip.effects.cursor
+                    && let Some(asset_id) = clip.media_id.as_ref()
+                    && let Some(telemetry) = self.load_telemetry(asset_id, project, engine)
+                {
+                    return build_cursor_path(telemetry, &CursorOptions::default());
+                }
+            }
+        }
+        CursorPath::default()
+    }
+
+    fn sample_for_project(
+        &mut self,
+        project: &Project,
+        time: f64,
+        engine: Option<&MediaEngine>,
+    ) -> Option<RenderCursor> {
+        let clip = active_screen_cursor_clip(project, time)?;
+        let asset_id = clip.media_id.as_ref()?;
+        let style = clip.effects.cursor_style.unwrap_or_default();
+        let size = clip.effects.cursor_size.unwrap_or(1.0);
+
+        let needs_rebuild = self.overlays.get(&clip.id).is_none_or(|cached| {
+            &cached.asset_id != asset_id
+                || cached.style != style
+                || (cached.size - size).abs() > 1e-6
+        });
+        if needs_rebuild {
+            let telemetry = self.load_telemetry(asset_id, project, engine)?.clone();
+            let options = CursorOverlayOptions {
+                style,
+                size,
+                clip_id: Some(clip.id.clone()),
+                ..CursorOverlayOptions::default()
+            };
+            let overlay = CursorOverlay::new(&telemetry, &options);
+            self.overlays.insert(
+                clip.id.clone(),
+                CachedCursorOverlay {
+                    asset_id: asset_id.clone(),
+                    style,
+                    size,
+                    overlay,
+                },
+            );
+        }
+
+        let source_time = timeline_to_source(clip, time);
+        let cached = self.overlays.get_mut(&clip.id)?;
+        let sample = cached.overlay.sample(source_time);
+        Some(to_render_cursor(sample))
+    }
+}
+
+fn active_screen_cursor_clip(project: &Project, time: f64) -> Option<&Clip> {
+    project
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.iter())
+        .find(|clip| {
+            clip.kind == ClipKind::Screen
+                && clip.effects.cursor
+                && time >= clip.start
+                && time < clip.start + clip.duration
+        })
+}
+
+fn to_render_cursor(sample: &CursorOverlaySample) -> RenderCursor {
+    RenderCursor {
+        x: sample.x,
+        y: sample.y,
+        clip_id: sample.clip_id.clone(),
+        force: false,
+        visible: sample.visible,
+        opacity: sample.opacity,
+        style: sample.style,
+        shape: sample.shape,
+        size: sample.size,
+        blur_active: sample.blur_active,
+        blur_angle: sample.blur_angle,
+        blur_strength: sample.blur_strength,
+        blur_length: sample.blur_length,
+        ripple_active: sample.ripple_active,
+        ripple_x: sample.ripple_x,
+        ripple_y: sample.ripple_y,
+        ripple_progress: sample.ripple_progress,
+        ripple_opacity: sample.ripple_opacity,
+    }
+}
+
+fn find_telemetry(
+    asset_id: &AssetId,
+    project: &Project,
+    engine: Option<&MediaEngine>,
+) -> Option<TelemetryTrack> {
+    let media_path = engine
+        .and_then(|eng| eng.asset_path(asset_id))
+        .or_else(|| {
+            project
+                .assets
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .find(|asset| &asset.id == asset_id)
+                .and_then(|asset| asset.abs_path.as_ref().map(PathBuf::from))
+        })?;
+
+    load_telemetry_near_media(&media_path, asset_id)
+}
+
+fn load_telemetry_near_media(media_path: &Path, asset_id: &AssetId) -> Option<TelemetryTrack> {
+    // Standard bundle layout: <bundle>/media/<file> -> <bundle>/telemetry/<assetId>.json
+    if let Some(media_dir) = media_path.parent() {
+        if let Some(bundle_root) = media_dir.parent()
+            && let Ok(track) = load_telemetry(&BundlePaths::new(bundle_root), asset_id)
+        {
+            return Some(track);
+        }
+        if let Ok(track) = load_telemetry(&BundlePaths::new(media_dir), asset_id) {
+            return Some(track);
+        }
+        let sibling = media_dir.join(format!("{}.json", asset_id.as_str()));
+        if sibling.is_file()
+            && let Ok(bytes) = std::fs::read(&sibling)
+            && let Ok(track) = parse_telemetry(&bytes)
+        {
+            return Some(track);
+        }
+    }
+    None
+}
+
 /// Rune compositor that draws the editor preview with `ezdit-render`.
 pub struct PreviewCompositor {
     device_key: Option<DeviceKey>,
@@ -54,10 +231,12 @@ pub struct PreviewCompositor {
     bind_group: Option<wgpu::BindGroup>,
     zoom_plan: ZoomPlan,
     camera_state: CameraState,
+    cursor_state: PreviewCursorState,
     project_epoch: Option<usize>,
     signature: Option<FrameSignature>,
     size: (u32, u32),
     playing: bool,
+    pending_frames: bool,
     drew: bool,
 }
 
@@ -81,10 +260,12 @@ impl PreviewCompositor {
                 cursor: Default::default(),
             },
             camera_state: CameraState::default(),
+            cursor_state: PreviewCursorState::default(),
             project_epoch: None,
             signature: None,
             size: (0, 0),
             playing: false,
+            pending_frames: false,
             drew: false,
         }
     }
@@ -152,21 +333,35 @@ impl PreviewCompositor {
     ) -> Result<(), String> {
         let (width, height) = (pixels[0].max(1), pixels[1].max(1));
         self.ensure_target(device, width, height)?;
-        self.source.set_engine(engine);
+        let engine_ref = engine.as_deref();
 
         let epoch = Arc::as_ptr(project) as usize;
         match self.project_epoch {
             None => {
                 self.source.reset_demo(project);
-                self.zoom_plan = zoom_plan(project);
+                let mut plan = zoom_plan(project);
+                plan.cursor = self
+                    .cursor_state
+                    .cursor_path_for_project(project, engine_ref);
+                self.zoom_plan = plan;
             }
             Some(previous) if previous != epoch => {
                 self.source.update_demo(project);
-                self.zoom_plan = zoom_plan(project);
+                self.cursor_state.overlays.clear();
+                let mut plan = zoom_plan(project);
+                plan.cursor = self
+                    .cursor_state
+                    .cursor_path_for_project(project, engine_ref);
+                self.zoom_plan = plan;
             }
             Some(_) => {}
         }
         self.project_epoch = Some(epoch);
+
+        let render_cursor = self
+            .cursor_state
+            .sample_for_project(project, time, engine_ref);
+        self.source.set_engine(engine);
 
         let canvas_width = f64::from(project.canvas.width.max(1));
         let canvas_height = f64::from(project.canvas.height.max(1));
@@ -209,6 +404,7 @@ impl PreviewCompositor {
         };
         let options = RenderOptions {
             viewport: Some(viewport),
+            cursor: render_cursor.as_ref(),
             captions: true,
             keystrokes: true,
             overlays: Some(&overlays),
@@ -306,17 +502,23 @@ impl RuneCompositor<App> for PreviewCompositor {
             }),
         };
 
-        if self.signature != Some(signature) || self.target.is_none() {
+        if self.signature != Some(signature) || self.target.is_none() || self.pending_frames {
             if let Err(error) =
                 self.render_scene(f.device, &project, time, render_pixels, viewport, engine)
             {
                 f.rt.state.preview.status = Some(error);
                 self.signature = None;
+                self.pending_frames = false;
                 self.drew = false;
                 f.draw_ui();
                 return;
             }
-            self.signature = Some(signature);
+            self.pending_frames = self.source.has_pending_frames();
+            self.signature = if self.pending_frames {
+                None
+            } else {
+                Some(signature)
+            };
         }
         if f.rt.state.preview.status.is_some() {
             f.rt.state.preview.status = None;
@@ -360,11 +562,12 @@ impl RuneCompositor<App> for PreviewCompositor {
     }
 
     fn release_gpu(&mut self) {
+        self.cursor_state.clear();
         self.drop_gpu();
     }
 
     fn animating(&self) -> bool {
-        self.playing
+        self.playing || self.pending_frames
     }
 
     fn draws_own(&self) -> bool {
@@ -523,5 +726,123 @@ mod tests {
         blit.ensure_pipeline(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
         blit.ensure_pipeline(&gpu.device, wgpu::TextureFormat::Rgba16Float);
         assert_eq!(blit.pipelines.len(), 2);
+    }
+
+    #[test]
+    fn custom_cursor_renders_visibly_in_preview_from_telemetry() {
+        use ezdit_core::{TelemetryEvent, TelemetrySource};
+        use ezdit_model::{Clip, ClipEffects, ProjectId, Track, TrackId, TrackKind, Transform};
+        use ezdit_render::TargetReader;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bundle = ezdit_storage::BundlePaths::new(dir.path());
+        std::fs::create_dir_all(bundle.media_dir()).expect("media dir");
+
+        let asset_id = AssetId::from("rec-1");
+        let mut track = TelemetryTrack::new(TelemetrySource::Companion, 1920, 1080);
+        track.events.push(TelemetryEvent::Move {
+            t: 0.0,
+            x: 0.5,
+            y: 0.5,
+        });
+        track.events.push(TelemetryEvent::Move {
+            t: 1.0,
+            x: 0.5,
+            y: 0.5,
+        });
+        ezdit_storage::save_telemetry(&bundle, &asset_id, &track).expect("save telemetry");
+
+        let media_file = bundle.media_dir().join("rec-1.mp4");
+        std::fs::write(&media_file, b"").expect("placeholder media");
+
+        let mut project = Project::blank(ProjectId::from("cursor-preview"), "Cursor preview");
+        project.background.kind = ezdit_model::BackgroundType::Color;
+        project.background.from = "#102030".to_string();
+        project.assets = Some(vec![ezdit_model::ProjectAsset {
+            id: asset_id.clone(),
+            name: "rec-1.mp4".to_string(),
+            rel_path: Some("media/rec-1.mp4".to_string()),
+            abs_path: Some(media_file.display().to_string()),
+            fingerprint: String::new(),
+            metadata: ezdit_model::AssetMetadata::image(1920, 1080, "video/mp4"),
+            extra: Default::default(),
+        }]);
+        project.tracks = vec![Track {
+            id: TrackId::from("track-screen"),
+            kind: TrackKind::Video,
+            name: "Screen".to_string(),
+            muted: false,
+            locked: false,
+            clips: vec![Clip {
+                id: ClipId::from("clip-screen"),
+                name: "Screen".to_string(),
+                kind: ClipKind::Screen,
+                start: 0.0,
+                duration: 2.0,
+                source_in: 0.0,
+                media_id: Some(asset_id),
+                transform: Transform {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                    ..Transform::default()
+                },
+                keyframes: Default::default(),
+                volume: 1.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                video_fade_in: 0.0,
+                video_fade_out: 0.0,
+                crossfade: None,
+                muted: false,
+                effects: ClipEffects {
+                    cursor: true,
+                    cursor_style: Some(CursorStyle::Precise),
+                    cursor_size: Some(2.0),
+                    ..ClipEffects::default()
+                },
+                shadow: None,
+                crop: None,
+                mask: None,
+                frame: None,
+                extra: Default::default(),
+            }],
+            extra: Default::default(),
+        }];
+
+        let gpu = match ezdit_render::GpuContext::new() {
+            Ok(gpu) => gpu,
+            Err(_) => ezdit_render::GpuContext::new_software().expect("software gpu"),
+        };
+        let (device, queue) = gpu.parts();
+
+        let render_with_cursor = |cursor_on: bool| -> Vec<u8> {
+            let mut p = project.clone();
+            p.tracks[0].clips[0].effects.cursor = cursor_on;
+            let p = Arc::new(p);
+            let mut preview = PreviewCompositor::new();
+            preview.compositor = Some(Compositor::new(device.clone(), queue.clone()));
+            preview
+                .render_scene(&device, &p, 0.5, [640, 360], None, None)
+                .expect("render preview scene");
+            let target = preview.target.as_ref().expect("target");
+            let mut reader = TargetReader::new(&device, target).expect("reader");
+            reader.read(&device, &queue, target)
+        };
+
+        let without_cursor = render_with_cursor(false);
+        let with_cursor = render_with_cursor(true);
+        let diff_pixels = without_cursor
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(with_cursor.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            diff_pixels > 20,
+            "expected custom cursor to render visibly in preview (diff_pixels={diff_pixels})"
+        );
     }
 }

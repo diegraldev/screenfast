@@ -634,6 +634,7 @@ pub(crate) struct CombinedSource {
     demo_ready: bool,
     frames: HashMap<AssetId, PreparedFrame>,
     wanted: std::collections::HashSet<AssetId>,
+    pending_frames: bool,
 }
 
 impl CombinedSource {
@@ -660,9 +661,14 @@ impl CombinedSource {
         self.frames.clear();
     }
 
+    pub(crate) fn has_pending_frames(&self) -> bool {
+        self.pending_frames
+    }
+
     pub(crate) fn prepare_scene(&mut self, scene: &ezdit_scene::Scene) {
         // Keep the cache to the current frame's layers; a scrub session would otherwise grow it
         // without bound.
+        self.pending_frames = false;
         self.wanted.clear();
         if let Some(asset) = scene.background.asset_id.as_ref() {
             self.wanted.insert(asset.clone());
@@ -685,24 +691,33 @@ impl CombinedSource {
         if let Some(engine) = self.engine.as_ref()
             && engine.asset_metadata(asset).is_some()
         {
-            if let Ok(Some(lease)) = engine.preview_frame(asset, source_time) {
-                let (width, height) = lease.size();
-                let replace = self.frames.get(asset).is_none_or(|existing| {
-                    (existing.timestamp - lease.timestamp).abs() > 1e-6
-                        || existing.width != width
-                        || existing.height != height
-                });
-                if replace {
-                    self.frames.insert(
-                        asset.clone(),
-                        PreparedFrame {
-                            width,
-                            height,
-                            timestamp: lease.timestamp,
-                            pixels: Arc::clone(&lease.pixels),
-                        },
-                    );
+            match engine.preview_frame(asset, source_time) {
+                Ok(Some(lease)) => {
+                    if !lease.exact {
+                        self.pending_frames = true;
+                    }
+                    let (width, height) = lease.size();
+                    let replace = self.frames.get(asset).is_none_or(|existing| {
+                        (existing.timestamp - lease.timestamp).abs() > 1e-6
+                            || existing.width != width
+                            || existing.height != height
+                    });
+                    if replace {
+                        self.frames.insert(
+                            asset.clone(),
+                            PreparedFrame {
+                                width,
+                                height,
+                                timestamp: lease.timestamp,
+                                pixels: Arc::clone(&lease.pixels),
+                            },
+                        );
+                    }
                 }
+                Ok(None) => {
+                    self.pending_frames = true;
+                }
+                Err(_) => {}
             }
             return;
         }
@@ -908,6 +923,149 @@ mod tests {
         assert!(
             average < budget,
             "average frame took {average:.2} ms, budget {budget:.1} ms"
+        );
+    }
+
+    #[test]
+    #[ignore = "real 1080p60 end-to-end preview benchmark against /tmp/test_1080p60.mp4"]
+    fn bench_1080p60_compositor_playback() {
+        let path = std::path::Path::new("/tmp/test_1080p60.mp4");
+        if !path.is_file() {
+            eprintln!("missing /tmp/test_1080p60.mp4");
+            return;
+        }
+        let engine = Arc::new(ezdit_media::MediaEngine::new(
+            ezdit_media::MediaEngineOptions::default(),
+        ));
+        let (asset_id, meta) = engine.import(path).expect("import 1080p60");
+
+        let mut project = Project::blank(ProjectId::from("bench"), "Bench");
+        project.tracks = vec![ezdit_model::Track {
+            id: ezdit_model::TrackId::from("track-screen"),
+            kind: ezdit_model::TrackKind::Video,
+            name: "Screen".to_string(),
+            muted: false,
+            locked: false,
+            clips: vec![ezdit_model::Clip {
+                id: ClipId::from("clip-screen"),
+                name: "Screen".to_string(),
+                kind: ClipKind::Screen,
+                start: 0.0,
+                duration: meta.duration,
+                source_in: 0.0,
+                media_id: Some(asset_id.clone()),
+                transform: ezdit_model::Transform {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                    ..ezdit_model::Transform::default()
+                },
+                keyframes: Default::default(),
+                volume: 1.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                video_fade_in: 0.0,
+                video_fade_out: 0.0,
+                crossfade: None,
+                muted: false,
+                effects: Default::default(),
+                shadow: None,
+                crop: None,
+                mask: None,
+                frame: None,
+                extra: Default::default(),
+            }],
+            extra: Default::default(),
+        }];
+        let project = Arc::new(project);
+
+        let gpu = match GpuContext::new() {
+            Ok(gpu) => gpu,
+            Err(_) => GpuContext::new_software().expect("software gpu"),
+        };
+        eprintln!("GPU adapter: {}", gpu.summary);
+        let (device, queue) = gpu.parts();
+        let mut compositor = Compositor::new(device.clone(), queue);
+        let target =
+            OffscreenTarget::new(&device, 1280, 720, rune::wgpu::TextureFormat::Rgba8Unorm)
+                .expect("target");
+        let mut builder = SceneBuilder::new(1920, 1080);
+        let mut source = CombinedSource::default();
+        source.set_engine(Some(Arc::clone(&engine)));
+
+        let viewport = Viewport {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            scale: 1280.0 / 1920.0,
+        };
+        let overlays = Overlays {
+            captions: &project.captions,
+            caption_theme: CaptionTheme::default(),
+            keystrokes: project.keystrokes.as_deref().unwrap_or(&[]),
+            keystroke_style: project.keystroke_style.as_ref(),
+            blurs: project.blurs.as_deref().unwrap_or(&[]),
+            canvas_width: 1920.0,
+            canvas_height: 1080.0,
+        };
+        let options = RenderOptions {
+            viewport: Some(viewport),
+            captions: true,
+            keystrokes: true,
+            overlays: Some(&overlays),
+            fps: 60.0,
+            ..RenderOptions::default()
+        };
+
+        // Warm up GPU pipelines
+        let scene0 = builder.build(&project, 0.0, &BuildSceneOptions::default());
+        source.prepare_scene(scene0);
+        compositor
+            .render(scene0, &source, &options, &target.render_target())
+            .expect("warmup");
+
+        let frames = 120usize;
+        let dt = 1.0 / 60.0;
+        let mut prepare_ms = Vec::with_capacity(frames);
+        let mut render_ms = Vec::with_capacity(frames);
+        let mut total_ms = Vec::with_capacity(frames);
+        let mut unique_frames = std::collections::HashSet::new();
+
+        let wall_start = Instant::now();
+        for i in 0..frames {
+            let target_wall = wall_start + Duration::from_secs_f64(i as f64 * dt);
+            let now = Instant::now();
+            if target_wall > now {
+                std::thread::sleep(target_wall - now);
+            }
+            let t = 0.5 + i as f64 * dt;
+            let t0 = Instant::now();
+            let scene = builder.build(&project, t, &BuildSceneOptions::default());
+            source.prepare_scene(scene);
+            let t_prep = t0.elapsed().as_secs_f64() * 1000.0;
+            if let Some(key) = source.frame_key(&asset_id, t) {
+                unique_frames.insert(key);
+            }
+            let t1 = Instant::now();
+            compositor
+                .render(scene, &source, &options, &target.render_target())
+                .expect("render");
+            let t_ren = t1.elapsed().as_secs_f64() * 1000.0;
+            prepare_ms.push(t_prep);
+            render_ms.push(t_ren);
+            total_ms.push(t_prep + t_ren);
+        }
+        prepare_ms.sort_by(f64::total_cmp);
+        render_ms.sort_by(f64::total_cmp);
+        total_ms.sort_by(f64::total_cmp);
+        let avg_prep = prepare_ms.iter().sum::<f64>() / frames as f64;
+        let avg_ren = render_ms.iter().sum::<f64>() / frames as f64;
+        let avg_tot = total_ms.iter().sum::<f64>() / frames as f64;
+        let p95_tot = total_ms[(frames as f64 * 0.95) as usize];
+        let max_tot = total_ms.last().copied().unwrap_or(0.0);
+        eprintln!(
+            "BENCH 1080p60 compositor (from t=0.5s): frames={frames} unique_frames={} prep_avg={avg_prep:.3}ms render_avg={avg_ren:.3}ms total_avg={avg_tot:.3}ms p95={p95_tot:.3}ms max={max_tot:.3}ms",
+            unique_frames.len()
         );
     }
 }

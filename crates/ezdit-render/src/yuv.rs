@@ -90,20 +90,17 @@ impl YuvConverter {
         Self { sampler, pipeline }
     }
 
-    /// Converts `y`/`uv` planes into `output`, a `Rgba8Unorm` render attachment.
-    pub(crate) fn convert(
+    /// Builds a reusable bind group for converting `y`/`uv` planes into `output`.
+    pub(crate) fn create_bind_group(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         y: &wgpu::Texture,
         uv: &wgpu::Texture,
-        output: &wgpu::Texture,
-    ) {
+    ) -> wgpu::BindGroup {
         let y_view = y.create_view(&wgpu::TextureViewDescriptor::default());
         let uv_view = uv.create_view(&wgpu::TextureViewDescriptor::default());
-        let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
         let layout = self.pipeline.get_bind_group_layout(0);
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ezdit-yuv-bind"),
             layout: &layout,
             entries: &[
@@ -120,7 +117,17 @@ impl YuvConverter {
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
             ],
-        });
+        })
+    }
+
+    /// Converts `y`/`uv` planes into `output_view`, a `Rgba8Unorm` render attachment, using a cached bind group.
+    pub(crate) fn convert_with_bind_group(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bind_group: &wgpu::BindGroup,
+        output_view: &wgpu::TextureView,
+    ) {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ezdit-yuv-encoder"),
         });
@@ -128,7 +135,7 @@ impl YuvConverter {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ezdit-yuv-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &output_view,
+                    view: output_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -142,10 +149,25 @@ impl YuvConverter {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         queue.submit(Some(encoder.finish()));
+    }
+
+    /// Converts `y`/`uv` planes into `output`, a `Rgba8Unorm` render attachment.
+    #[allow(dead_code)]
+    pub(crate) fn convert(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        y: &wgpu::Texture,
+        uv: &wgpu::Texture,
+        output: &wgpu::Texture,
+    ) {
+        let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.create_bind_group(device, y, uv);
+        self.convert_with_bind_group(device, queue, &bind_group, &output_view);
     }
 }
 

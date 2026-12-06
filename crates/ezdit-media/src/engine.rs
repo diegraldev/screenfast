@@ -82,7 +82,7 @@ impl PreviewPump {
         look_ahead: usize,
     ) -> Arc<Self> {
         let frame_step = 1.0 / fps.max(1.0);
-        let lead_secs = frame_step * look_ahead.max(6) as f64;
+        let lead_secs = frame_step * look_ahead.max(24) as f64;
         let pump = Arc::new(Self {
             horizon: Mutex::new(None),
             pending: Mutex::new(false),
@@ -124,7 +124,8 @@ impl PreviewPump {
                             next_time = Some(time);
                             continue;
                         }
-                        let decoded = match worker.preview_frames(time) {
+                        let min_keep_time = (desired - frame_step * 2.0).max(0.0);
+                        let decoded = match worker.preview_batch(time, horizon, min_keep_time, 8) {
                             Ok(frames) => frames,
                             Err(error) => {
                                 tracing::debug!(
@@ -139,9 +140,12 @@ impl PreviewPump {
                             break;
                         }
                         let mut next = time;
-                        for frame in decoded {
-                            next = frame.timestamp + frame.duration.max(frame_step);
-                            insert_preview_frame(&cache, &thread_asset, frame);
+                        {
+                            let mut guard = cache.lock();
+                            for frame in decoded {
+                                next = frame.timestamp + frame.duration.max(frame_step);
+                                insert_preview_frame_locked(&mut guard, &thread_asset, frame);
+                            }
                         }
                         // Always make progress, even for a zero-duration frame.
                         next_time = Some(if next > time { next } else { time + frame_step });
@@ -197,7 +201,7 @@ impl PreviewPump {
 ///
 /// Playback keeps NV12 planes all the way to `ezdit-render`, which samples them directly and
 /// converts BT.709 YUV→RGB on the GPU. No CPU colour conversion runs on either thread.
-fn insert_preview_frame(cache: &Mutex<FrameCache>, asset: &AssetId, decoded: DecodedFrame) {
+fn insert_preview_frame_locked(cache: &mut FrameCache, asset: &AssetId, decoded: DecodedFrame) {
     let frame = CachedFrame::new(
         asset.clone(),
         decoded.timestamp,
@@ -208,7 +212,7 @@ fn insert_preview_frame(cache: &Mutex<FrameCache>, asset: &AssetId, decoded: Dec
         decoded.pixels,
         decoded.color,
     );
-    if cache.lock().insert(frame).is_none() {
+    if cache.insert(frame).is_none() {
         tracing::debug!(
             asset = %asset.as_str(),
             "a preview frame was too large for the media cache"
@@ -377,14 +381,8 @@ impl MediaEngine {
         let target = clamp_time(source_time, entry.metadata.duration);
         let pump = self.preview_pump(asset, &entry)?;
         pump.request(target);
-        if let Some(frame) = self.cache.lock().find(asset, target) {
-            // Decoded preview frames stay NV12; `ezdit-render` uploads the planes and converts
-            // BT.709 YUV→RGB on the GPU. Never convert on the UI thread.
-            return Ok(Some(self.lease_of(frame, target)));
-        }
-
-        let fallback = self.cache.lock().at_or_before(asset, target);
-        Ok(fallback.map(|frame| self.lease_of(frame, target)))
+        let cached = self.cache.lock().find_or_at_or_before(asset, target);
+        Ok(cached.map(|(frame, _exact)| self.lease_of(frame, target)))
     }
 
     fn preview_pump(
@@ -752,5 +750,66 @@ mod tests {
         }
         let (frames, _) = engine.frame_stats();
         assert!(frames >= 2, "the forward horizon cached {frames} frame(s)");
+    }
+
+    #[test]
+    #[ignore = "real 1080p60 benchmark against /tmp/test_1080p60.mp4"]
+    fn bench_1080p60_preview_playback() {
+        let path = Path::new("/tmp/test_1080p60.mp4");
+        if !path.is_file() {
+            eprintln!("missing /tmp/test_1080p60.mp4");
+            return;
+        }
+        let engine = MediaEngine::new(MediaEngineOptions::default());
+        let (id, meta) = engine.import(path).expect("import 1080p60");
+        eprintln!(
+            "imported: {:?}x{:?} fps={:?} dur={:.2}s",
+            meta.width, meta.height, meta.fps, meta.duration
+        );
+
+        let frames = 120usize;
+        let dt = 1.0 / 60.0;
+        let mut exact_hits = 0usize;
+        let mut stale_hits = 0usize;
+        let mut misses = 0usize;
+        let mut call_ms = Vec::with_capacity(frames);
+        let mut unique_ts = std::collections::HashSet::new();
+
+        let start = Instant::now();
+        for i in 0..frames {
+            let target_wall = start + Duration::from_secs_f64(i as f64 * dt);
+            let now = Instant::now();
+            if target_wall > now {
+                thread::sleep(target_wall - now);
+            }
+            let t = i as f64 * dt;
+            let t0 = Instant::now();
+            let res = engine.preview_frame(&id, t).expect("preview_frame");
+            call_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            match res {
+                Some(lease) => {
+                    unique_ts.insert((lease.timestamp * 1000.0).round() as i64);
+                    if lease.exact {
+                        exact_hits += 1;
+                    } else {
+                        stale_hits += 1;
+                        if stale_hits <= 10 {
+                            eprintln!("  STALE frame {i} t={t:.4} got={:.4}", lease.timestamp);
+                        }
+                    }
+                }
+                None => {
+                    misses += 1;
+                }
+            }
+        }
+        call_ms.sort_by(f64::total_cmp);
+        let avg = call_ms.iter().sum::<f64>() / call_ms.len() as f64;
+        let p95 = call_ms[(call_ms.len() as f64 * 0.95) as usize];
+        let max = call_ms.last().copied().unwrap_or(0.0);
+        eprintln!(
+            "BENCH 1080p60 preview_frame: frames={frames} exact={exact_hits} stale={stale_hits} none={misses} unique_ts={} avg={avg:.3}ms p95={p95:.3}ms max={max:.3}ms",
+            unique_ts.len()
+        );
     }
 }

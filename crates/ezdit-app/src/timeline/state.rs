@@ -22,6 +22,15 @@ use super::geometry::{
 /// Width of the fixed label column in points.
 pub const LABEL_WIDTH: f64 = LANE_LABEL_WIDTH;
 
+/// Which lane `+` picker popover is currently open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneAddMenu {
+    /// The Effects lane `+` menu (Add Zoom / Add Blur).
+    Effects,
+    /// The Captions lane `+` menu (Add caption / Generate captions).
+    Captions,
+}
+
 /// Which edge of a block a trim gesture moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
@@ -230,6 +239,8 @@ pub struct TimelineState {
     pub guide: Option<f64>,
     /// The gesture currently in flight.
     pub drag: Option<Drag>,
+    /// Which lane `+` picker menu is currently open, if any.
+    pub add_menu: Option<LaneAddMenu>,
 
     zoom_velocity: f64,
     scroll_velocity: f64,
@@ -272,6 +283,7 @@ impl Default for TimelineState {
             },
             guide: None,
             drag: None,
+            add_menu: None,
             zoom_velocity: 0.0,
             scroll_velocity: 0.0,
             playhead: Live::new([LABEL_WIDTH as f32, 0.0]),
@@ -288,6 +300,15 @@ impl TimelineState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Toggles a lane `+` picker menu, closing it if already open.
+    pub fn toggle_add_menu(&mut self, menu: LaneAddMenu) {
+        self.add_menu = if self.add_menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
     }
 
     /// The live playhead translation, bound with `El::live_offset`.

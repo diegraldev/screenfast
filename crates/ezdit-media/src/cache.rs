@@ -8,7 +8,7 @@ use crate::color::ColorInfo;
 use crate::frame_math::{FrameSpan, estimate_frame_bytes, frame_covers, frame_key};
 use crate::{FramePixels, MediaEngineOptions};
 use ezdit_core::AssetId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// A decoded frame owned by the cache.
@@ -67,8 +67,13 @@ impl CachedFrame {
 
 struct Entry {
     frame: Arc<CachedFrame>,
+    ts_us: i64,
     bytes: usize,
     last_used: u64,
+}
+
+fn timestamp_us(timestamp: f64) -> i64 {
+    (timestamp.max(0.0) * 1e6).round() as i64
 }
 
 /// A byte-bounded LRU of decoded frames with lease-safe eviction.
@@ -78,7 +83,7 @@ pub(crate) struct FrameCache {
     bytes: usize,
     tick: u64,
     entries: HashMap<String, Entry>,
-    by_asset: HashMap<AssetId, HashSet<String>>,
+    by_asset: HashMap<AssetId, BTreeMap<i64, String>>,
 }
 
 impl FrameCache {
@@ -106,33 +111,50 @@ impl FrameCache {
 
     /// Looks up the frame that covers `time` for an asset.
     ///
-    /// This runs on the frame path, so it borrows the asset's key set instead of cloning it.
+    /// Uses the per-asset timestamp index so steady-state playback checks O(1) entries.
     pub(crate) fn find(&mut self, asset: &AssetId, time: f64) -> Option<Arc<CachedFrame>> {
-        let mut best: Option<(&str, f64)> = None;
-        for key in self.by_asset.get(asset)? {
-            let Some(entry) = self.entries.get(key) else {
-                continue;
-            };
-            let frame = &entry.frame;
-            let span = FrameSpan {
-                timestamp: frame.timestamp,
-                duration: frame.duration,
-            };
-            if frame.still || frame_covers(span, time) {
-                let distance = if frame.still {
-                    0.0
-                } else {
-                    (frame.timestamp - time).abs()
+        let index = self.by_asset.get(asset)?;
+        let target_us = timestamp_us(time);
+        // Check `still` frame at 0 and any frame starting at or just after `time` (within 200 us).
+        let mut best_key: Option<String> = None;
+        let mut best_dist = f64::INFINITY;
+
+        if let Some(key) = index.get(&0)
+            && let Some(entry) = self.entries.get(key)
+            && entry.frame.still
+        {
+            best_key = Some(key.clone());
+            best_dist = 0.0;
+        }
+
+        if best_key.is_none() {
+            for (_, key) in index.range(..=(target_us + 200)).rev().take(4) {
+                let Some(entry) = self.entries.get(key) else {
+                    continue;
                 };
-                if best.as_ref().is_none_or(|(_, current)| distance < *current) {
-                    best = Some((key.as_str(), distance));
+                let frame = &entry.frame;
+                let span = FrameSpan {
+                    timestamp: frame.timestamp,
+                    duration: frame.duration,
+                };
+                if frame.still || frame_covers(span, time) {
+                    let distance = if frame.still {
+                        0.0
+                    } else {
+                        (frame.timestamp - time).abs()
+                    };
+                    if distance < best_dist {
+                        best_dist = distance;
+                        best_key = Some(key.clone());
+                    }
                 }
             }
         }
-        let (key, _) = best?;
+
+        let key = best_key?;
         self.tick += 1;
         let tick = self.tick;
-        let entry = self.entries.get_mut(key)?;
+        let entry = self.entries.get_mut(&key)?;
         entry.last_used = tick;
         Some(Arc::clone(&entry.frame))
     }
@@ -142,29 +164,33 @@ impl FrameCache {
     /// Preview playback uses this to keep the last good picture on screen while the exact frame
     /// decodes on a worker thread, instead of flashing or blocking.
     pub(crate) fn at_or_before(&mut self, asset: &AssetId, time: f64) -> Option<Arc<CachedFrame>> {
-        let mut best: Option<(&str, f64)> = None;
-        for key in self.by_asset.get(asset)? {
-            let Some(entry) = self.entries.get(key) else {
-                continue;
-            };
-            let frame = &entry.frame;
-            if frame.still {
-                return Some(Arc::clone(frame));
-            }
-            if frame.timestamp <= time + 1e-6
-                && best
-                    .as_ref()
-                    .is_none_or(|(_, latest)| frame.timestamp > *latest)
-            {
-                best = Some((key.as_str(), frame.timestamp));
-            }
+        let index = self.by_asset.get(asset)?;
+        if let Some(key) = index.get(&0)
+            && let Some(entry) = self.entries.get(key)
+            && entry.frame.still
+        {
+            return Some(Arc::clone(&entry.frame));
         }
-        let (key, _) = best?;
+        let target_us = timestamp_us(time) + 2;
+        let (_, key) = index.range(..=target_us).next_back()?;
+        let key = key.clone();
         self.tick += 1;
         let tick = self.tick;
-        let entry = self.entries.get_mut(key)?;
+        let entry = self.entries.get_mut(&key)?;
         entry.last_used = tick;
         Some(Arc::clone(&entry.frame))
+    }
+
+    /// Single-lock lookup for preview: returns `(frame, exact)`.
+    pub(crate) fn find_or_at_or_before(
+        &mut self,
+        asset: &AssetId,
+        time: f64,
+    ) -> Option<(Arc<CachedFrame>, bool)> {
+        if let Some(frame) = self.find(asset, time) {
+            return Some((frame, true));
+        }
+        self.at_or_before(asset, time).map(|frame| (frame, false))
     }
 
     /// Inserts a frame, evicting least-recently-used entries to stay inside the budget.
@@ -182,17 +208,23 @@ impl FrameCache {
         }
 
         self.tick += 1;
+        let ts_us = if frame.still {
+            0
+        } else {
+            timestamp_us(frame.timestamp)
+        };
         let frame = Arc::new(frame);
         let asset = frame.asset_id.clone();
         self.entries.insert(
             key.clone(),
             Entry {
                 frame: Arc::clone(&frame),
+                ts_us,
                 bytes,
                 last_used: self.tick,
             },
         );
-        self.by_asset.entry(asset).or_default().insert(key);
+        self.by_asset.entry(asset).or_default().insert(ts_us, key);
         self.bytes += bytes;
         self.trim();
         Some(frame)
@@ -201,7 +233,7 @@ impl FrameCache {
     /// Drops every frame for an asset. Frames still leased stay alive.
     pub(crate) fn clear_asset(&mut self, asset: &AssetId) {
         if let Some(keys) = self.by_asset.remove(asset) {
-            for key in keys {
+            for (_, key) in keys {
                 if let Some(entry) = self.entries.remove(&key) {
                     self.bytes = self.bytes.saturating_sub(entry.bytes);
                 }
@@ -229,7 +261,7 @@ impl FrameCache {
             if let Some(entry) = self.entries.remove(&key) {
                 self.bytes = self.bytes.saturating_sub(entry.bytes);
                 if let Some(keys) = self.by_asset.get_mut(&entry.frame.asset_id) {
-                    keys.remove(&key);
+                    keys.remove(&entry.ts_us);
                     if keys.is_empty() {
                         self.by_asset.remove(&entry.frame.asset_id);
                     }
