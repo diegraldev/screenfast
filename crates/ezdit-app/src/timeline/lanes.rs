@@ -16,9 +16,9 @@ use crate::theme::{Palette, palette};
 use crate::ui::{self, Size};
 
 use super::{
-    SegmentRef, add_blur, add_caption, add_keystroke, add_track, add_zoom, clip_view,
-    crossfade_marks, keystroke_title, lane, lane_action, lane_hint, paint, segment_view,
-    tile_label, toggle_lock, toggle_mute, zoom_ref, zoom_title,
+    SegmentRef, add_caption, add_keystroke, add_track, add_zoom, clip_view, crossfade_marks,
+    keystroke_title, lane, lane_action, lane_hint, paint, segment_view, tile_label, toggle_lock,
+    toggle_mute, zoom_ref, zoom_title,
 };
 
 /// The timeline toolbar.
@@ -213,7 +213,7 @@ pub(super) fn ruler(app: &App) -> El {
         )
 }
 
-/// The effects lane with zoom blocks.
+/// The effects lane with zoom and blur blocks.
 pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> El {
     let p = palette();
     let height = layout.effects_height;
@@ -246,6 +246,22 @@ pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
                     zoom.end,
                     zoom_title(zoom),
                     p.steel,
+                    height,
+                ));
+            }
+        }
+        if let Some(blurs) = app.store.project().blurs.as_deref() {
+            for block in blurs {
+                if !clip_intersects_range(block.start, block.duration, range) {
+                    continue;
+                }
+                blocks.push(segment_view(
+                    app,
+                    &SegmentRef::Blur(block.id.clone()),
+                    block.start,
+                    block.start + block.duration,
+                    "Blur".to_owned(),
+                    p.info,
                     height,
                 ));
             }
@@ -539,6 +555,9 @@ pub(super) fn captions_lane(app: &App, layout: &TrackLayout, scroll_top: f64) ->
                 height,
             ));
         }
+        if blocks.is_empty() {
+            blocks.push(lane_hint("Add a caption with the + button", height));
+        }
     }
     lane(
         app,
@@ -592,48 +611,6 @@ pub(super) fn keys_lane(app: &App, top: f64, scroll_top: f64) -> El {
     lane(
         app,
         "timeline/lane/keys".to_owned(),
-        top - scroll_top,
-        height,
-        label,
-        blocks,
-    )
-}
-
-/// Blur / redaction lane.
-pub(super) fn blur_lane(app: &App, top: f64, scroll_top: f64, height: f64) -> El {
-    let p = palette();
-    let label = row()
-        .grow(1.0)
-        .items_center()
-        .gap(6.0)
-        .child(rune::icon(&icons::Eye, 12.0).color(p.muted))
-        .child(tile_label("BLUR"))
-        .child(el().grow(1.0))
-        .child(lane_action(
-            "Add blur at playhead",
-            &icons::Plus,
-            "Add a blur block at the playhead",
-            add_blur,
-        ));
-    let mut blocks = Vec::new();
-    let range = app.timeline.visible_range();
-    for block in app.store.project().blurs.as_deref().unwrap_or_default() {
-        if !clip_intersects_range(block.start, block.duration, range) {
-            continue;
-        }
-        blocks.push(segment_view(
-            app,
-            &SegmentRef::Blur(block.id.clone()),
-            block.start,
-            block.start + block.duration,
-            "Blur".to_owned(),
-            p.danger,
-            height,
-        ));
-    }
-    lane(
-        app,
-        "timeline/lane/blur".to_owned(),
         top - scroll_top,
         height,
         label,

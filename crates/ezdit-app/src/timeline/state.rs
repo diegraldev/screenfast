@@ -267,8 +267,8 @@ impl Default for TimelineState {
             marquee: None,
             snapping: true,
             lanes: TimelineLaneVisibility {
-                effects: Some(false),
-                captions: Some(false),
+                effects: Some(true),
+                captions: Some(true),
             },
             guide: None,
             drag: None,

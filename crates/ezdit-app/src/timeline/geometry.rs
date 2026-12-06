@@ -123,13 +123,13 @@ pub fn merge_sfx_rows(mut layout: TrackLayout, tracks: &[Track]) -> TrackLayout 
     layout
 }
 
-/// The exact stacked lane height: layout rows, keys and blur.
+/// The exact stacked lane height: layout rows and keys.
 ///
 /// This deliberately has no phantom padding: `scroll_top` may only reach
 /// `content_height - viewport_height`, so the last row can never reveal empty space.
 #[must_use]
-pub fn content_height(layout: &TrackLayout, keys_height: f64, blur_height: f64) -> f64 {
-    layout.total_height + keys_height + blur_height
+pub fn content_height(layout: &TrackLayout, keys_height: f64) -> f64 {
+    layout.total_height + keys_height
 }
 
 #[cfg(test)]
@@ -191,10 +191,9 @@ mod tests {
             ezdit_editor::TimelineDensityName::Normal,
             ezdit_editor::TimelineLaneVisibility::default(),
         );
-        let expected = layout.total_height + 30.0 + 26.0;
-        assert!((content_height(&layout, 30.0, 26.0) - expected).abs() < 1e-9);
+        let expected = layout.total_height + 30.0;
         assert!(
-            (content_height(&layout, 30.0, 0.0) - (layout.total_height + 30.0)).abs() < 1e-9,
+            (content_height(&layout, 30.0) - expected).abs() < 1e-9,
             "no phantom padding is added past the last lane"
         );
     }

@@ -12,7 +12,7 @@ use ezdit_editor::{
     trim_zoom,
 };
 use ezdit_model::{
-    BlurBlock, BlurBlockId, CaptionId, ClipId, Extra, KeystrokeId, KeystrokeKind, Project, TrackId,
+    BlurBlock, BlurBlockId, CaptionId, ClipId, KeystrokeId, KeystrokeKind, Project, TrackId,
     ZoomId, now_iso8601,
 };
 
@@ -268,6 +268,7 @@ pub fn add_keystroke_at(project: &Project, time: f64) -> Project {
 }
 
 /// Adds a blur block at `time`.
+#[cfg(test)]
 #[must_use]
 pub fn add_blur_at(project: &Project, time: f64) -> Project {
     let mut blocks = project.blurs.clone().unwrap_or_default();
@@ -285,7 +286,7 @@ pub fn add_blur_at(project: &Project, time: f64) -> Project {
         radius: None,
         follow: ezdit_model::BlurFollowMode::default(),
         fade: None,
-        extra: Extra::new(),
+        extra: ezdit_model::Extra::new(),
     });
     blocks.sort_by(|a, b| a.start.total_cmp(&b.start));
     Project {

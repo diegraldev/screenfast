@@ -1,4 +1,4 @@
-//! The timeline: ruler, playhead, tracks, clips, effects/caption/key/blur lanes.
+//! The timeline: ruler, playhead, tracks, clips, effects/caption/key lanes.
 //!
 //! Painted natively with Rune. The playhead is a [`rune::Live`] pair driven by the transport, so
 //! playback never rebuilds the element tree; zoom and scroll spring toward their targets in
@@ -39,8 +39,6 @@ pub use self::state::TimelineState;
 
 /// Height of the keys lane.
 pub const KEYS_LANE_HEIGHT: f64 = 30.0;
-/// Height of the blur lane when it has blocks.
-pub const BLUR_LANE_HEIGHT: f64 = 26.0;
 
 /// The timeline panel, ready to mount in the shell.
 #[must_use]
@@ -101,7 +99,7 @@ fn body(app: &App) -> El {
     let metrics = ezdit_editor::density_metrics(density);
     let layout = lane_layout(project, app.timeline.lanes, app.timeline_h);
     let viewport = f64::from(app.timeline.viewport_height).max(1.0);
-    let total_content = geometry::content_height(&layout, KEYS_LANE_HEIGHT, blur_height(app));
+    let total_content = geometry::content_height(&layout, KEYS_LANE_HEIGHT);
     let scroll_top = geometry::clamp_scroll(app.timeline.scroll_top, total_content, viewport);
     let overscan = 160.0;
     let visible = |top: f64, height: f64| {
@@ -154,11 +152,6 @@ fn body(app: &App) -> El {
     let keys_top = layout.total_height;
     if visible(keys_top, KEYS_LANE_HEIGHT) {
         children.push(lanes::keys_lane(app, keys_top, scroll_top));
-    }
-    let blur_top = keys_top + KEYS_LANE_HEIGHT;
-    let blur_height = blur_height(app);
-    if blur_height > 0.0 && visible(blur_top, blur_height) {
-        children.push(lanes::blur_lane(app, blur_top, scroll_top, blur_height));
     }
 
     // A subtle boundary at the end of the project content makes the right edge unambiguous.
@@ -239,32 +232,33 @@ fn on_key(app: &mut App, event: &KeyEvent, _tx: &mut rune::Tx) -> bool {
     }
 }
 
-/// Full lane stack height in points (effects, tracks, captions, keys, blur).
+/// Full lane stack height in points (effects, tracks, captions, keys).
 #[must_use]
 pub fn content_height(app: &App) -> f64 {
     let layout = lane_layout(app.store.project(), app.timeline.lanes, app.timeline_h);
-    geometry::content_height(&layout, KEYS_LANE_HEIGHT, blur_height(app))
+    geometry::content_height(&layout, KEYS_LANE_HEIGHT)
 }
 
 /// The lane stack with every generated SFX track folded into one row.
 fn lane_layout(project: &Project, lanes: TimelineLaneVisibility, timeline_h: f32) -> TrackLayout {
     let density = timeline_density(f64::from(timeline_h) - TIMELINE_TOOLBAR_HEIGHT - RULER_HEIGHT);
-    let layout = layout_tracks(&project.tracks, density, lanes);
+    let has_effects = project.zooms.as_deref().is_some_and(|z| !z.is_empty())
+        || project.blurs.as_deref().is_some_and(|b| !b.is_empty());
+    let has_captions = !project.captions.is_empty();
+    let effective = TimelineLaneVisibility {
+        effects: if has_effects {
+            Some(true)
+        } else {
+            lanes.effects
+        },
+        captions: if has_captions {
+            Some(true)
+        } else {
+            lanes.captions
+        },
+    };
+    let layout = layout_tracks(&project.tracks, density, effective);
     geometry::merge_sfx_rows(layout, &project.tracks)
-}
-
-fn blur_height(app: &App) -> f64 {
-    if app
-        .store
-        .project()
-        .blurs
-        .as_deref()
-        .is_some_and(|blocks| !blocks.is_empty())
-    {
-        BLUR_LANE_HEIGHT
-    } else {
-        0.0
-    }
 }
 
 /// Shared lane row with a fixed label column and the given block children.
@@ -359,12 +353,14 @@ pub fn delete_selected(app: &mut App) {
         let next = edit::delete_clips(app.store.project(), &ids);
         commit(app, "Delete clips", next);
         app.timeline.clear_selection(&mut app.store);
+        sync_inspector_selection(app);
         return;
     }
     if let Some(id) = app.timeline.selected_blur.clone() {
         let next = edit::delete_blur(app.store.project(), &id);
         commit(app, "Delete blur", next);
         app.timeline.selected_blur = None;
+        sync_inspector_selection(app);
         return;
     }
     let Some(selection) = app.timeline.selection.clone() else {
@@ -373,6 +369,30 @@ pub fn delete_selected(app: &mut App) {
     let next = edit::delete_selection(app.store.project(), &selection);
     commit(app, "Delete block", next);
     app.timeline.clear_selection(&mut app.store);
+    sync_inspector_selection(app);
+}
+
+fn sync_inspector_selection(app: &mut App) {
+    app.inspector_ui.selected_zoom = None;
+    app.inspector_ui.selected_caption = None;
+    app.inspector_ui.selected_keystroke = None;
+    app.inspector_ui.selected_blur = app.timeline.selected_blur.clone();
+    app.preview.selected_blur = app.timeline.selected_blur.clone();
+    if app.timeline.selected_blur.is_some() {
+        return;
+    }
+    match &app.timeline.selection {
+        Some(TimelineSelection::Zoom(id)) => {
+            app.inspector_ui.selected_zoom = Some(ZoomId::from(id.as_str()));
+        }
+        Some(TimelineSelection::Caption(id)) => {
+            app.inspector_ui.selected_caption = Some(ezdit_model::CaptionId::from(id.as_str()));
+        }
+        Some(TimelineSelection::Keystroke(id)) => {
+            app.inspector_ui.selected_keystroke = Some(ezdit_model::KeystrokeId::from(id.as_str()));
+        }
+        Some(TimelineSelection::Clip(_)) | None => {}
+    }
 }
 
 fn begin_transaction(app: &mut App, label: &'static str) {
@@ -392,6 +412,7 @@ fn finish_gesture(app: &mut App, cancelled: bool) {
 
 pub(crate) fn select_clip(app: &mut App, clip_id: &ClipId) {
     app.timeline.select_clip(clip_id, &mut app.store);
+    sync_inspector_selection(app);
 }
 
 pub(crate) fn scrub(app: &mut App, d: &mut rune::Drag) {
@@ -423,6 +444,7 @@ fn lanes_drag(app: &mut App, d: &mut rune::Drag, tx: &mut rune::Tx) {
             let additive = mods.shift || mods.cmd || mods.ctrl;
             if !additive {
                 app.timeline.clear_selection(&mut app.store);
+                sync_inspector_selection(app);
             }
             app.timeline.begin_marquee(x, y, additive);
         }
@@ -447,7 +469,7 @@ fn lane_scroll(app: &App, layout: &TrackLayout) -> f64 {
     let viewport = f64::from(app.timeline.viewport_height).max(1.0);
     geometry::clamp_scroll(
         app.timeline.scroll_top,
-        geometry::content_height(layout, KEYS_LANE_HEIGHT, blur_height(app)),
+        geometry::content_height(layout, KEYS_LANE_HEIGHT),
         viewport,
     )
 }
@@ -562,6 +584,7 @@ fn clip_drag(
             if mods.cmd || mods.ctrl {
                 // Ctrl / Cmd click toggles this clip without starting a move.
                 app.timeline.toggle_clip(clip_id, &mut app.store);
+                sync_inspector_selection(app);
                 return;
             }
             if mods.shift {
@@ -569,6 +592,7 @@ fn clip_drag(
                 let project = app.store.project_arc();
                 app.timeline
                     .select_clip_range(&project, clip_id, &mut app.store);
+                sync_inspector_selection(app);
                 return;
             }
             // Dragging a clip that is already part of a multi-selection keeps the whole set.
@@ -767,6 +791,7 @@ pub(crate) fn segment_drag(
     match d.phase {
         Phase::Down => {
             app.timeline.select_segment(target, &mut app.store);
+            sync_inspector_selection(app);
             let (start, end) =
                 edit::segment_bounds(app.store.project(), target).unwrap_or((0.0, 0.0));
             app.timeline
@@ -883,12 +908,6 @@ pub(crate) fn add_keystroke(app: &mut App) {
     let time = app.transport.time();
     let next = edit::add_keystroke_at(app.store.project(), time);
     commit(app, "Add keystroke", next);
-}
-
-pub(crate) fn add_blur(app: &mut App) {
-    let time = app.transport.time();
-    let next = edit::add_blur_at(app.store.project(), time);
-    commit(app, "Add blur", next);
 }
 
 pub(crate) fn add_track(app: &mut App, kind: TrackKind) {
@@ -1028,8 +1047,12 @@ pub(crate) fn segment_view(
         .h((height - 6.0).max(10.0) as f32)
         .radius(4.0)
         .clip_rounded(4.0)
-        .fill(tone.alpha(0.16))
-        .border(1.0, if selected { tone } else { tone.alpha(0.45) })
+        .fill(if selected {
+            tone.alpha(0.32)
+        } else {
+            tone.alpha(0.22)
+        })
+        .border(1.0, if selected { tone } else { tone.alpha(0.55) })
         .role("button")
         .label(title.clone())
         .focusable(true)
@@ -1037,6 +1060,7 @@ pub(crate) fn segment_view(
         .child(
             row()
                 .absolute(6.0, 0.0)
+                .w((width - 12.0).max(0.0))
                 .h_full()
                 .gap(4.0)
                 .items_center()
@@ -1787,8 +1811,7 @@ mod tests {
         );
         let content = content_height(&rt.state);
         assert!(
-            (content - (layout.total_height + KEYS_LANE_HEIGHT + blur_height(&rt.state))).abs()
-                < 1e-9,
+            (content - (layout.total_height + KEYS_LANE_HEIGHT)).abs() < 1e-9,
             "content height is exactly the stacked lanes with no add-row padding"
         );
         let viewport = f64::from(rt.state.timeline.viewport_height);
@@ -1839,5 +1862,125 @@ mod tests {
 
         // Empty project has zero horizontal scroll range.
         assert_eq!(TimelineState::max_scroll(0.0, 70.0, 1200.0), 0.0);
+    }
+
+    #[test]
+    fn blur_blocks_render_inside_effects_lane_with_no_separate_blur_lane() {
+        let mut rt = runtime(1440.0, 900.0);
+        tall_timeline(&mut rt);
+        rt.update(|s, _| {
+            let mut project = edit::add_zoom_at(s.store.project(), 1.0);
+            project = edit::add_blur_at(&project, 4.0);
+            s.store = ezdit_model::Store::new(project);
+        });
+        rt.frame(0.05);
+
+        assert!(
+            rt.find("timeline/lane/blur").is_none(),
+            "separate blur lane must not exist"
+        );
+        let (effects_rect, _) = rt
+            .presented("timeline/lane/effects")
+            .expect("effects lane is laid out");
+        let blur_id = rt.state.store.project().blurs.as_deref().expect("blurs")[0]
+            .id
+            .clone();
+        let blur_key = format!("timeline/segment/blur/{blur_id}");
+        let (blur_rect, _) = rt.presented(&blur_key).expect("blur block is laid out");
+        assert!(
+            blur_rect[1] >= effects_rect[1]
+                && blur_rect[1] + blur_rect[3] <= effects_rect[1] + effects_rect[3],
+            "blur block ({blur_rect:?}) sits inside the effects lane ({effects_rect:?})"
+        );
+        let zoom_id = rt.state.store.project().zooms.as_deref().expect("zooms")[0]
+            .id
+            .clone();
+        assert!(
+            rt.presented(&format!("timeline/segment/zoom/{zoom_id}"))
+                .is_some(),
+            "zoom block also renders in the effects lane"
+        );
+
+        // Clicking the blur block selects it in both timeline and inspector UI.
+        click(&mut rt, &blur_key);
+        assert_eq!(rt.state.timeline.selected_blur.as_ref(), Some(&blur_id));
+        assert_eq!(rt.state.inspector_ui.selected_blur.as_ref(), Some(&blur_id));
+
+        // Dragging the blur block moves it in one undo entry.
+        let before_start = rt.state.store.project().blurs.as_deref().expect("blurs")[0].start;
+        drag(&mut rt, &blur_key, 40.0, 0.0);
+        let after_start = rt.state.store.project().blurs.as_deref().expect("blurs")[0].start;
+        assert!(
+            after_start > before_start + 0.1,
+            "blur block moved: {before_start} -> {after_start}"
+        );
+        assert_eq!(rt.state.store.history_len(), 1);
+    }
+
+    #[test]
+    fn caption_and_keystroke_blocks_render_and_select_on_click() {
+        let mut rt = runtime(1440.0, 900.0);
+        tall_timeline(&mut rt);
+        rt.update(|s, _| {
+            let mut project = edit::add_caption_at(s.store.project(), 1.0);
+            project = edit::add_keystroke_at(&project, 3.0);
+            s.store = ezdit_model::Store::new(project);
+        });
+        rt.frame(0.05);
+
+        assert!(
+            rt.presented("timeline/lane/captions").is_some(),
+            "captions lane is visible"
+        );
+        assert!(
+            rt.presented("timeline/lane/keys").is_some(),
+            "keys lane is visible"
+        );
+
+        let caption_id = rt.state.store.project().captions[0].id.clone();
+        let caption_key = format!("timeline/segment/caption/{caption_id}");
+        assert!(
+            rt.presented(&caption_key).is_some(),
+            "caption block renders on the timeline"
+        );
+
+        let keystroke_id = rt
+            .state
+            .store
+            .project()
+            .keystrokes
+            .as_deref()
+            .expect("keystrokes")[0]
+            .id
+            .clone();
+        let keystroke_key = format!("timeline/segment/keystroke/{keystroke_id}");
+        assert!(
+            rt.presented(&keystroke_key).is_some(),
+            "keystroke block renders on the timeline"
+        );
+
+        // Clicking the caption block selects it in timeline and inspector UI.
+        click(&mut rt, &caption_key);
+        assert_eq!(
+            rt.state.timeline.selection,
+            Some(TimelineSelection::Caption(caption_id.to_string()))
+        );
+        assert_eq!(
+            rt.state.inspector_ui.selected_caption.as_ref(),
+            Some(&caption_id)
+        );
+        assert!(rt.state.inspector_ui.selected_keystroke.is_none());
+
+        // Clicking the keystroke block selects it in timeline and inspector UI.
+        click(&mut rt, &keystroke_key);
+        assert_eq!(
+            rt.state.timeline.selection,
+            Some(TimelineSelection::Keystroke(keystroke_id.to_string()))
+        );
+        assert_eq!(
+            rt.state.inspector_ui.selected_keystroke.as_ref(),
+            Some(&keystroke_id)
+        );
+        assert!(rt.state.inspector_ui.selected_caption.is_none());
     }
 }
