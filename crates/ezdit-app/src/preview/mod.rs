@@ -170,7 +170,7 @@ impl Preview {
                 changed
             }
             Key::Escape => {
-                if self.selection.is_empty() {
+                if self.selection.is_empty() && self.selected_blur.is_none() {
                     return false;
                 }
                 self.selection.clear();

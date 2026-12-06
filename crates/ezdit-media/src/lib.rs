@@ -308,20 +308,20 @@ impl FrameLease {
 /// Options for the media engine's caches.
 #[derive(Clone, Copy, Debug)]
 pub struct MediaEngineOptions {
-    /// Byte budget for decoded frames. Defaults to 128 MiB.
+    /// Byte budget for decoded frames. Defaults to 256 MiB.
     pub max_frame_bytes: usize,
-    /// Hard cap on cached frames. Defaults to 120.
+    /// Hard cap on cached frames. Defaults to 180.
     pub max_frame_entries: usize,
-    /// Frames decoded ahead during playback. Defaults to 8.
+    /// Frames decoded ahead during playback. Defaults to 20.
     pub look_ahead_frames: usize,
 }
 
 impl Default for MediaEngineOptions {
     fn default() -> Self {
         Self {
-            max_frame_bytes: 128 * 1024 * 1024,
-            max_frame_entries: 120,
-            look_ahead_frames: 8,
+            max_frame_bytes: 256 * 1024 * 1024,
+            max_frame_entries: 180,
+            look_ahead_frames: 20,
         }
     }
 }

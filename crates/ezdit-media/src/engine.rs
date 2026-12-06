@@ -160,10 +160,14 @@ impl PreviewPump {
             return;
         }
         let mut current = self.horizon.lock();
-        *current = Some(raised_horizon(*current, playhead, self.lead_secs));
+        let next = raised_horizon(*current, playhead, self.lead_secs);
+        let changed = current.is_none_or(|prev| (next - prev).abs() > 1e-6);
+        *current = Some(next);
         drop(current);
-        *self.pending.lock() = true;
-        self.wake.notify_one();
+        if changed {
+            *self.pending.lock() = true;
+            self.wake.notify_one();
+        }
     }
 
     fn current_horizon(&self) -> f64 {
@@ -371,14 +375,14 @@ impl MediaEngine {
             });
         }
         let target = clamp_time(source_time, entry.metadata.duration);
+        let pump = self.preview_pump(asset, &entry)?;
+        pump.request(target);
         if let Some(frame) = self.cache.lock().find(asset, target) {
             // Decoded preview frames stay NV12; `ezdit-render` uploads the planes and converts
             // BT.709 YUV→RGB on the GPU. Never convert on the UI thread.
             return Ok(Some(self.lease_of(frame, target)));
         }
 
-        let pump = self.preview_pump(asset, &entry)?;
-        pump.request(target);
         let fallback = self.cache.lock().at_or_before(asset, target);
         Ok(fallback.map(|frame| self.lease_of(frame, target)))
     }

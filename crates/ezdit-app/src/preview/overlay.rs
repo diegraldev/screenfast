@@ -28,17 +28,20 @@ const HANDLE_HIT: f64 = 9.0;
 pub fn stage(app: &App) -> El {
     // The preview viewport is locked to the project's exact aspect. `PreviewCompositor` renders
     // into this effect slot on Rune's own device: no second GPU, no readback.
-    el().key("stage/preview")
-        .grow(1.0)
-        .w_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .on_layout(|s: &mut App, rect: [f32; 4]| {
-            s.preview.layout(rect[2], rect[3]);
-            s.preview.sync_selection(&s.store);
-        })
+    let laid_out = app.preview.view.stage.width > 1.0 || app.preview.view.stage.height > 1.0;
+    let frame = canvas_frame_rect(app);
+    let mut wrapper = el().items_center().justify_center();
+    wrapper = if laid_out {
+        wrapper
+            .key("preview/frame")
+            .size(frame.width as f32, frame.height as f32)
+    } else {
+        wrapper.key("preview/frame-init").w_full().h_full()
+    };
+    wrapper = wrapper
         .child(
-            el().w_full()
+            el().key("preview/canvas")
+                .w_full()
                 .h_full()
                 .radius(6.0)
                 .clip_rounded(6.0)
@@ -46,11 +49,51 @@ pub fn stage(app: &App) -> El {
                 .shadow(18.0, 46.0, palette().scrim)
                 .child(el().w_full().h_full().effect(crate::preview::PREVIEW_MARK)),
         )
-        .child(overlay(app))
+        .child(overlay(app, frame, laid_out));
+
+    el().key("stage/preview")
+        .grow(1.0)
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .items_center()
+        .justify_center()
+        .on_layout(|s: &mut App, rect: [f32; 4]| {
+            s.preview.layout(rect[2], rect[3]);
+            s.preview.sync_selection(&s.store);
+        })
+        .child(wrapper)
         .children(toolbar(app))
 }
 
-fn overlay(app: &App) -> El {
+fn canvas_frame_rect(app: &App) -> Rect {
+    let view = &app.preview.view;
+    match view.fit {
+        crate::preview::FitMode::Fit => Rect::new(
+            view.base.offset_x,
+            view.base.offset_y,
+            (view.canvas.width * view.base.scale).max(1.0),
+            (view.canvas.height * view.base.scale).max(1.0),
+        ),
+        crate::preview::FitMode::Fill => Rect::new(
+            0.0,
+            0.0,
+            view.stage.width.max(1.0),
+            view.stage.height.max(1.0),
+        ),
+    }
+}
+
+fn overlay_viewport(app: &App, frame: Rect) -> Viewport {
+    let effective = app.preview.view.effective();
+    Viewport {
+        offset_x: effective.offset_x - frame.x,
+        offset_y: effective.offset_y - frame.y,
+        scale: effective.scale,
+    }
+}
+
+fn overlay(app: &App, frame: Rect, laid_out: bool) -> El {
     let p = palette();
     let time = app.transport.time();
     let project = app.store.project();
@@ -59,7 +102,11 @@ fn overlay(app: &App) -> El {
         f64::from(project.canvas.height.max(1)),
     );
     let camera = preview_gestures::preview_camera(project, time);
-    let viewport = app.preview.view.effective();
+    let viewport = if laid_out {
+        overlay_viewport(app, frame)
+    } else {
+        app.preview.view.effective()
+    };
 
     let mut root = el()
         .key("preview/overlay")
@@ -69,7 +116,13 @@ fn overlay(app: &App) -> El {
         .focusable(true)
         .cursor(Cursor::Move)
         .on_drag(|s: &mut App, drag: &mut Drag, _| {
-            let point = Point::new(f64::from(drag.x), f64::from(drag.y));
+            let laid_out = s.preview.view.stage.width > 1.0 || s.preview.view.stage.height > 1.0;
+            let frame = canvas_frame_rect(s);
+            let point = if laid_out {
+                Point::new(f64::from(drag.x) + frame.x, f64::from(drag.y) + frame.y)
+            } else {
+                Point::new(f64::from(drag.x), f64::from(drag.y))
+            };
             match drag.phase {
                 Phase::Down => begin(s, point),
                 Phase::Move => update(s, point),
@@ -96,13 +149,16 @@ fn overlay(app: &App) -> El {
             .absolute(screen.x as f32, screen.y as f32)
             .size(screen.width as f32, screen.height as f32)
             .rotate((block.rotation as f32).to_radians())
-            .border(1.0, tone.alpha(0.7))
+            .border(
+                if selected { 1.5 } else { 1.0 },
+                tone.alpha(if selected { 0.95 } else { 0.7 }),
+            )
             .border_dash(4.0, 4.0)
-            .fill(tone.alpha(0.05));
-        if app.preview.blur_edit {
+            .fill(tone.alpha(if selected { 0.08 } else { 0.04 }));
+        if selected {
             let local = Rect::new(0.0, 0.0, screen.width, screen.height);
             for (_, point) in corner_points(local) {
-                el = el.child(handle_dot(point, tone, 7.0, 1.0));
+                el = el.child(handle_dot(point, p.bone, 9.0, 1.5));
             }
             el = el.child(label_chip(
                 "Blur",
@@ -340,15 +396,16 @@ fn toolbar(app: &App) -> Option<El> {
     if has_blur {
         bar = bar.child(ui::button(
             "Blur",
-            if app.preview.blur_edit {
+            if app.preview.selected_blur.is_some() {
                 Variant::Primary
             } else {
                 Variant::Ghost
             },
             UiSize::Sm,
             |s: &mut App| {
-                s.preview.blur_edit = !s.preview.blur_edit;
-                if s.preview.blur_edit && s.preview.selected_blur.is_none() {
+                if s.preview.selected_blur.is_some() {
+                    s.preview.selected_blur = None;
+                } else {
                     s.preview.selected_blur = active_blurs(s.store.project(), s.transport.time())
                         .first()
                         .map(|block| block.id.clone());
@@ -577,36 +634,60 @@ fn begin(app: &mut App, point: Point) {
         None
     };
 
-    // Blur blocks claim the press first while blur editing is on.
-    if app.preview.blur_edit {
-        for block in &blurs {
-            let screen = project_rect_to_screen(
-                Rect::new(block.x, block.y, block.width, block.height),
-                &camera,
-                canvas,
-                viewport,
-            );
-            if let Some(handle) = hit_resize(point, screen, block.rotation)
-                && matches!(
-                    handle,
-                    ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::Sw
-                )
-            {
-                app.store.begin_transaction("Resize blur");
-                app.preview.selected_blur = Some(block.id.clone());
-                app.preview.gesture =
-                    Some(Gesture::resize_blur(&ctx, world, block.clone(), handle));
-                return;
-            }
-            if inside(point, screen, block.rotation) {
-                app.store.begin_transaction("Move blur");
-                app.preview.selected_blur = Some(block.id.clone());
-                app.preview.gesture = Some(Gesture::move_blur(&ctx, world, block.clone()));
-                return;
-            }
+    // Blur blocks can be clicked, dragged, and resized directly on the canvas.
+    if let Some(selected_id) = app.preview.selected_blur.clone()
+        && let Some(block) = blurs.iter().find(|block| block.id == selected_id)
+    {
+        let screen = project_rect_to_screen(
+            Rect::new(block.x, block.y, block.width, block.height),
+            &camera,
+            canvas,
+            viewport,
+        );
+        if let Some(handle) = hit_resize(point, screen, block.rotation)
+            && matches!(
+                handle,
+                ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::Sw
+            )
+        {
+            app.store.begin_transaction("Resize blur");
+            app.preview.gesture = Some(Gesture::resize_blur(&ctx, world, block.clone(), handle));
+            return;
         }
-        app.preview.selected_blur = None;
     }
+
+    for block in blurs.iter().rev() {
+        let screen = project_rect_to_screen(
+            Rect::new(block.x, block.y, block.width, block.height),
+            &camera,
+            canvas,
+            viewport,
+        );
+        if let Some(handle) = hit_resize(point, screen, block.rotation)
+            && matches!(
+                handle,
+                ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::Sw
+            )
+        {
+            app.store.begin_transaction("Resize blur");
+            app.preview.selected_blur = Some(block.id.clone());
+            app.preview.selection.clear();
+            app.preview.crop_edit = false;
+            app.store.select_clip(None);
+            app.preview.gesture = Some(Gesture::resize_blur(&ctx, world, block.clone(), handle));
+            return;
+        }
+        if inside(point, screen, block.rotation) {
+            app.store.begin_transaction("Move blur");
+            app.preview.selected_blur = Some(block.id.clone());
+            app.preview.selection.clear();
+            app.preview.crop_edit = false;
+            app.store.select_clip(None);
+            app.preview.gesture = Some(Gesture::move_blur(&ctx, world, block.clone()));
+            return;
+        }
+    }
+    app.preview.selected_blur = None;
 
     let selectable: Vec<SelectableClip> = clips
         .iter()
@@ -859,11 +940,12 @@ mod tests {
 
     /// The composition's drawn rect inside the stage, from the effective Fit/Fill viewport.
     fn composition_rect(rt: &Runtime<App>, rect: [f32; 4]) -> (f32, f32, f32, f32) {
+        let frame = canvas_frame_rect(&rt.state);
         let view = rt.state.preview.view.effective();
         let canvas = rt.state.preview.view.canvas;
         (
-            rect[0] + view.offset_x as f32,
-            rect[1] + view.offset_y as f32,
+            rect[0] + (view.offset_x - frame.x) as f32,
+            rect[1] + (view.offset_y - frame.y) as f32,
             (canvas.width * view.scale) as f32,
             (canvas.height * view.scale) as f32,
         )
@@ -984,5 +1066,112 @@ mod tests {
         } else {
             std::fs::remove_file(&path).ok();
         }
+    }
+
+    #[test]
+    fn preview_canvas_and_overlay_stay_locked_to_16_by_9() {
+        for (w, h) in [(800.0, 1200.0), (1920.0, 600.0)] {
+            let mut rt = runtime(w, h);
+            rt.update(|s, _| s.preview.request_render());
+            rt.frame(0.5);
+            let (canvas_rect, _) = rt
+                .presented("preview/canvas")
+                .expect("preview/canvas is laid out");
+            let (overlay_rect, _) = rt
+                .presented("preview/overlay")
+                .expect("preview/overlay is laid out");
+            assert!(
+                (canvas_rect[2] - overlay_rect[2]).abs() < 1.0
+                    && (canvas_rect[3] - overlay_rect[3]).abs() < 1.0,
+                "canvas and overlay match at {w}x{h}"
+            );
+            let aspect = canvas_rect[2] / canvas_rect[3].max(1.0);
+            assert!(
+                (aspect - (16.0 / 9.0)).abs() < 0.02,
+                "expected 16:9 aspect at {w}x{h}, got {aspect:.4} ({}x{})",
+                canvas_rect[2],
+                canvas_rect[3]
+            );
+        }
+    }
+
+    #[test]
+    fn blur_block_can_be_selected_moved_and_resized_directly() {
+        use ezdit_model::BlurBlockId;
+        let mut rt = runtime(1440.0, 900.0);
+        rt.update(|s, _| {
+            s.store.execute(
+                "Add blur",
+                Box::new(|project| {
+                    project.blurs = Some(vec![BlurBlock {
+                        id: BlurBlockId::from("blur-1"),
+                        start: 0.0,
+                        duration: 4.0,
+                        x: 400.0,
+                        y: 200.0,
+                        width: 400.0,
+                        height: 200.0,
+                        strength: 12.0,
+                        feather: 0.1,
+                        radius: None,
+                        follow: Default::default(),
+                        fade: None,
+                        rotation: 0.0,
+                        extra: Default::default(),
+                    }]);
+                    true
+                }),
+            );
+        });
+        rt.frame(0.02);
+        assert!(!rt.state.preview.blur_edit, "blur_edit stays false");
+
+        let (rect, _) = rt
+            .presented("preview/overlay")
+            .expect("overlay is laid out");
+        let frame = canvas_frame_rect(&rt.state);
+        let view = rt.state.preview.view.effective();
+        let ox = rect[0] + (view.offset_x - frame.x) as f32;
+        let oy = rect[1] + (view.offset_y - frame.y) as f32;
+        let scale = view.scale as f32;
+
+        // Click and drag inside the blur block to select and move it.
+        let center = (ox + 600.0 * scale, oy + 300.0 * scale);
+        rt.pointer_down(center.0, center.1);
+        rt.frame(0.04);
+        rt.pointer_move(center.0 + 40.0 * scale, center.1 + 20.0 * scale);
+        rt.frame(0.06);
+        rt.pointer_up(center.0 + 40.0 * scale, center.1 + 20.0 * scale);
+        rt.frame(0.08);
+
+        assert_eq!(
+            rt.state.preview.selected_blur,
+            Some(BlurBlockId::from("blur-1"))
+        );
+        let moved = rt.state.store.project().blurs.as_ref().unwrap()[0].clone();
+        assert!(moved.x > 420.0, "blur moved right (x={})", moved.x);
+        assert!(moved.y > 210.0, "blur moved down (y={})", moved.y);
+
+        // Drag the SE corner handle to resize it.
+        let se = (
+            ox + (moved.x + moved.width) as f32 * scale,
+            oy + (moved.y + moved.height) as f32 * scale,
+        );
+        rt.pointer_down(se.0, se.1);
+        rt.frame(0.10);
+        rt.pointer_move(se.0 - 50.0 * scale, se.1 - 30.0 * scale);
+        rt.frame(0.12);
+        rt.pointer_up(se.0 - 50.0 * scale, se.1 - 30.0 * scale);
+        rt.frame(0.14);
+
+        let resized = rt.state.store.project().blurs.as_ref().unwrap()[0].clone();
+        assert!(
+            resized.width < moved.width && resized.height < moved.height,
+            "blur resized from {}x{} to {}x{}",
+            moved.width,
+            moved.height,
+            resized.width,
+            resized.height
+        );
     }
 }

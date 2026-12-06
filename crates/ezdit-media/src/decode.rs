@@ -559,7 +559,7 @@ impl VideoSession {
     }
 }
 
-/// Opens a software decoder. Hardware decode belongs here once FFmpeg exposes it to Rust.
+/// Opens a multi-threaded software decoder. Hardware decode belongs here once FFmpeg exposes it to Rust.
 fn open_decoder(
     parameters: ffmpeg_next::codec::Parameters,
     path: &Path,
@@ -567,8 +567,13 @@ fn open_decoder(
     if let Some(decoder) = try_hardware_decoder(&parameters, path) {
         return Ok((decoder, DecodeBackend::Hardware));
     }
-    let decoder = ffmpeg_next::codec::context::Context::from_parameters(parameters)
-        .map_err(|error| MediaError::open(path, error))?
+    let mut context = ffmpeg_next::codec::context::Context::from_parameters(parameters)
+        .map_err(|error| MediaError::open(path, error))?;
+    context.set_threading(ffmpeg_next::codec::threading::Config {
+        kind: ffmpeg_next::codec::threading::Type::Frame,
+        count: 0,
+    });
+    let decoder = context
         .decoder()
         .video()
         .map_err(|error| MediaError::open(path, error))?;
