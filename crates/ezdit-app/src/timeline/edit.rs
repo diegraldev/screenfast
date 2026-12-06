@@ -7,9 +7,8 @@ use ezdit_editor::keys_lane::{
     trim_keystroke_block,
 };
 use ezdit_editor::{
-    TimelineSelection, add_caption, add_zoom, create_caption, create_zoom_segment, move_caption,
-    move_zoom, remove_caption, remove_clips, remove_zoom, split_clips_at_time, trim_caption,
-    trim_zoom,
+    TimelineSelection, add_caption, add_zoom, create_caption, move_caption, move_zoom,
+    remove_caption, remove_clips, remove_zoom, split_clips_at_time, trim_caption, trim_zoom,
 };
 use ezdit_model::{
     BlurBlock, BlurBlockId, CaptionId, ClipId, KeystrokeId, KeystrokeKind, Project, TrackId,
@@ -236,64 +235,78 @@ pub fn split_at(project: &Project, clips: &[ClipId], time: f64) -> Project {
     split_clips_at_time(project, clips, time)
 }
 
-/// Adds a 1.5× zoom block centred on `time`.
+/// Adds a 1.25× zoom block with 1s lead-in/tail at `time` and returns its id.
+#[must_use]
+pub fn insert_zoom_at(project: &Project, time: f64) -> (Project, ZoomId) {
+    let zoom = crate::inspector::pure::create_zoom_segment(
+        time.max(0.0),
+        crate::inspector::pure::ZOOM_DEFAULT_DURATION,
+        crate::inspector::pure::ZOOM_DEFAULT_SCALE,
+    );
+    let id = zoom.id.clone();
+    (add_zoom(project, zoom), id)
+}
+
+/// Adds a 1.25× zoom block at `time`.
+#[cfg(test)]
 #[must_use]
 pub fn add_zoom_at(project: &Project, time: f64) -> Project {
-    let zoom = create_zoom_segment(ZoomId::from(ezdit_model::fresh_id()), time.max(0.0), 2.5);
-    add_zoom(project, zoom)
+    insert_zoom_at(project, time).0
+}
+
+/// Adds a two-second caption at `time` and returns its id.
+#[must_use]
+pub fn insert_caption_at(project: &Project, time: f64) -> (Project, CaptionId) {
+    let id = CaptionId::from(ezdit_model::fresh_id());
+    let caption = create_caption(id.clone(), time.max(0.0), 2.0, "New caption");
+    (add_caption(project, caption), id)
 }
 
 /// Adds a two-second caption at `time`.
+#[cfg(test)]
 #[must_use]
 pub fn add_caption_at(project: &Project, time: f64) -> Project {
-    let caption = create_caption(
-        CaptionId::from(ezdit_model::fresh_id()),
-        time.max(0.0),
-        2.0,
-        "New caption",
-    );
-    add_caption(project, caption)
+    insert_caption_at(project, time).0
+}
+
+/// Adds a one-second keystroke chip at `time` and returns its id.
+#[must_use]
+pub fn insert_keystroke_at(project: &Project, time: f64) -> (Project, KeystrokeId) {
+    let id = KeystrokeId::from(ezdit_model::fresh_id());
+    let chip = create_keystroke_block(id.clone(), time.max(0.0), "Enter", KeystrokeKind::Key);
+    (add_keystroke_block(project, chip), id)
 }
 
 /// Adds a one-second keystroke chip at `time`.
+#[cfg(test)]
 #[must_use]
 pub fn add_keystroke_at(project: &Project, time: f64) -> Project {
-    let chip = create_keystroke_block(
-        KeystrokeId::from(ezdit_model::fresh_id()),
-        time.max(0.0),
-        "Enter",
-        KeystrokeKind::Key,
-    );
-    add_keystroke_block(project, chip)
+    insert_keystroke_at(project, time).0
+}
+
+/// Adds a blur block at `time` and returns its id.
+#[must_use]
+pub fn insert_blur_at(project: &Project, time: f64) -> (Project, BlurBlockId) {
+    let block = crate::inspector::pure::create_blur_block(time.max(0.0));
+    let id = block.id.clone();
+    let mut blocks = project.blurs.clone().unwrap_or_default();
+    blocks.push(block);
+    blocks.sort_by(|a, b| a.start.total_cmp(&b.start));
+    (
+        Project {
+            blurs: Some(blocks),
+            updated_at: now_iso8601(),
+            ..project.clone()
+        },
+        id,
+    )
 }
 
 /// Adds a blur block at `time`.
 #[cfg(test)]
 #[must_use]
 pub fn add_blur_at(project: &Project, time: f64) -> Project {
-    let mut blocks = project.blurs.clone().unwrap_or_default();
-    blocks.push(BlurBlock {
-        id: BlurBlockId::from(ezdit_model::fresh_id()),
-        start: time.max(0.0),
-        duration: 2.0,
-        x: 0.25,
-        y: 0.25,
-        width: 0.3,
-        height: 0.2,
-        rotation: 0.0,
-        strength: 18.0,
-        feather: 8.0,
-        radius: None,
-        follow: ezdit_model::BlurFollowMode::default(),
-        fade: None,
-        extra: ezdit_model::Extra::new(),
-    });
-    blocks.sort_by(|a, b| a.start.total_cmp(&b.start));
-    Project {
-        blurs: Some(blocks),
-        updated_at: now_iso8601(),
-        ..project.clone()
-    }
+    insert_blur_at(project, time).0
 }
 
 /// Toggles a track's mute flag.

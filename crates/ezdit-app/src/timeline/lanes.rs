@@ -8,17 +8,17 @@ use ezdit_editor::{
 };
 use ezdit_model::TrackKind;
 use rune::tok::TextStyle;
-use rune::{El, el, row, text};
+use rune::{El, col, el, row, text};
 
 use crate::app::App;
 use crate::icons;
 use crate::theme::{Palette, palette};
 use crate::ui::{self, Size};
 
+use super::state::LaneAddMenu;
 use super::{
-    SegmentRef, add_caption, add_keystroke, add_track, add_zoom, clip_view, crossfade_marks,
-    keystroke_title, lane, lane_action, lane_hint, paint, segment_view, tile_label, toggle_lock,
-    toggle_mute, zoom_ref, zoom_title,
+    SegmentRef, add_keystroke, add_track, clip_view, crossfade_marks, keystroke_title, lane,
+    lane_action, paint, segment_view, tile_label, toggle_lock, toggle_mute, zoom_ref, zoom_title,
 };
 
 /// The timeline toolbar.
@@ -181,8 +181,7 @@ pub(super) fn ruler(app: &App) -> El {
                 .px(8.0)
                 .items_center()
                 .fill(p.surface)
-                .border_sides([0.0, 1.0, 0.0, 0.0], p.line)
-                .child(tile_label("TIMELINE")),
+                .border_sides([0.0, 1.0, 0.0, 0.0], p.line),
         )
         .child(
             el().key("timeline/ruler-content")
@@ -225,12 +224,15 @@ pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
         .child(rune::icon(&icons::Sparkles, 12.0).color(p.muted))
         .child(tile_label("EFFECTS"))
         .child(el().grow(1.0))
-        .child(lane_action(
-            "Add zoom at playhead",
-            &icons::Plus,
-            "Add a zoom block at the playhead",
-            add_zoom,
-        ));
+        .child(
+            lane_action(
+                "Add effect at playhead",
+                &icons::Plus,
+                "Add a zoom or blur at the playhead",
+                |s: &mut App| s.timeline.toggle_add_menu(LaneAddMenu::Effects),
+            )
+            .key("timeline/lane/effects/add"),
+        );
     let mut blocks = Vec::new();
     if !layout.effects_collapsed {
         let range = app.timeline.visible_range();
@@ -265,9 +267,6 @@ pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
                     height,
                 ));
             }
-        }
-        if blocks.is_empty() {
-            blocks.push(lane_hint("Add a zoom with the + button", height));
         }
     }
     lane(
@@ -531,12 +530,15 @@ pub(super) fn captions_lane(app: &App, layout: &TrackLayout, scroll_top: f64) ->
         .child(rune::icon(&icons::Captions, 12.0).color(p.muted))
         .child(tile_label("CAPTIONS"))
         .child(el().grow(1.0))
-        .child(lane_action(
-            "Add caption at playhead",
-            &icons::Plus,
-            "Add a caption at the playhead",
-            add_caption,
-        ));
+        .child(
+            lane_action(
+                "Add caption options",
+                &icons::Plus,
+                "Add a caption or generate captions",
+                |s: &mut App| s.timeline.toggle_add_menu(LaneAddMenu::Captions),
+            )
+            .key("timeline/lane/captions/add"),
+        );
     let mut blocks = Vec::new();
     let range = app.timeline.visible_range();
     if !layout.captions_collapsed {
@@ -554,9 +556,6 @@ pub(super) fn captions_lane(app: &App, layout: &TrackLayout, scroll_top: f64) ->
                 p.success,
                 height,
             ));
-        }
-        if blocks.is_empty() {
-            blocks.push(lane_hint("Add a caption with the + button", height));
         }
     }
     lane(
@@ -615,6 +614,77 @@ pub(super) fn keys_lane(app: &App, top: f64, scroll_top: f64) -> El {
         height,
         label,
         blocks,
+    )
+}
+
+/// Anchored picker popover for the Effects and Captions `+` buttons.
+pub(super) fn add_menu_popover(app: &App) -> Option<El> {
+    let menu = app.timeline.add_menu?;
+    let (anchor, content) = match menu {
+        LaneAddMenu::Effects => (
+            "timeline/lane/effects/add",
+            col()
+                .gap(2.0)
+                .child(ui::menu_row(
+                    "timeline/add-menu/zoom".to_owned(),
+                    &icons::ZoomIn,
+                    "Add Zoom",
+                    "1.25×",
+                    "",
+                    false,
+                    |s: &mut App| {
+                        s.timeline.add_menu = None;
+                        super::add_zoom(s);
+                    },
+                ))
+                .child(ui::menu_row(
+                    "timeline/add-menu/blur".to_owned(),
+                    &icons::Eye,
+                    "Add Blur",
+                    "",
+                    "",
+                    false,
+                    |s: &mut App| {
+                        s.timeline.add_menu = None;
+                        super::add_blur(s);
+                    },
+                )),
+        ),
+        LaneAddMenu::Captions => (
+            "timeline/lane/captions/add",
+            col()
+                .gap(2.0)
+                .child(ui::menu_row(
+                    "timeline/add-menu/caption".to_owned(),
+                    &icons::Captions,
+                    "Add caption",
+                    "",
+                    "",
+                    false,
+                    |s: &mut App| {
+                        s.timeline.add_menu = None;
+                        super::add_caption(s);
+                    },
+                ))
+                .child(ui::menu_row(
+                    "timeline/add-menu/generate-captions".to_owned(),
+                    &icons::Sparkles,
+                    "Generate captions",
+                    "Whisper",
+                    "",
+                    false,
+                    |s: &mut App| {
+                        s.timeline.add_menu = None;
+                        s.open_captions_dialog();
+                    },
+                )),
+        ),
+    };
+    ui::popover(
+        anchor,
+        true,
+        |s: &mut App| s.timeline.add_menu = None,
+        content,
     )
 }
 

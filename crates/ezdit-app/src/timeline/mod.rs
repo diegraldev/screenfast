@@ -47,7 +47,7 @@ pub fn panel(app: &App) -> El {
         return rail(app);
     }
     let p = palette();
-    col()
+    let mut root = col()
         .key("timeline")
         .w_full()
         .h(app.timeline_h)
@@ -66,7 +66,11 @@ pub fn panel(app: &App) -> El {
         ))
         .child(lanes::toolbar(app))
         .child(lanes::ruler(app))
-        .child(body(app))
+        .child(body(app));
+    if let Some(popover) = lanes::add_menu_popover(app) {
+        root = root.child(popover);
+    }
+    root
 }
 
 fn rail(app: &App) -> El {
@@ -412,6 +416,7 @@ fn finish_gesture(app: &mut App, cancelled: bool) {
 
 pub(crate) fn select_clip(app: &mut App, clip_id: &ClipId) {
     app.timeline.select_clip(clip_id, &mut app.store);
+    app.inspector_ui.tab = crate::inspector::Tab::Clip;
     sync_inspector_selection(app);
 }
 
@@ -569,6 +574,7 @@ fn marquee_select(app: &mut App) {
         }
     }
     app.timeline.apply_marquee(ids, &mut app.store);
+    sync_inspector_selection(app);
 }
 
 fn clip_drag(
@@ -894,20 +900,38 @@ pub(crate) fn toggle_lock(app: &mut App, track_id: &TrackId) {
 
 pub(crate) fn add_zoom(app: &mut App) {
     let time = app.transport.time();
-    let next = edit::add_zoom_at(app.store.project(), time);
+    let (next, id) = edit::insert_zoom_at(app.store.project(), time);
     commit(app, "Add zoom", next);
+    app.timeline
+        .select_segment(&SegmentRef::Zoom(id), &mut app.store);
+    sync_inspector_selection(app);
+}
+
+pub(crate) fn add_blur(app: &mut App) {
+    let time = app.transport.time();
+    let (next, id) = edit::insert_blur_at(app.store.project(), time);
+    commit(app, "Add blur", next);
+    app.timeline
+        .select_segment(&SegmentRef::Blur(id), &mut app.store);
+    sync_inspector_selection(app);
 }
 
 pub(crate) fn add_caption(app: &mut App) {
     let time = app.transport.time();
-    let next = edit::add_caption_at(app.store.project(), time);
+    let (next, id) = edit::insert_caption_at(app.store.project(), time);
     commit(app, "Add caption", next);
+    app.timeline
+        .select_segment(&SegmentRef::Caption(id), &mut app.store);
+    sync_inspector_selection(app);
 }
 
 pub(crate) fn add_keystroke(app: &mut App) {
     let time = app.transport.time();
-    let next = edit::add_keystroke_at(app.store.project(), time);
+    let (next, id) = edit::insert_keystroke_at(app.store.project(), time);
     commit(app, "Add keystroke", next);
+    app.timeline
+        .select_segment(&SegmentRef::Keystroke(id), &mut app.store);
+    sync_inspector_selection(app);
 }
 
 pub(crate) fn add_track(app: &mut App, kind: TrackKind) {
@@ -1095,16 +1119,6 @@ pub(crate) fn segment_view(
                     segment_drag(s, d, &target_for_end, Some(Edge::End))
                 }),
         )
-}
-
-/// A muted lane hint used when a lane has no blocks.
-pub(crate) fn lane_hint(label: &'static str, height: f64) -> El {
-    let p = palette();
-    row()
-        .absolute(10.0, 0.0)
-        .h(height as f32)
-        .items_center()
-        .child(text(label).font(TextStyle::new(9.5, 440.0)).color(p.ghost))
 }
 
 /// A block's display title from a keystroke chip.
@@ -1982,5 +1996,188 @@ mod tests {
             Some(&keystroke_id)
         );
         assert!(rt.state.inspector_ui.selected_caption.is_none());
+    }
+
+    #[test]
+    fn effects_plus_menu_adds_gentle_zoom_and_blur_and_closes_outside() {
+        let mut rt = runtime(1440.0, 900.0);
+        tall_timeline(&mut rt);
+
+        // Open the Effects '+' menu and click outside to close it.
+        press(&mut rt, "timeline/lane/effects/add");
+        assert!(rt.presented("timeline/add-menu/zoom").is_some());
+        assert!(rt.presented("timeline/add-menu/blur").is_some());
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(0.05);
+        assert!(rt.state.timeline.add_menu.is_none());
+        assert!(rt.find("timeline/add-menu/zoom").is_none());
+
+        // Open again and pick "Add Zoom": 1.25x, 1s lead-in/tail, selected exclusively.
+        press(&mut rt, "timeline/lane/effects/add");
+        press(&mut rt, "timeline/add-menu/zoom");
+        assert!(rt.state.timeline.add_menu.is_none());
+        let zooms = rt
+            .state
+            .store
+            .project()
+            .zooms
+            .as_deref()
+            .expect("zoom added");
+        assert_eq!(zooms.len(), 1);
+        assert!((zooms[0].scale - 1.25).abs() < 1e-9);
+        assert_eq!(zooms[0].ramp_in, Some(1.0));
+        assert_eq!(zooms[0].ramp_out, Some(1.0));
+        assert_eq!(
+            rt.state.inspector_ui.selected_zoom.as_ref(),
+            Some(&zooms[0].id)
+        );
+        assert!(rt.state.inspector_ui.selected_blur.is_none());
+        assert!(rt.state.store.selected_clip().is_none());
+
+        // Open again and pick "Add Blur": selected in inspector and preview.
+        press(&mut rt, "timeline/lane/effects/add");
+        press(&mut rt, "timeline/add-menu/blur");
+        assert!(rt.state.timeline.add_menu.is_none());
+        let blurs = rt
+            .state
+            .store
+            .project()
+            .blurs
+            .as_deref()
+            .expect("blur added");
+        assert_eq!(blurs.len(), 1);
+        assert_eq!(
+            rt.state.inspector_ui.selected_blur.as_ref(),
+            Some(&blurs[0].id)
+        );
+        assert_eq!(rt.state.preview.selected_blur.as_ref(), Some(&blurs[0].id));
+        assert!(rt.state.inspector_ui.selected_zoom.is_none());
+        assert!(rt.state.store.selected_clip().is_none());
+    }
+
+    #[test]
+    fn captions_plus_menu_adds_caption_or_opens_whisper_dialog() {
+        let mut rt = runtime(1440.0, 900.0);
+        tall_timeline(&mut rt);
+
+        // Open Captions '+' menu and pick "Add caption".
+        press(&mut rt, "timeline/lane/captions/add");
+        assert!(rt.presented("timeline/add-menu/caption").is_some());
+        assert!(
+            rt.presented("timeline/add-menu/generate-captions")
+                .is_some()
+        );
+        press(&mut rt, "timeline/add-menu/caption");
+        assert!(rt.state.timeline.add_menu.is_none());
+        assert_eq!(rt.state.store.project().captions.len(), 1);
+        let caption_id = rt.state.store.project().captions[0].id.clone();
+        assert_eq!(
+            rt.state.inspector_ui.selected_caption.as_ref(),
+            Some(&caption_id)
+        );
+        assert!(rt.state.store.selected_clip().is_none());
+
+        // Open Captions '+' menu and pick "Generate captions" -> opens Whisper dialog.
+        press(&mut rt, "timeline/lane/captions/add");
+        press(&mut rt, "timeline/add-menu/generate-captions");
+        assert!(rt.state.timeline.add_menu.is_none());
+        assert!(rt.state.captions_state.open);
+    }
+
+    #[test]
+    fn empty_lanes_have_no_placeholder_hints() {
+        let mut rt = runtime(1440.0, 900.0);
+        rt.update(|s, _| {
+            let mut project = s.store.project().clone();
+            project.zooms = None;
+            project.blurs = None;
+            project.captions.clear();
+            s.store = ezdit_model::Store::new(project);
+        });
+        tall_timeline(&mut rt);
+
+        assert!(rt.presented("timeline/lane/effects").is_some());
+        assert!(rt.presented("timeline/lane/captions").is_some());
+        assert!(rt.find("timeline/lane/effects/blocks").is_some());
+        assert!(rt.find("timeline/lane/captions/blocks").is_some());
+    }
+
+    #[test]
+    fn clicking_timeline_elements_sets_exclusive_contextual_selection() {
+        let mut rt = runtime(1440.0, 900.0);
+        tall_timeline(&mut rt);
+        rt.update(|s, _| {
+            let mut project = edit::add_zoom_at(s.store.project(), 0.5);
+            project = edit::add_blur_at(&project, 3.5);
+            project = edit::add_caption_at(&project, 1.0);
+            project = edit::add_keystroke_at(&project, 3.0);
+            s.store = ezdit_model::Store::new(project);
+        });
+        rt.frame(0.05);
+
+        let zoom_id = rt.state.store.project().zooms.as_deref().unwrap()[0]
+            .id
+            .clone();
+        let blur_id = rt.state.store.project().blurs.as_deref().unwrap()[0]
+            .id
+            .clone();
+        let caption_id = rt.state.store.project().captions[0].id.clone();
+        let keystroke_id = rt.state.store.project().keystrokes.as_deref().unwrap()[0]
+            .id
+            .clone();
+        let clip_id = rt.state.store.project().clips().next().unwrap().id.clone();
+
+        // Zoom selected exclusively.
+        click(&mut rt, &format!("timeline/segment/zoom/{zoom_id}"));
+        assert_eq!(rt.state.inspector_ui.selected_zoom.as_ref(), Some(&zoom_id));
+        assert!(rt.state.inspector_ui.selected_blur.is_none());
+        assert!(rt.state.inspector_ui.selected_caption.is_none());
+        assert!(rt.state.inspector_ui.selected_keystroke.is_none());
+        assert!(rt.state.store.selected_clip().is_none());
+
+        // Blur selected exclusively.
+        click(&mut rt, &format!("timeline/segment/blur/{blur_id}"));
+        assert_eq!(rt.state.inspector_ui.selected_blur.as_ref(), Some(&blur_id));
+        assert_eq!(rt.state.preview.selected_blur.as_ref(), Some(&blur_id));
+        assert!(rt.state.inspector_ui.selected_zoom.is_none());
+        assert!(rt.state.inspector_ui.selected_caption.is_none());
+        assert!(rt.state.inspector_ui.selected_keystroke.is_none());
+        assert!(rt.state.store.selected_clip().is_none());
+
+        // Caption selected exclusively.
+        click(&mut rt, &format!("timeline/segment/caption/{caption_id}"));
+        assert_eq!(
+            rt.state.inspector_ui.selected_caption.as_ref(),
+            Some(&caption_id)
+        );
+        assert!(rt.state.inspector_ui.selected_zoom.is_none());
+        assert!(rt.state.inspector_ui.selected_blur.is_none());
+        assert!(rt.state.preview.selected_blur.is_none());
+        assert!(rt.state.inspector_ui.selected_keystroke.is_none());
+        assert!(rt.state.store.selected_clip().is_none());
+
+        // Keystroke selected exclusively.
+        click(
+            &mut rt,
+            &format!("timeline/segment/keystroke/{keystroke_id}"),
+        );
+        assert_eq!(
+            rt.state.inspector_ui.selected_keystroke.as_ref(),
+            Some(&keystroke_id)
+        );
+        assert!(rt.state.inspector_ui.selected_zoom.is_none());
+        assert!(rt.state.inspector_ui.selected_blur.is_none());
+        assert!(rt.state.inspector_ui.selected_caption.is_none());
+        assert!(rt.state.store.selected_clip().is_none());
+
+        // Clip selected exclusively.
+        click(&mut rt, &format!("timeline/clip/{clip_id}"));
+        assert_eq!(rt.state.store.selected_clip(), Some(&clip_id));
+        assert!(rt.state.inspector_ui.selected_zoom.is_none());
+        assert!(rt.state.inspector_ui.selected_blur.is_none());
+        assert!(rt.state.preview.selected_blur.is_none());
+        assert!(rt.state.inspector_ui.selected_caption.is_none());
+        assert!(rt.state.inspector_ui.selected_keystroke.is_none());
     }
 }
