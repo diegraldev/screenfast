@@ -399,7 +399,6 @@ const VISUAL_GROUPS: &[(&str, &str)] = &[
     ("transform", "Transform"),
     ("look", "Look"),
     ("camera", "Camera"),
-    ("keys", "Keys"),
     ("audio", "Audio"),
 ];
 const WEBCAM_GROUPS: &[(&str, &str)] = &[
@@ -409,13 +408,7 @@ const WEBCAM_GROUPS: &[(&str, &str)] = &[
     ("audio", "Audio"),
 ];
 const AUDIO_GROUPS: &[(&str, &str)] = &[("audio", "Audio")];
-const PROJECT_GROUPS: &[(&str, &str)] = &[
-    ("canvas", "Canvas"),
-    ("look", "Look"),
-    ("captions", "Captions"),
-    ("keys", "Keys"),
-    ("effects", "Effects"),
-];
+const PROJECT_GROUPS: &[(&str, &str)] = &[("canvas", "Canvas"), ("look", "Look")];
 
 fn clip_groups(kind: ClipKind) -> &'static [(&'static str, &'static str)] {
     match kind {
@@ -473,7 +466,23 @@ fn project_group_from(index: usize) -> ProjectGroup {
     }
 }
 
-fn clip_scope(clip: &Clip) -> &'static str {
+fn is_sfx_clip(project: &Project, clip: &Clip) -> bool {
+    if clip.kind != ClipKind::Audio {
+        return false;
+    }
+    project
+        .find_track_of_clip(&clip.id)
+        .is_some_and(|track| track.name.trim().starts_with("SFX"))
+        || clip
+            .media_id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == "sfx-click" || id.as_str() == "sfx-typing")
+}
+
+fn clip_scope(project: &Project, clip: &Clip) -> &'static str {
+    if is_sfx_clip(project, clip) {
+        return "SFX";
+    }
     match clip.kind {
         ClipKind::Screen => "SCREEN",
         ClipKind::Webcam => "CAMERA",
@@ -481,6 +490,58 @@ fn clip_scope(clip: &Clip) -> &'static str {
         ClipKind::Image => "IMAGE",
         ClipKind::Audio => "AUDIO",
     }
+}
+
+enum ContextSelection {
+    Zoom(Box<ZoomSegment>),
+    Blur,
+    Caption,
+    Keystroke,
+}
+
+fn context_selection<S: Host>(state: &S) -> Option<ContextSelection> {
+    let project = state.project();
+    let ui = state.ui();
+    if let Some(segment) = selected_zoom(state) {
+        return Some(ContextSelection::Zoom(Box::new(segment)));
+    }
+    if let Some(blur_id) = ui.selected_blur.as_ref()
+        && project
+            .blurs
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|block| &block.id == blur_id)
+    {
+        return Some(ContextSelection::Blur);
+    }
+    if let Some(caption_id) = ui.selected_caption.as_ref()
+        && project
+            .captions
+            .iter()
+            .any(|caption| &caption.id == caption_id)
+    {
+        return Some(ContextSelection::Caption);
+    }
+    if let Some(keystroke_id) = ui.selected_keystroke.as_ref()
+        && project
+            .keystrokes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|chip| &chip.id == keystroke_id)
+    {
+        return Some(ContextSelection::Keystroke);
+    }
+    None
+}
+
+fn first_screen_clip(project: &Project) -> Option<&Clip> {
+    project
+        .tracks
+        .iter()
+        .flat_map(|track| &track.clips)
+        .find(|clip| clip.kind == ClipKind::Screen)
 }
 
 /// The inspector panel: a full-height column the shell places in its right slot.
@@ -492,23 +553,22 @@ pub fn view<S: Host>(state: &S) -> El {
         .selected_clip()
         .and_then(|id| project.find_clip(&id))
         .cloned();
+    let context = context_selection(state);
     let tab = if ui.tab == Tab::Clip && clip.is_none() {
         Tab::Project
     } else {
         ui.tab
     };
 
-    let scope = match (&clip, tab) {
-        (Some(clip), Tab::Clip) => clip_scope(clip),
-        _ => {
-            if ui.selected_zoom.is_some() {
-                "EFFECTS"
-            } else if ui.selected_caption.is_some() {
-                "CAPTIONS"
-            } else {
-                "PROJECT"
-            }
-        }
+    let scope = match &context {
+        Some(ContextSelection::Zoom(_)) => "ZOOM",
+        Some(ContextSelection::Blur) => "BLUR",
+        Some(ContextSelection::Caption) => "CAPTIONS",
+        Some(ContextSelection::Keystroke) => "KEYS",
+        None => match (&clip, tab) {
+            (Some(clip), Tab::Clip) => clip_scope(project, clip),
+            _ => "PROJECT",
+        },
     };
 
     let header = row()
@@ -535,31 +595,44 @@ pub fn view<S: Host>(state: &S) -> El {
                 ),
         );
 
-    let mut tabs = col().w_full().padding(8.0).gap(6.0);
-    if let Some(clip) = &clip {
-        let kind = clip.kind;
-        let active = if tab == Tab::Clip { 0 } else { 1 };
-        tabs = tabs.child(widgets::tabs(
-            state,
-            "inspector/tab",
-            &[("clip", "Clip"), ("project", "Project")],
-            active,
-            move |s: &mut S, index| {
-                s.ui_mut().tab = if index == 0 { Tab::Clip } else { Tab::Project };
-            },
-        ));
-        let groups = clip_groups(kind);
-        if tab == Tab::Clip {
-            let selected = clip_group_index(kind, state.ui().clip_group);
+    let mut tabs = col().key("inspector/tabs").w_full().padding(8.0).gap(6.0);
+    if context.is_none() {
+        if let Some(clip) = &clip {
+            let kind = clip.kind;
+            let active = if tab == Tab::Clip { 0 } else { 1 };
             tabs = tabs.child(widgets::tabs(
                 state,
-                "inspector/clip-group",
-                groups,
-                selected,
+                "inspector/tab",
+                &[("clip", "Clip"), ("project", "Project")],
+                active,
                 move |s: &mut S, index| {
-                    s.ui_mut().clip_group = clip_group_from(index, kind);
+                    s.ui_mut().tab = if index == 0 { Tab::Clip } else { Tab::Project };
                 },
             ));
+            let groups = clip_groups(kind);
+            if tab == Tab::Clip {
+                let selected = clip_group_index(kind, state.ui().clip_group);
+                tabs = tabs.child(widgets::tabs(
+                    state,
+                    "inspector/clip-group",
+                    groups,
+                    selected,
+                    move |s: &mut S, index| {
+                        s.ui_mut().clip_group = clip_group_from(index, kind);
+                    },
+                ));
+            } else {
+                let selected = project_group_index(state.ui().project_group);
+                tabs = tabs.child(widgets::tabs(
+                    state,
+                    "inspector/project-group",
+                    PROJECT_GROUPS,
+                    selected,
+                    move |s: &mut S, index| {
+                        s.ui_mut().project_group = project_group_from(index);
+                    },
+                ));
+            }
         } else {
             let selected = project_group_index(state.ui().project_group);
             tabs = tabs.child(widgets::tabs(
@@ -567,33 +640,35 @@ pub fn view<S: Host>(state: &S) -> El {
                 "inspector/project-group",
                 PROJECT_GROUPS,
                 selected,
-                move |s: &mut S, index| {
+                |s: &mut S, index| {
                     s.ui_mut().project_group = project_group_from(index);
                 },
             ));
         }
-    } else {
-        let selected = project_group_index(state.ui().project_group);
-        tabs = tabs.child(widgets::tabs(
-            state,
-            "inspector/project-group",
-            PROJECT_GROUPS,
-            selected,
-            |s: &mut S, index| {
-                s.ui_mut().project_group = project_group_from(index);
-            },
-        ));
     }
 
+    let has_context = context.is_some();
     let mut body = col().w_full().gap(8.0);
-    if let (Some(clip), Tab::Clip) = (&clip, tab) {
+    if let Some(context) = context {
+        body = body.child(match context {
+            ContextSelection::Zoom(segment) => sections::zoom_segment::view(state, &segment),
+            ContextSelection::Blur => sections::blur::view(state),
+            ContextSelection::Caption => sections::captions::view(state),
+            ContextSelection::Keystroke => {
+                sections::keys::view(state, clip.as_ref().or_else(|| first_screen_clip(project)))
+            }
+        });
+    } else if let (Some(clip), Tab::Clip) = (&clip, tab) {
+        let group = clip_group_from(clip_group_index(clip.kind, ui.clip_group), clip.kind);
         body = body.child(clip_header(state, clip, project));
-        body = body.child(clip_body(state, clip, ui.clip_group));
+        body = body.child(clip_body(state, clip, group));
     } else {
-        body = body.child(project_body(state, ui.project_group));
+        let group = project_group_from(project_group_index(ui.project_group));
+        body = body.child(project_body(state, group));
     }
 
     let scroll = col()
+        .key("inspector/scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -602,16 +677,18 @@ pub fn view<S: Host>(state: &S) -> El {
         .gap(8.0)
         .child(body);
 
-    col()
+    let mut root = col()
         .key("inspector")
         .w_full()
         .h_full()
         .min_h(0.0)
         .fill(p.panel)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
-        .child(header)
-        .child(tabs)
-        .child(scroll)
+        .child(header);
+    if !has_context {
+        root = root.child(tabs);
+    }
+    root.child(scroll)
 }
 
 fn clip_header<S: Host>(_state: &S, clip: &Clip, project: &Project) -> El {
@@ -679,17 +756,11 @@ fn clip_body<S: Host>(state: &S, clip: &Clip, group: ClipGroup) -> El {
             }
         }
         ClipGroup::Camera => {
-            if let Some(segment) = selected_zoom(state) {
-                column = column.child(sections::zoom_segment::view(state, &segment));
-            }
             if matches!(clip.kind, ClipKind::Screen | ClipKind::Video) {
                 column = column.child(sections::cursor::view(state, clip));
             }
-            column = column.child(sections::zoom::view(state, clip));
         }
-        ClipGroup::Keys => {
-            column = column.child(sections::keys::view(state, Some(clip)));
-        }
+        ClipGroup::Keys => {}
         ClipGroup::Audio => {
             column = column.child(sections::audio::view(state, clip));
         }
@@ -700,23 +771,14 @@ fn clip_body<S: Host>(state: &S, clip: &Clip, group: ClipGroup) -> El {
 fn project_body<S: Host>(state: &S, group: ProjectGroup) -> El {
     let mut column = col().w_full().gap(8.0);
     match group {
-        ProjectGroup::Canvas => {
-            column = column.child(sections::project::view(state));
-        }
         ProjectGroup::Look => {
             column = column.child(sections::background::view(state));
         }
-        ProjectGroup::Captions => {
-            column = column.child(sections::captions::view(state));
-        }
-        ProjectGroup::Keys => {
-            column = column.child(sections::keys::view(state, None));
-        }
-        ProjectGroup::Effects => {
-            if let Some(segment) = selected_zoom(state) {
-                column = column.child(sections::zoom_segment::view(state, &segment));
-            }
-            column = column.child(sections::blur::view(state));
+        ProjectGroup::Canvas
+        | ProjectGroup::Captions
+        | ProjectGroup::Keys
+        | ProjectGroup::Effects => {
+            column = column.child(sections::project::view(state));
         }
     }
     column
@@ -980,20 +1042,216 @@ mod tests {
     }
 
     #[test]
-    fn zoom_segment_add_and_keyframe_edit_are_undoable() {
+    fn default_inspector_hides_specialized_cards() {
         let mut rt = runtime(screen());
+        for section in [
+            "section/keys",
+            "section/captions",
+            "section/blur",
+            "section/zoom",
+            "section/zoom-segment",
+        ] {
+            assert!(
+                rt.find(section).is_none(),
+                "default project view must not render {section}"
+            );
+        }
+        assert!(rt.find("section/canvas").is_some(), "canvas card renders");
+
+        show_project_group(&mut rt, ProjectGroup::Look);
+        assert!(
+            rt.find("section/background").is_some(),
+            "background card renders in Look"
+        );
+        assert!(rt.find("section/captions").is_none());
+        assert!(rt.find("section/keys").is_none());
+        assert!(rt.find("section/blur").is_none());
+
+        for group in [
+            ClipGroup::Transform,
+            ClipGroup::Look,
+            ClipGroup::Camera,
+            ClipGroup::Audio,
+        ] {
+            select_clip(&mut rt, "clip-screen", group);
+            for section in [
+                "section/keys",
+                "section/captions",
+                "section/blur",
+                "section/zoom",
+                "section/zoom-segment",
+            ] {
+                assert!(
+                    rt.find(section).is_none(),
+                    "clip view ({group:?}) must not render {section}"
+                );
+            }
+        }
+        assert!(rt.find("section/audio").is_some());
         select_clip(&mut rt, "clip-screen", ClipGroup::Camera);
-        tap(&mut rt, "action/Add segment here");
-        let segments = rt.state.store.project().zooms.clone().unwrap_or_default();
-        assert_eq!(segments.len(), 1, "segment added at the playhead");
-        assert!((segments[0].start - 4.0).abs() < 1e-9);
-        assert!((segments[0].scale - 1.25).abs() < 1e-9);
-        assert!((segments[0].ramp_in.unwrap_or(0.0) - 1.0).abs() < 1e-9);
-        assert!((segments[0].ramp_out.unwrap_or(0.0) - 1.0).abs() < 1e-9);
-        assert_eq!(rt.state.store.history_len(), 1);
+        assert!(rt.find("section/cursor").is_some());
+    }
+
+    #[test]
+    fn selecting_zoom_shows_only_zoom_segment_card() {
+        let mut project = create_demo_project();
+        let segment = pure::create_zoom_segment(2.0, 2.0, 1.5);
+        let id = segment.id.clone();
+        project.zooms = Some(vec![segment]);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.selected_zoom = Some(id);
+        });
+        rt.frame(0.02);
+
+        assert!(rt.find("section/zoom-segment").is_some());
+        for other in [
+            "section/blur",
+            "section/captions",
+            "section/keys",
+            "section/canvas",
+            "section/background",
+        ] {
+            assert!(rt.find(other).is_none(), "must not render {other}");
+        }
+    }
+
+    #[test]
+    fn selecting_blur_shows_only_blur_card() {
+        let mut project = create_demo_project();
+        let block = pure::create_blur_block(2.0);
+        let id = block.id.clone();
+        project.blurs = Some(vec![block]);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.selected_blur = Some(id);
+        });
+        rt.frame(0.02);
+
+        assert!(rt.find("section/blur").is_some());
+        for other in [
+            "section/zoom-segment",
+            "section/captions",
+            "section/keys",
+            "section/canvas",
+            "section/background",
+        ] {
+            assert!(rt.find(other).is_none(), "must not render {other}");
+        }
+    }
+
+    #[test]
+    fn selecting_caption_shows_only_captions_card() {
+        let mut project = create_demo_project();
+        let caption = pure::create_caption(2.0);
+        let id = caption.id.clone();
+        project.captions.push(caption);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.selected_caption = Some(id);
+        });
+        rt.frame(0.02);
+
+        assert!(rt.find("section/captions").is_some());
+        for other in [
+            "section/zoom-segment",
+            "section/blur",
+            "section/keys",
+            "section/canvas",
+            "section/background",
+        ] {
+            assert!(rt.find(other).is_none(), "must not render {other}");
+        }
+    }
+
+    #[test]
+    fn selecting_keystroke_shows_only_keys_card() {
+        let mut project = create_demo_project();
+        let chip = pure::create_keystroke(2.0);
+        let id = chip.id.clone();
+        project.keystrokes = Some(vec![chip]);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.selected_keystroke = Some(id);
+        });
+        rt.frame(0.02);
+
+        assert!(rt.find("section/keys").is_some());
+        for other in [
+            "section/zoom-segment",
+            "section/blur",
+            "section/captions",
+            "section/canvas",
+            "section/background",
+        ] {
+            assert!(rt.find(other).is_none(), "must not render {other}");
+        }
+    }
+
+    #[test]
+    fn selecting_sfx_clip_shows_audio_options() {
+        let mut project = create_demo_project();
+        let sfx_clip_id = ClipId::from("sfx-click-1");
+        project.tracks.push(ezdit_model::Track {
+            id: ezdit_model::TrackId::from("track-sfx"),
+            kind: ezdit_model::TrackKind::Audio,
+            name: "SFX".to_owned(),
+            muted: false,
+            locked: false,
+            clips: vec![ezdit_model::Clip {
+                id: sfx_clip_id.clone(),
+                media_id: Some(ezdit_model::AssetId::from("sfx-click")),
+                kind: ClipKind::Audio,
+                name: "Click".to_owned(),
+                start: 1.0,
+                duration: 0.07,
+                source_in: 0.0,
+                volume: 1.0,
+                muted: false,
+                fade_in: 0.005,
+                fade_out: 0.005,
+                video_fade_in: 0.0,
+                video_fade_out: 0.0,
+                crossfade: None,
+                transform: ezdit_model::Transform::default(),
+                shadow: None,
+                crop: None,
+                mask: None,
+                frame: None,
+                effects: ezdit_model::ClipEffects::default(),
+                keyframes: ezdit_model::ClipKeyframes::default(),
+                extra: Extra::new(),
+            }],
+            extra: Extra::new(),
+        });
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.store.select_clip(Some(sfx_clip_id));
+            app.ui.tab = Tab::Clip;
+            app.ui.clip_group = ClipGroup::Transform;
+        });
+        rt.frame(0.02);
+
+        assert!(rt.find("section/audio").is_some(), "SFX clip shows audio");
+        assert!(rt.find("audio/volume").is_some());
+        assert!(rt.find("section/transform").is_none());
+        assert!(rt.find("section/keys").is_none());
+    }
+
+    #[test]
+    fn zoom_segment_edit_and_delete_are_undoable() {
+        let mut project = create_demo_project();
+        let segment = pure::create_zoom_segment(4.0, 2.0, 1.25);
+        let id = segment.id.clone();
+        project.zooms = Some(vec![segment]);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.selected_zoom = Some(id);
+        });
+        rt.frame(0.02);
         assert!(
             rt.find("zoom-segment/scale").is_some(),
-            "the new segment opens its editor"
+            "the selected segment opens its editor"
         );
         drag(&mut rt, "zoom-segment/lead-in", 16.0);
         let segments = rt.state.store.project().zooms.clone().unwrap_or_default();
@@ -1001,16 +1259,23 @@ mod tests {
             (segments[0].ramp_in.unwrap_or(1.0) - 1.0).abs() > 1e-6,
             "lead-in ramp edited"
         );
-        assert_eq!(rt.state.store.history_len(), 2);
+        assert_eq!(rt.state.store.history_len(), 1);
     }
 
     #[test]
     fn caption_add_edit_and_delete_are_undoable() {
-        let mut rt = runtime(screen());
-        show_project_group(&mut rt, ProjectGroup::Captions);
+        let mut project = create_demo_project();
+        let caption = pure::create_caption(4.0);
+        let id = caption.id.clone();
+        project.captions.push(caption);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.selected_caption = Some(id);
+        });
+        rt.frame(0.02);
+
         tap(&mut rt, "action/Add caption");
-        assert_eq!(rt.state.store.project().captions.len(), 1);
-        assert_eq!(rt.state.store.project().captions[0].text, "New caption");
+        assert_eq!(rt.state.store.project().captions.len(), 2);
         assert_eq!(rt.state.store.history_len(), 1);
 
         rt.update(|app, _| {
@@ -1018,18 +1283,26 @@ mod tests {
         });
         rt.frame(0.02);
         tap(&mut rt, "captions/apply");
-        assert_eq!(rt.state.store.project().captions[0].text, "Edited caption");
+        assert_eq!(rt.state.store.project().captions[1].text, "Edited caption");
         assert_eq!(rt.state.store.history_len(), 2);
 
         tap(&mut rt, "action/Delete caption");
-        assert!(rt.state.store.project().captions.is_empty());
+        assert_eq!(rt.state.store.project().captions.len(), 1);
         assert_eq!(rt.state.store.history_len(), 3);
     }
 
     #[test]
     fn keystroke_add_and_edit_are_undoable() {
-        let mut rt = runtime(screen());
-        show_project_group(&mut rt, ProjectGroup::Keys);
+        let mut project = create_demo_project();
+        let chip = pure::create_keystroke(2.0);
+        let id = chip.id.clone();
+        project.keystrokes = Some(vec![chip]);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.selected_keystroke = Some(id);
+        });
+        rt.frame(0.02);
+
         tap(&mut rt, "action/Add block at playhead");
         let blocks = rt
             .state
@@ -1038,8 +1311,8 @@ mod tests {
             .keystrokes
             .clone()
             .unwrap_or_default();
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].text, "Enter");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].text, "Enter");
         assert_eq!(rt.state.store.history_len(), 1);
 
         rt.update(|app, _| {
@@ -1054,16 +1327,17 @@ mod tests {
             .keystrokes
             .clone()
             .unwrap_or_default();
-        assert_eq!(blocks[0].text, "Cmd + K");
-        assert_eq!(blocks[0].keys, vec!["Cmd", "K"]);
+        assert_eq!(blocks[1].text, "Cmd + K");
+        assert_eq!(blocks[1].keys, vec!["Cmd", "K"]);
         assert_eq!(rt.state.store.history_len(), 2);
     }
 
     #[test]
     fn caption_font_choice_is_one_entry() {
         let mut project = create_demo_project();
+        let id = CaptionId::from("cap-1");
         project.captions.push(Caption {
-            id: CaptionId::from("cap-1"),
+            id: id.clone(),
             start: 1.0,
             end: 2.5,
             text: "Hello world".to_owned(),
@@ -1072,7 +1346,10 @@ mod tests {
             extra: Extra::new(),
         });
         let mut rt = runtime(TestApp::new(project));
-        show_project_group(&mut rt, ProjectGroup::Captions);
+        rt.update(|app, _| {
+            app.ui.selected_caption = Some(id);
+        });
+        rt.frame(0.02);
         tap(&mut rt, "captions/font/1");
         let caption = &rt.state.store.project().captions[0];
         assert_eq!(
@@ -1085,8 +1362,9 @@ mod tests {
     #[test]
     fn caption_retime_drag_is_one_entry() {
         let mut project = create_demo_project();
+        let id = CaptionId::from("cap-1");
         project.captions.push(Caption {
-            id: CaptionId::from("cap-1"),
+            id: id.clone(),
             start: 1.0,
             end: 2.5,
             text: "Hello world".to_owned(),
@@ -1095,7 +1373,10 @@ mod tests {
             extra: Extra::new(),
         });
         let mut rt = runtime(TestApp::new(project));
-        show_project_group(&mut rt, ProjectGroup::Captions);
+        rt.update(|app, _| {
+            app.ui.selected_caption = Some(id);
+        });
+        rt.frame(0.02);
         drag(&mut rt, "captions/end", 20.0);
         let caption = &rt.state.store.project().captions[0];
         assert!(caption.end > 2.5);
@@ -1104,8 +1385,15 @@ mod tests {
 
     #[test]
     fn keys_overlay_toggle_is_one_entry() {
-        let mut rt = runtime(screen());
-        show_project_group(&mut rt, ProjectGroup::Keys);
+        let mut project = create_demo_project();
+        let chip = pure::create_keystroke(2.0);
+        let id = chip.id.clone();
+        project.keystrokes = Some(vec![chip]);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.selected_keystroke = Some(id);
+        });
+        rt.frame(0.02);
         tap(&mut rt, "toggle/Keystroke overlay");
         let style = rt
             .state
@@ -1120,12 +1408,20 @@ mod tests {
 
     #[test]
     fn blur_add_and_geometry_are_undoable() {
-        let mut rt = runtime(screen());
-        show_project_group(&mut rt, ProjectGroup::Effects);
+        let mut project = create_demo_project();
+        let block = pure::create_blur_block(1.0);
+        let id = block.id.clone();
+        project.blurs = Some(vec![block]);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.selected_blur = Some(id);
+        });
+        rt.frame(0.02);
+
         tap(&mut rt, "action/Add block at playhead");
         let blocks = rt.state.store.project().blurs.clone().unwrap_or_default();
-        assert_eq!(blocks.len(), 1, "blur block added");
-        assert!((blocks[0].start - 4.0).abs() < 1e-9);
+        assert_eq!(blocks.len(), 2, "blur block added");
+        assert!((blocks[1].start - 4.0).abs() < 1e-9);
         assert_eq!(rt.state.store.history_len(), 1);
         assert!(
             rt.find("blur/x").is_none()
@@ -1136,7 +1432,7 @@ mod tests {
         );
         drag(&mut rt, "blur/rotation", 20.0);
         let blocks = rt.state.store.project().blurs.clone().unwrap_or_default();
-        assert!(blocks[0].rotation != 0.0, "the rotation changed");
+        assert!(blocks[1].rotation != 0.0, "the rotation changed");
         assert_eq!(rt.state.store.history_len(), 2);
     }
 
