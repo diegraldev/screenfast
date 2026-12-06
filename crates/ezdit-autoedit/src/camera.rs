@@ -302,7 +302,7 @@ mod tests {
         let plan = crate::plan_auto_zoom(&track, &crate::AutoZoomOptions::default());
         let mut state = CameraState::default();
         camera_at(&plan, 2.0, &mut state);
-        assert!((state.scale - 1.8).abs() < 1e-6);
+        assert!((state.scale - 1.38).abs() < 1e-6);
     }
 
     #[test]

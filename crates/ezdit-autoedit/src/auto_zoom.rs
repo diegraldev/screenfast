@@ -18,7 +18,7 @@ use crate::types::{clamp, clamp01};
 /// Options for auto-zoom planning.
 ///
 /// Defaults mirror the reference implementation: 3 s click clusters, 12% breathing room,
-/// 1.25×/1.5×/1.8× zoom depths, 1 s lead-in and tail.
+/// 1.15×/1.25×/1.38× zoom depths, 1 s lead-in and tail.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AutoZoomOptions {
@@ -63,9 +63,9 @@ impl Default for AutoZoomOptions {
         Self {
             cluster_gap: 3.0,
             margin: 0.12,
-            min_scale: 1.25,
-            mid_scale: 1.5,
-            max_scale: 1.8,
+            min_scale: 1.15,
+            mid_scale: 1.25,
+            max_scale: 1.38,
             lead_in: 1.0,
             tail: 1.0,
             min_hold: 0.0,
@@ -774,7 +774,7 @@ mod tests {
         let segment = &plan.segments[0];
         assert_eq!(segment.start, 1.0);
         assert_eq!(segment.end, 3.0);
-        assert_eq!(segment.scale, 1.8);
+        assert_eq!(segment.scale, 1.38);
         assert_eq!(plan.keyframes.len(), 421);
     }
 
@@ -858,7 +858,13 @@ mod tests {
         let fixture = cases("autoedit-autoZoom");
         let track = click_track();
 
-        let plan = plan_auto_zoom(&track, &AutoZoomOptions::default());
+        let reference_options = AutoZoomOptions {
+            min_scale: 1.25,
+            mid_scale: 1.5,
+            max_scale: 1.8,
+            ..AutoZoomOptions::default()
+        };
+        let plan = plan_auto_zoom(&track, &reference_options);
         assert_case(
             &plan_summary(&plan, true),
             &case(&fixture, "planAutoZoom")["output"],
@@ -871,7 +877,7 @@ mod tests {
             &AutoZoomOptions {
                 lead_in: 0.5,
                 tail: 2.0,
-                ..AutoZoomOptions::default()
+                ..reference_options.clone()
             },
         );
         let mut far_events = click(2.0, 0.3, 0.4);
@@ -880,13 +886,10 @@ mod tests {
             &telemetry(far_events),
             &AutoZoomOptions {
                 end_time: Some(20.0),
-                ..AutoZoomOptions::default()
+                ..reference_options.clone()
             },
         );
-        let empty = plan_auto_zoom(
-            &telemetry(Vec::<TelemetryEvent>::new()),
-            &AutoZoomOptions::default(),
-        );
+        let empty = plan_auto_zoom(&telemetry(Vec::<TelemetryEvent>::new()), &reference_options);
         assert_case(
             &json!({
                 "customSegments": value_of(&custom.segments),

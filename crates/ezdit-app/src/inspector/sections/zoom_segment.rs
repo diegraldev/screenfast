@@ -131,6 +131,39 @@ pub fn view<S: Host>(state: &S, segment: &ZoomSegment) -> El {
         },
     );
 
+    let lead_in_id = id.clone();
+    let lead_in = widgets::scrub(
+        state,
+        "zoom-segment/lead-in",
+        "Lead-in",
+        segment.ramp_in.unwrap_or(pure::ZOOM_DEFAULT_LEAD_IN),
+        0.0,
+        3.0,
+        0.05,
+        "s",
+        move |s, value| {
+            update(s, &lead_in_id, "Zoom lead-in", |segment| {
+                segment.ramp_in = Some(value);
+            });
+        },
+    );
+    let tail_id = id.clone();
+    let tail = widgets::scrub(
+        state,
+        "zoom-segment/tail",
+        "Tail",
+        segment.ramp_out.unwrap_or(pure::ZOOM_DEFAULT_TAIL),
+        0.0,
+        3.0,
+        0.05,
+        "s",
+        move |s, value| {
+            update(s, &tail_id, "Zoom tail", |segment| {
+                segment.ramp_out = Some(value);
+            });
+        },
+    );
+
     let spot_id = id.clone();
     let spot_toggle = crate::ui::toggle("Spotlight", spotlight.enabled, move |s: &mut S, on| {
         update(s, &spot_id, "Spotlight", |segment| {
@@ -245,6 +278,7 @@ pub fn view<S: Host>(state: &S, segment: &ZoomSegment) -> El {
                 })
                 .child(crate::ui::section_label("EASE"))
                 .child(ease_tabs)
+                .child(widgets::pair(lead_in, tail))
                 .child(crate::ui::hairline())
                 .child(spot_toggle)
                 .child(dim)
