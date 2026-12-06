@@ -167,6 +167,10 @@ pub struct App {
     pub hud_bridge: Option<Arc<Mutex<recorder::hud::HudBridge>>>,
     /// HUD button presses waiting for `poll` to apply.
     hud_messages: Option<Receiver<recorder::HudMsg>>,
+    /// Shared with the floating centered countdown overlay window.
+    pub countdown_bridge: Option<Arc<Mutex<recorder::hud::CountdownBridge>>>,
+    /// Countdown overlay messages waiting for `poll` to apply.
+    countdown_messages: Option<Receiver<recorder::hud::CountdownMsg>>,
     /// Wakes this window when a recorder worker event or HUD press arrives.
     app_wake: Option<Waker>,
     /// Permission onboarding cards for the recorder setup.
@@ -290,6 +294,8 @@ impl App {
             recorder,
             hud_bridge: None,
             hud_messages: None,
+            countdown_bridge: None,
+            countdown_messages: None,
             app_wake: None,
             onboarding,
             recorder_setup_open: false,
@@ -1379,9 +1385,21 @@ impl App {
         }
     }
 
-    /// Applies HUD button presses and publishes the current HUD state to its window.
+    /// Applies HUD and countdown overlay button presses and publishes current states to both
+    /// native overlay windows.
     fn sync_hud(&mut self) -> bool {
         let mut changed = false;
+        if let Some(receiver) = self.countdown_messages.take() {
+            while let Ok(msg) = receiver.try_recv() {
+                match msg {
+                    recorder::hud::CountdownMsg::Cancel => {
+                        self.handle_recorder_msg(recorder::Msg::Cancel);
+                    }
+                }
+                changed = true;
+            }
+            self.countdown_messages = Some(receiver);
+        }
         if let Some(receiver) = self.hud_messages.take() {
             while let Ok(msg) = receiver.try_recv() {
                 on_hud_msg(self, msg);
@@ -1389,6 +1407,35 @@ impl App {
             }
             self.hud_messages = Some(receiver);
         }
+
+        let countdown_state = recorder::hud::CountdownState {
+            phase: self.recorder.phase,
+            countdown: self.recorder.countdown,
+        };
+        let countdown_active = self.recorder.phase == ezdit_capture::RecorderPhase::Countdown;
+        if let Some(bridge) = self.countdown_bridge.as_ref()
+            && let Ok(mut bridge) = bridge.lock()
+        {
+            let became_active = countdown_active && !bridge.active;
+            let became_idle = !countdown_active && bridge.active;
+            let state_changed = bridge.state != countdown_state;
+            bridge.state = countdown_state;
+            bridge.active = countdown_active;
+            if let Some(overlay) = bridge.overlay.clone() {
+                if became_active {
+                    overlay.show();
+                } else if became_idle {
+                    overlay.hide();
+                }
+                if state_changed || became_active || became_idle {
+                    overlay.update(|_, _| {});
+                }
+            }
+            if state_changed || became_active || became_idle {
+                changed = true;
+            }
+        }
+
         let Some(bridge) = self.hud_bridge.as_ref() else {
             return changed;
         };
@@ -1818,14 +1865,6 @@ fn close_settings(app: &mut App) {
 
 fn close_recorder_setup(app: &mut App) {
     app.recorder_setup_open = false;
-}
-
-fn open_recorder_settings(app: &mut App) {
-    app.recorder.open = true;
-}
-
-fn close_recorder_settings(app: &mut App) {
-    app.recorder.open = false;
 }
 
 fn export_filename_edit(app: &mut App) -> &mut TextEdit {
@@ -2477,7 +2516,6 @@ fn recorder_setup_overlay(app: &App) -> Option<El> {
         &app.recorder,
         &app.onboarding,
         on_recorder_msg,
-        open_recorder_settings,
         on_permission,
         |s: &mut App| s.onboarding.dismiss(),
     );
@@ -2553,16 +2591,9 @@ pub fn view(app: &App, _cx: &mut Cx<App>) -> El {
             app.cheatsheet_open,
             close_cheatsheet,
         ))
-        .children(recorder_setup_overlay(app))
-        .children(recorder::countdown::view(&app.recorder, on_recorder_msg));
-    if app.recorder.open
-        && let Some(panel) = recorder::pickers::settings_panel(
-            &app.recorder,
-            on_recorder_msg,
-            close_recorder_settings,
-        )
-    {
-        root = root.child(panel);
+        .children(recorder_setup_overlay(app));
+    if app.recorder.is_preparing() {
+        root = root.child(recorder::countdown::preparing_view());
     }
     if app.perf.open {
         root = root.child(shell::perf_overlay(app));
@@ -2727,6 +2758,11 @@ pub fn setup(app: &mut App, wake: Waker) {
     if let Some(bridge) = app.hud_bridge.as_ref()
         && let Ok(mut bridge) = bridge.lock()
     {
+        bridge.main_wake = Some(wake.clone());
+    }
+    if let Some(bridge) = app.countdown_bridge.as_ref()
+        && let Ok(mut bridge) = bridge.lock()
+    {
         bridge.main_wake = Some(wake);
     }
     app.sync_hud();
@@ -2743,7 +2779,6 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         || app.voiceover_state.open
         || app.settings_state.open
         || app.recorder_setup_open
-        || app.recorder.open
         || app.cheatsheet_open
         || app.project_menu_open
         || app.project_menu_state.open
@@ -2790,7 +2825,6 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             app.captions_state.open = false;
             app.settings_state.open = false;
             app.recorder_setup_open = false;
-            app.recorder.open = false;
             app.cheatsheet_open = false;
             app.project_menu_open = false;
             app.project_menu_state.close();
@@ -2829,12 +2863,19 @@ pub fn run() {
     let (hud_tx, hud_rx) = channel();
     let bridge = Arc::new(Mutex::new(recorder::hud::HudBridge::new(hud_tx)));
     let state_bridge = Arc::clone(&bridge);
+    let (countdown_tx, countdown_rx) = channel();
+    let countdown_bridge = Arc::new(Mutex::new(recorder::hud::CountdownBridge::new(
+        countdown_tx,
+    )));
+    let state_countdown_bridge = Arc::clone(&countdown_bridge);
     let mut app = rune::App::new(spec())
         .compositor(crate::preview::PreviewCompositor::new())
         .init(move || {
             let mut state = App::new();
             state.hud_bridge = Some(state_bridge);
             state.hud_messages = Some(hud_rx);
+            state.countdown_bridge = Some(state_countdown_bridge);
+            state.countdown_messages = Some(countdown_rx);
             state
         });
     let overlay = app.overlay(
@@ -2843,6 +2884,13 @@ pub fn run() {
     );
     if let Ok(mut bridge) = bridge.lock() {
         bridge.overlay = Some(overlay);
+    }
+    let countdown_overlay = app.overlay(
+        recorder::hud::countdown_overlay_spec(),
+        recorder::hud::CountdownWindow::new(Arc::clone(&countdown_bridge)),
+    );
+    if let Ok(mut bridge) = countdown_bridge.lock() {
+        bridge.overlay = Some(countdown_overlay);
     }
     app.run();
 }
@@ -3156,5 +3204,64 @@ mod tests {
         let size = std::fs::metadata(&path).expect("png exists").len();
         assert!(size > 8192, "snapshot is a real image ({size} bytes)");
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn countdown_and_hud_overlays_switch_cleanly_across_phases() {
+        let mut app = App::new();
+        let (hud_tx, hud_rx) = channel();
+        let hud_bridge = Arc::new(Mutex::new(recorder::hud::HudBridge::new(hud_tx)));
+        let (countdown_tx, countdown_rx) = channel();
+        let countdown_bridge = Arc::new(Mutex::new(recorder::hud::CountdownBridge::new(
+            countdown_tx.clone(),
+        )));
+        app.hud_bridge = Some(Arc::clone(&hud_bridge));
+        app.hud_messages = Some(hud_rx);
+        app.countdown_bridge = Some(Arc::clone(&countdown_bridge));
+        app.countdown_messages = Some(countdown_rx);
+
+        // Countdown phase: countdown overlay active, HUD hidden, main window has no countdown view.
+        app.recorder.apply(recorder::Msg::SetPhase(
+            ezdit_capture::RecorderPhase::Countdown,
+        ));
+        app.recorder.apply(recorder::Msg::Tick {
+            elapsed: 0.0,
+            countdown: 3,
+        });
+        assert!(app.sync_hud());
+        assert!(countdown_bridge.lock().expect("lock").active);
+        assert_eq!(countdown_bridge.lock().expect("lock").state.countdown, 3);
+        assert!(!hud_bridge.lock().expect("lock").active);
+
+        // Recording phase: countdown overlay hides, HUD overlay activates.
+        app.recorder.apply(recorder::Msg::SetPhase(
+            ezdit_capture::RecorderPhase::Recording,
+        ));
+        app.recorder.apply(recorder::Msg::Tick {
+            elapsed: 0.1,
+            countdown: 0,
+        });
+        assert!(app.sync_hud());
+        assert!(!countdown_bridge.lock().expect("lock").active);
+        assert!(hud_bridge.lock().expect("lock").active);
+
+        // Idle/Stopped phase: both overlays hidden.
+        app.recorder
+            .apply(recorder::Msg::SetPhase(ezdit_capture::RecorderPhase::Idle));
+        assert!(app.sync_hud());
+        assert!(!countdown_bridge.lock().expect("lock").active);
+        assert!(!hud_bridge.lock().expect("lock").active);
+
+        // Cancel message from countdown overlay returns phase to Cancelled and keeps both hidden.
+        app.recorder.apply(recorder::Msg::SetPhase(
+            ezdit_capture::RecorderPhase::Countdown,
+        ));
+        app.sync_hud();
+        assert!(countdown_bridge.lock().expect("lock").active);
+        let _ = countdown_tx.send(recorder::hud::CountdownMsg::Cancel);
+        assert!(app.sync_hud());
+        assert_eq!(app.recorder.phase, ezdit_capture::RecorderPhase::Cancelled);
+        assert!(!countdown_bridge.lock().expect("lock").active);
+        assert!(!hud_bridge.lock().expect("lock").active);
     }
 }

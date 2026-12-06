@@ -14,8 +14,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::recorder::hotkeys::HotkeyMap;
 
-/// Countdown durations offered in the settings panel, in seconds.
+/// Countdown durations offered in the setup card, in seconds.
 pub const COUNTDOWNS: [u32; 3] = [0, 3, 5];
+
+/// Capture frame rates offered in the setup card, in frames per second.
+pub const FRAME_RATES: [u32; 2] = [30, 60];
+
+fn default_frame_rate() -> u32 {
+    60
+}
 
 /// Which kind of surface the picker shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -261,6 +268,9 @@ pub struct RecorderPreferences {
     pub system_audio_device: Option<String>,
     /// Countdown seconds (one of [`COUNTDOWNS`]).
     pub countdown: u32,
+    /// Capture frame rate in fps (one of [`FRAME_RATES`]).
+    #[serde(default = "default_frame_rate")]
+    pub frame_rate: u32,
     /// Create auto-zoom blocks from recorded clicks.
     pub auto_zoom: bool,
     /// Keys overlay and SFX preferences.
@@ -281,6 +291,7 @@ impl Default for RecorderPreferences {
             system_audio: true,
             system_audio_device: None,
             countdown: 3,
+            frame_rate: default_frame_rate(),
             auto_zoom: true,
             keys: KeysPreferences::default(),
             telemetry: true,
@@ -306,6 +317,8 @@ pub mod keys {
     pub const SYSTEM_AUDIO_DEVICE: &str = "ezdit.recording.systemAudioDevice";
     /// Countdown seconds.
     pub const COUNTDOWN: &str = "ezdit.recording.countdown";
+    /// Capture frame rate.
+    pub const FRAME_RATE: &str = "ezdit.recording.frameRate";
     /// Auto-zoom toggle.
     pub const AUTO_ZOOM: &str = "ezdit.recording.autoZoom";
     /// Pointer telemetry toggle.
@@ -372,6 +385,11 @@ impl RecorderPreferences {
             .and_then(|value| value.parse::<u32>().ok())
             .filter(|value| COUNTDOWNS.contains(value))
             .unwrap_or(fallback.countdown);
+        let frame_rate = store
+            .get(keys::FRAME_RATE)
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|value| FRAME_RATES.contains(value))
+            .unwrap_or(fallback.frame_rate);
         Self {
             camera: read_source(store, keys::CAMERA, fallback.camera),
             microphone: read_source(store, keys::MICROPHONE, fallback.microphone),
@@ -380,6 +398,7 @@ impl RecorderPreferences {
                 .get(keys::SYSTEM_AUDIO_DEVICE)
                 .filter(|value| !value.is_empty()),
             countdown,
+            frame_rate,
             auto_zoom: read_bool(store, keys::AUTO_ZOOM, fallback.auto_zoom),
             keys: KeysPreferences {
                 overlay: read_bool(store, keys::KEYS_OVERLAY, fallback.keys.overlay),
@@ -404,6 +423,7 @@ impl RecorderPreferences {
             None => store.set(keys::SYSTEM_AUDIO_DEVICE, String::new()),
         }
         store.set(keys::COUNTDOWN, self.countdown.to_string());
+        store.set(keys::FRAME_RATE, self.frame_rate.to_string());
         store.set(keys::AUTO_ZOOM, self.auto_zoom.to_string());
         store.set(keys::KEYS_OVERLAY, self.keys.overlay.to_string());
         store.set(keys::KEYS_SFX, self.keys.sfx.to_string());
@@ -640,8 +660,8 @@ pub enum Msg {
     ToggleFloatingHud(bool),
     /// Set the countdown length.
     SetCountdown(u32),
-    /// Open or close the settings panel.
-    ToggleSettings,
+    /// Set the capture frame rate.
+    SetFrameRate(u32),
     /// Open a dropdown by id, or close it when `None`.
     OpenSelect(Option<&'static str>),
     /// Start a take.
@@ -676,8 +696,6 @@ pub enum Msg {
 
 /// The recorder setup panel, countdown and HUD state.
 pub struct Recorder {
-    /// The setup panel is open.
-    pub open: bool,
     /// The picker tab.
     pub tab: SourceTab,
     /// Surfaces reported by the backend.
@@ -730,7 +748,6 @@ impl Recorder {
     pub fn new(preferences: RecorderPreferences, platform: Platform) -> Self {
         let hud_mode = hud_mode(platform, preferences.floating_hud);
         Self {
-            open: false,
             tab: SourceTab::Screen,
             surfaces: Vec::new(),
             devices: Devices::default(),
@@ -870,7 +887,7 @@ impl Recorder {
                 || self.preferences.keys.sfx,
             prefer_surface: Some(self.tab.surface()),
             surface_id: self.selected_surface.clone(),
-            frame_rate: Some(60.0),
+            frame_rate: Some(f64::from(self.preferences.frame_rate)),
             countdown_seconds: Some(f64::from(self.preferences.countdown)),
             cam_device_id: self.preferences.camera.device_id().map(str::to_owned),
             mic_device_id: self.preferences.microphone.device_id().map(str::to_owned),
@@ -966,9 +983,10 @@ impl Recorder {
                     self.preferences.countdown = seconds;
                 }
             }
-            Msg::ToggleSettings => {
-                self.open = !self.open;
-                self.open_select = None;
+            Msg::SetFrameRate(fps) => {
+                if FRAME_RATES.contains(&fps) {
+                    self.preferences.frame_rate = fps;
+                }
             }
             Msg::OpenSelect(id) => self.open_select = id,
             Msg::Start => {
@@ -976,7 +994,6 @@ impl Recorder {
                 self.error = None;
                 self.warning = None;
                 self.saved = None;
-                self.open = false;
             }
             Msg::TogglePause => {
                 self.phase = match self.phase {
@@ -1190,6 +1207,16 @@ mod tests {
         assert_eq!(recorder.preferences.countdown, 3);
         recorder.apply(Msg::SetCountdown(5));
         assert_eq!(recorder.preferences.countdown, 5);
+    }
+
+    #[test]
+    fn frame_rate_only_accepts_offered_values() {
+        let mut recorder = recorder();
+        recorder.apply(Msg::SetFrameRate(45));
+        assert_eq!(recorder.preferences.frame_rate, 60);
+        recorder.apply(Msg::SetFrameRate(30));
+        assert_eq!(recorder.preferences.frame_rate, 30);
+        assert_eq!(recorder.recording_options().frame_rate, Some(30.0));
     }
 
     #[test]

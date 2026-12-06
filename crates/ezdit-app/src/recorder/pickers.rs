@@ -1,9 +1,9 @@
-//! Recorder setup: the source picker and the settings panel.
+//! Recorder setup: the unified source picker and recording options card.
 //!
 //! The picker is a two-column tile grid fed by [`crate::recorder::state::Recorder`]. Live
 //! thumbnails use Rune [`NativeSurface`](rune::NativeSurface)s the shell pushes frames into; a
-//! surface without a frame shows a labelled placeholder rather than a black hole. The settings
-//! panel is an anchored popover so it keeps its context while the user changes devices.
+//! surface without a frame shows a labelled placeholder rather than a black hole. All capture
+//! devices, frame rate, countdown, telemetry and HUD options live directly inside the setup card.
 
 use std::rc::Rc;
 
@@ -12,7 +12,7 @@ use rune::{Align, El, Side, SurfaceFit, col, el, icon, row, text};
 
 use crate::icons;
 use crate::recorder::onboarding::{self, Onboarding, Permission};
-use crate::recorder::state::{COUNTDOWNS, Msg, Recorder, SourceTab};
+use crate::recorder::state::{COUNTDOWNS, FRAME_RATES, Msg, Recorder, SourceTab};
 use crate::theme::{motion, palette};
 use crate::ui::{self, Size, Variant};
 
@@ -354,12 +354,54 @@ pub fn source_grid<S: 'static>(recorder: &Recorder, on: impl Fn(&mut S, Msg) + '
     grid
 }
 
-/// The full setup card: source grid, devices, permission onboarding and a start button.
+/// A segmented control with explicit key prefix so multiple segmented groups never collide.
+fn segmented_keyed<S: 'static>(
+    key_prefix: &'static str,
+    items: &[&'static str],
+    selected: usize,
+    on_select: impl Fn(&mut S, usize) + 'static,
+) -> El {
+    let p = palette();
+    let on_select = Rc::new(on_select);
+    let mut group = row()
+        .role("radiogroup")
+        .gap(2.0)
+        .padding(2.0)
+        .radius(8.0)
+        .fill(p.sunken)
+        .border(1.0, p.line);
+    for (index, label) in items.iter().enumerate() {
+        let active = index == selected;
+        let select = Rc::clone(&on_select);
+        group = group.child(
+            el().key(format!("{key_prefix}/{index}"))
+                .role("radio")
+                .label(*label)
+                .checked(active)
+                .focusable(true)
+                .h(24.0)
+                .px(9.0)
+                .radius(6.0)
+                .items_center()
+                .justify_center()
+                .fill(if active { p.panel_raised } else { p.sunken })
+                .border(1.0, if active { p.line_strong } else { p.sunken })
+                .on_press(move |state| select(state, index))
+                .child(
+                    text(*label)
+                        .font(TextStyle::new(11.0, if active { 540.0 } else { 440.0 }))
+                        .color(if active { p.ink } else { p.muted }),
+                ),
+        );
+    }
+    group
+}
+
+/// The full setup card: source grid, devices, recording options, onboarding and start button.
 pub fn setup<S: 'static>(
     recorder: &Recorder,
     onboarding: &Onboarding,
     on: impl Fn(&mut S, Msg) + 'static,
-    open_settings: fn(&mut S),
     on_permission: impl Fn(&mut S, Permission) + 'static,
     dismiss_onboarding: fn(&mut S),
 ) -> El {
@@ -377,165 +419,11 @@ pub fn setup<S: 'static>(
     ) {
         body = body.child(cards);
     }
-    body = body.child(ui::hairline()).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(4.0)
-                    .child(field(
-                        "Camera",
-                        dropdown(
-                            "recorder/camera",
-                            recorder.preferences.camera.label("Default camera"),
-                            &recorder.camera_rows(),
-                            recorder.open_select == Some("recorder/camera"),
-                            {
-                                let on = Rc::clone(&on);
-                                move |state| on(state, Msg::OpenSelect(Some("recorder/camera")))
-                            },
-                            {
-                                let on = Rc::clone(&on);
-                                let rows = recorder.camera_rows();
-                                move |state, index| {
-                                    on(state, Msg::SetCamera(apply_choice(&rows, index)))
-                                }
-                            },
-                            {
-                                let on = Rc::clone(&on);
-                                move |state| on(state, Msg::OpenSelect(None))
-                            },
-                        ),
-                    ))
-                    .child(field(
-                        "Microphone",
-                        dropdown(
-                            "recorder/microphone",
-                            recorder.preferences.microphone.label("Default microphone"),
-                            &recorder.microphone_rows(),
-                            recorder.open_select == Some("recorder/microphone"),
-                            {
-                                let on = Rc::clone(&on);
-                                move |state| on(state, Msg::OpenSelect(Some("recorder/microphone")))
-                            },
-                            {
-                                let on = Rc::clone(&on);
-                                let rows = recorder.microphone_rows();
-                                move |state, index| {
-                                    on(state, Msg::SetMicrophone(apply_choice(&rows, index)))
-                                }
-                            },
-                            {
-                                let on = Rc::clone(&on);
-                                move |state| on(state, Msg::OpenSelect(None))
-                            },
-                        ),
-                    )),
-            )
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .child(toggle_row(
-                        "System audio",
-                        "Include the sound playing on this device.",
-                        recorder.preferences.system_audio,
-                        {
-                            let on = Rc::clone(&on);
-                            move |state, checked| on(state, Msg::ToggleSystemAudio(checked))
-                        },
-                    ))
-                    .child(toggle_row(
-                        "Cursor & clicks",
-                        "Record pointer telemetry for zooms.",
-                        recorder.preferences.telemetry,
-                        {
-                            let on = Rc::clone(&on);
-                            move |state, checked| on(state, Msg::ToggleTelemetry(checked))
-                        },
-                    )),
-            ),
-    );
-    let can_start = recorder.can_start();
-    let start = ui::button_with_icon(
-        &icons::Play,
-        "Start recording",
-        Variant::Primary,
-        Size::Lg,
-        {
-            let on = Rc::clone(&on);
-            move |state| on(state, Msg::Start)
-        },
-    );
-    let start = if can_start {
-        start.key("recorder/start")
-    } else {
-        start.key("recorder/start").opacity(0.45)
-    };
-    body = body.child(row().w_full().justify_end().child(start));
-    col()
-        .key("recorder/setup")
-        .role("dialog")
-        .label("New recording")
-        .w(460.0)
-        .max_w(560.0)
-        .padding(14.0)
-        .gap(10.0)
-        .radius(12.0)
-        .fill(p.overlay)
-        .border(1.0, p.line_strong)
-        .shadow(18.0, 48.0, p.scrim)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(
-                    text("New recording")
-                        .font(TextStyle::new(13.0, 580.0))
-                        .color(p.ink),
-                )
-                .child(ui::icon_button(
-                    &icons::Settings,
-                    "Recording settings",
-                    Size::Sm,
-                    open_settings,
-                )),
-        )
-        .child(body)
-}
 
-/// The anchored settings popover. Anchors to the header's `recorder/settings` control.
-pub fn settings_panel<S: 'static>(
-    recorder: &Recorder,
-    on: impl Fn(&mut S, Msg) + 'static,
-    close: fn(&mut S),
-) -> Option<El> {
-    if !recorder.open {
-        return None;
-    }
-    let p = palette();
-    let on = handler(on);
-    let mut panel = col()
-        .key("recorder/settings-panel")
-        .role("dialog")
-        .label("Recording settings")
-        .anchored("recorder/settings", Side::Bottom, Align::End, 8.0)
-        .w(320.0)
-        .max_h(560.0)
-        .padding(12.0)
-        .gap(9.0)
-        .radius(10.0)
-        .fill(p.overlay)
-        .border(1.0, p.line_strong)
-        .shadow(14.0, 38.0, p.scrim)
-        .modal(true, close);
-
-    panel = panel
+    let mut left_col = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(7.0)
         .child(heading("Capture"))
         .child(field(
             "Camera",
@@ -598,7 +486,7 @@ pub fn settings_panel<S: 'static>(
             .as_deref()
             .and_then(|id| rows.iter().find(|(row_id, _)| row_id == id))
             .map_or("From shared device", |(_, label)| label.as_str());
-        panel = panel.child(field(
+        left_col = left_col.child(field(
             "System audio source",
             dropdown(
                 "recorder/system-audio",
@@ -626,12 +514,63 @@ pub fn settings_panel<S: 'static>(
             ),
         ));
     }
-    panel = panel
-        .child(ui::hairline())
-        .child(heading("After recording"))
+    left_col = left_col
+        .child(field(
+            "Frame rate",
+            segmented_keyed(
+                "recorder/fps",
+                &["30 fps", "60 fps"],
+                FRAME_RATES
+                    .iter()
+                    .position(|value| *value == recorder.preferences.frame_rate)
+                    .unwrap_or(1),
+                {
+                    let on = Rc::clone(&on);
+                    move |state, index| {
+                        if let Some(fps) = FRAME_RATES.get(index) {
+                            on(state, Msg::SetFrameRate(*fps));
+                        }
+                    }
+                },
+            ),
+        ))
+        .child(field(
+            "Countdown",
+            segmented_keyed(
+                "recorder/countdown",
+                &["Off", "3s", "5s"],
+                COUNTDOWNS
+                    .iter()
+                    .position(|value| *value == recorder.preferences.countdown)
+                    .unwrap_or(1),
+                {
+                    let on = Rc::clone(&on);
+                    move |state, index| {
+                        if let Some(seconds) = COUNTDOWNS.get(index) {
+                            on(state, Msg::SetCountdown(*seconds));
+                        }
+                    }
+                },
+            ),
+        ));
+
+    let mut right_col = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(7.0)
+        .child(heading("Telemetry & Controls"))
+        .child(toggle_row(
+            "Cursor & clicks",
+            "Capture pointer telemetry for zooms.",
+            recorder.preferences.telemetry,
+            {
+                let on = Rc::clone(&on);
+                move |state, checked| on(state, Msg::ToggleTelemetry(checked))
+            },
+        ))
         .child(toggle_row(
             "Auto-zoom",
-            "Add zoom blocks from the recorded clicks.",
+            "Add zoom blocks from recorded clicks.",
             recorder.preferences.auto_zoom,
             {
                 let on = Rc::clone(&on);
@@ -656,44 +595,26 @@ pub fn settings_panel<S: 'static>(
                 move |state, checked| on(state, Msg::ToggleKeysSfx(checked))
             },
         ))
-        .child(ui::hairline())
-        .child(heading("Control"))
-        .child(field(
-            "Countdown",
-            ui::segmented(
-                &["Off", "3 seconds", "5 seconds"],
-                COUNTDOWNS
-                    .iter()
-                    .position(|value| *value == recorder.preferences.countdown)
-                    .unwrap_or(1),
-                {
-                    let on = Rc::clone(&on);
-                    move |state, index| {
-                        if let Some(seconds) = COUNTDOWNS.get(index) {
-                            on(state, Msg::SetCountdown(*seconds));
-                        }
-                    }
-                },
-            ),
-        ))
-        .child(toggle_row(
-            "Cursor & clicks",
-            "Capture pointer telemetry from this machine.",
-            recorder.preferences.telemetry,
-            {
-                let on = Rc::clone(&on);
-                move |state, checked| on(state, Msg::ToggleTelemetry(checked))
-            },
-        ))
         .child(toggle_row(
             "Global hotkeys",
-            "Start, pause and stop while another app is focused.",
+            "Start, pause and stop from any window.",
             recorder.preferences.hotkeys,
             {
                 let on = Rc::clone(&on);
                 move |state, checked| on(state, Msg::ToggleHotkeys(checked))
             },
-        ))
+        ));
+    if recorder.preferences.hotkeys {
+        let labels = crate::recorder::hotkeys::HotkeyAction::ALL
+            .iter()
+            .map(|action| recorder.hotkeys.label(*action, recorder.platform))
+            .collect::<Vec<_>>();
+        right_col = right_col.child(note(format!(
+            "{} pause · {} stop · {} start",
+            labels[1], labels[2], labels[0]
+        )));
+    }
+    right_col = right_col
         .child(toggle_row(
             "Floating HUD",
             "Keep recording controls above other windows.",
@@ -702,48 +623,59 @@ pub fn settings_panel<S: 'static>(
                 let on = Rc::clone(&on);
                 move |state, checked| on(state, Msg::ToggleFloatingHud(checked))
             },
-        ));
-    if recorder.preferences.hotkeys {
-        let labels = crate::recorder::hotkeys::HotkeyAction::ALL
-            .iter()
-            .map(|action| recorder.hotkeys.label(*action, recorder.platform))
-            .collect::<Vec<_>>();
-        panel = panel.child(note(format!(
-            "{} pause · {} stop · {} start",
-            labels[1], labels[2], labels[0]
-        )));
-    }
-    panel = panel
-        .child(note(recorder.hud_mode.explanation()))
+        ))
+        .child(note(recorder.hud_mode.explanation()));
+
+    body = body
         .child(ui::hairline())
+        .child(row().w_full().gap(14.0).child(left_col).child(right_col));
+
+    let can_start = recorder.can_start();
+    let start = ui::button_with_icon(
+        &icons::Play,
+        "Start recording",
+        Variant::Primary,
+        Size::Lg,
+        {
+            let on = Rc::clone(&on);
+            move |state| on(state, Msg::Start)
+        },
+    );
+    let start = if can_start {
+        start.key("recorder/start")
+    } else {
+        start.key("recorder/start").opacity(0.45)
+    };
+    body = body.child(ui::hairline()).child(
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(if let Some(saved) = &recorder.saved {
+                ui::badge(saved.summary(), p.success)
+            } else {
+                el()
+            })
+            .child(start),
+    );
+    col()
+        .key("recorder/setup")
+        .role("dialog")
+        .label("New recording")
+        .w(540.0)
+        .max_w(640.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(p.overlay)
+        .border(1.0, p.line_strong)
+        .shadow(18.0, 48.0, p.scrim)
         .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(if let Some(saved) = &recorder.saved {
-                    ui::badge(saved.summary(), p.success)
-                } else {
-                    el()
-                })
-                .child({
-                    let on = Rc::clone(&on);
-                    let start = ui::button_with_icon(
-                        &icons::Play,
-                        "Start",
-                        Variant::Primary,
-                        Size::Sm,
-                        move |state| on(state, Msg::Start),
-                    );
-                    if recorder.can_start() {
-                        start.key("recorder/start")
-                    } else {
-                        start.key("recorder/start").opacity(0.45)
-                    }
-                }),
-        );
-    // Keep the draft width honest for narrow windows; the shell can lower this later.
-    Some(panel)
+            text("New recording")
+                .font(TextStyle::new(13.0, 580.0))
+                .color(p.ink),
+        )
+        .child(body)
 }
 
 #[cfg(test)]
@@ -758,34 +690,23 @@ mod tests {
     struct Host {
         recorder: Recorder,
         onboarding: Onboarding,
-        granted: Vec<Permission>,
-        closed: bool,
-    }
-
-    fn close(state: &mut Host) {
-        state.recorder.open = false;
-        state.closed = true;
     }
 
     fn view(state: &Host, _cx: &mut Cx<Host>) -> El {
-        let mut root = el().w_full().h_full().fill(palette().canvas).child(
-            // The popover anchors to this stand-in for the header control.
-            ui::button("REC", Variant::Secondary, Size::Sm, |_: &mut Host| ())
-                .key("recorder/settings"),
-        );
-        if let Some(panel) = super::settings_panel(
-            &state.recorder,
-            |s: &mut Host, msg| s.recorder.apply(msg),
-            close,
-        ) {
-            root = root.child(panel);
-        }
-        root
+        el().w_full()
+            .h_full()
+            .fill(palette().canvas)
+            .child(super::setup(
+                &state.recorder,
+                &state.onboarding,
+                |s: &mut Host, msg| s.recorder.apply(msg),
+                |_, _| (),
+                |_| (),
+            ))
     }
 
     fn runtime() -> Runtime<Host> {
         let mut recorder = Recorder::new(RecorderPreferences::default(), Platform::LinuxX11);
-        recorder.open = true;
         recorder.apply(Msg::SetSurfaces(vec![
             SurfaceItem::screen("screen:1", "Display 1", 1920, 1080),
             SurfaceItem::screen("screen:2", "Display 2", 2560, 1440),
@@ -799,8 +720,6 @@ mod tests {
         let state = Host {
             recorder,
             onboarding: Onboarding::for_platform(Platform::LinuxX11),
-            granted: Vec::new(),
-            closed: false,
         };
         let mut rt = Runtime::new(state, view, (1000.0, 760.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -815,15 +734,25 @@ mod tests {
     }
 
     #[test]
-    fn settings_panel_lists_sources_and_toggles() {
+    fn setup_lists_sources_devices_and_all_options() {
         let rt = runtime();
-        assert!(rt.find("recorder/settings-panel").is_some());
+        assert!(rt.find("recorder/setup").is_some());
+        assert!(rt.find("recorder/surface/screen:1").is_some());
         assert!(rt.find("recorder/camera").is_some());
         assert!(rt.find("recorder/microphone").is_some());
+        assert!(rt.find("recorder/system-audio").is_some());
+        assert!(rt.find("recorder/fps/0").is_some());
+        assert!(rt.find("recorder/fps/1").is_some());
+        assert!(rt.find("recorder/countdown/0").is_some());
+        assert!(rt.find("recorder/countdown/1").is_some());
+        assert!(rt.find("recorder/countdown/2").is_some());
+        assert!(rt.find("toggle/System audio").is_some());
+        assert!(rt.find("toggle/Cursor & clicks").is_some());
         assert!(rt.find("toggle/Auto-zoom").is_some());
         assert!(rt.find("toggle/Keystroke overlay").is_some());
         assert!(rt.find("toggle/Click sounds").is_some());
         assert!(rt.find("toggle/Global hotkeys").is_some());
+        assert!(rt.find("toggle/Floating HUD").is_some());
         assert!(rt.find("recorder/start").is_some());
     }
 
@@ -844,13 +773,15 @@ mod tests {
     }
 
     #[test]
-    fn toggles_apply_and_persist_in_state() {
+    fn toggles_fps_and_countdown_apply_in_state() {
         let mut rt = runtime();
         tap(&mut rt, "toggle/Auto-zoom");
         assert!(!rt.state.recorder.preferences.auto_zoom);
         tap(&mut rt, "toggle/Click sounds");
         assert!(!rt.state.recorder.preferences.keys.sfx);
-        tap(&mut rt, "segment/2");
+        tap(&mut rt, "recorder/fps/0");
+        assert_eq!(rt.state.recorder.preferences.frame_rate, 30);
+        tap(&mut rt, "recorder/countdown/2");
         assert_eq!(rt.state.recorder.preferences.countdown, 5);
     }
 
@@ -859,7 +790,6 @@ mod tests {
         let mut rt = runtime();
         tap(&mut rt, "recorder/start");
         assert!(rt.state.recorder.starting);
-        assert!(!rt.state.recorder.open, "starting closes the panel");
     }
 
     #[test]
@@ -881,7 +811,6 @@ mod tests {
                 &state.recorder,
                 &state.onboarding,
                 |s: &mut SetupHost, msg| s.recorder.apply(msg),
-                |_| (),
                 |_, _| (),
                 |_| (),
             )

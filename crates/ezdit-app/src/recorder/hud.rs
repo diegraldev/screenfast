@@ -471,6 +471,117 @@ pub fn overlay_spec() -> ConfiguredOverlay<HudWindow> {
         .exclusive_zone(ExclusiveZone::None)
 }
 
+/// What the floating countdown overlay can ask the session to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountdownMsg {
+    /// Cancel the countdown and return to idle.
+    Cancel,
+}
+
+/// Everything the floating countdown overlay reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CountdownState {
+    /// Session phase.
+    pub phase: RecorderPhase,
+    /// Countdown seconds remaining.
+    pub countdown: u32,
+}
+
+fn idle_countdown_state() -> CountdownState {
+    CountdownState {
+        phase: RecorderPhase::Idle,
+        countdown: 0,
+    }
+}
+
+/// State shared between the editor window and the floating centered countdown overlay.
+pub struct CountdownBridge {
+    /// What the countdown overlay renders.
+    pub state: CountdownState,
+    /// Whether `phase == RecorderPhase::Countdown`; visible only while `true`.
+    pub active: bool,
+    /// Messages from the countdown overlay to the editor.
+    pub to_app: Sender<CountdownMsg>,
+    /// The live overlay, attached after `App::overlay` returns the handle.
+    pub overlay: Option<OverlayHandle<CountdownWindow>>,
+    /// Wakes the editor window's `poll`.
+    pub main_wake: Option<Waker>,
+}
+
+impl CountdownBridge {
+    /// Builds a bridge that posts countdown messages to `to_app`.
+    #[must_use]
+    pub fn new(to_app: Sender<CountdownMsg>) -> Self {
+        Self {
+            state: idle_countdown_state(),
+            active: false,
+            to_app,
+            overlay: None,
+            main_wake: None,
+        }
+    }
+}
+
+/// The floating countdown overlay window's state.
+pub struct CountdownWindow {
+    /// Shared with the editor window.
+    pub bridge: Arc<Mutex<CountdownBridge>>,
+}
+
+impl CountdownWindow {
+    /// Wraps a shared bridge.
+    #[must_use]
+    pub fn new(bridge: Arc<Mutex<CountdownBridge>>) -> Self {
+        Self { bridge }
+    }
+}
+
+/// The countdown overlay's tree: a pure view over the shared bridge.
+pub fn countdown_window_view(window: &CountdownWindow, _cx: &mut Cx<CountdownWindow>) -> El {
+    let state = window
+        .bridge
+        .lock()
+        .map(|bridge| bridge.state)
+        .unwrap_or_else(|_| idle_countdown_state());
+    let bridge = Arc::clone(&window.bridge);
+    let on_cancel = move |_state: &mut CountdownWindow| {
+        let wake = match bridge.lock() {
+            Ok(lock) => {
+                let _ = lock.to_app.send(CountdownMsg::Cancel);
+                lock.main_wake.clone()
+            }
+            Err(_) => None,
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    };
+    crate::recorder::countdown::overlay_view(state.phase, state.countdown, on_cancel)
+}
+
+/// Builds the centered floating `3 → 2 → 1` countdown overlay: hidden at launch, shown only
+/// during [`RecorderPhase::Countdown`].
+///
+/// On Wayland the overlay is a `wlr-layer-shell` surface in the Overlay layer centered over the
+/// primary output; on macOS and Windows it maps to a centered borderless transparent always-on-top
+/// panel excluded from screen capture.
+#[must_use]
+pub fn countdown_overlay_spec() -> ConfiguredOverlay<CountdownWindow> {
+    OverlaySpec::new("countdown", (280.0, 260.0), countdown_window_view)
+        .options(OverlayOptions {
+            placement: Some(OverlayPlacement::FullScreen),
+            display: DisplayTarget::Primary,
+            level: OverlayLevel::AboveOverlays,
+            exclude_from_capture: true,
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            inhibit_idle: true,
+            ..OverlayOptions::default()
+        })
+        .wayland_layer(WaylandLayer::Overlay)
+        .exclusive_zone(ExclusiveZone::None)
+}
+
 #[cfg(test)]
 mod tests {
     use rune::{Cx, Env, Runtime, el};
@@ -617,5 +728,33 @@ mod tests {
         let path = std::path::Path::new("/tmp/opencode/recorder-hud.png");
         write_png(path, w, h, &rgba).expect("png");
         assert!(std::fs::metadata(path).expect("png exists").len() > 1024);
+    }
+
+    #[test]
+    fn countdown_window_renders_numeral_and_forwards_cancel() {
+        let (tx, rx) = channel();
+        let bridge = Arc::new(Mutex::new(CountdownBridge::new(tx)));
+        if let Ok(mut lock) = bridge.lock() {
+            lock.state = CountdownState {
+                phase: RecorderPhase::Countdown,
+                countdown: 3,
+            };
+            lock.active = true;
+        }
+        let mut rt = Runtime::new(
+            CountdownWindow::new(Arc::clone(&bridge)),
+            countdown_window_view,
+            (800.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("recorder/countdown/3").is_some());
+        let (x, y) = rt
+            .find("recorder/countdown/cancel")
+            .expect("cancel button laid out");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.2);
+        assert_eq!(rx.try_recv().ok(), Some(CountdownMsg::Cancel));
     }
 }

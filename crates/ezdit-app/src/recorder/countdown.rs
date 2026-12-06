@@ -4,6 +4,7 @@
 //! spring replays the entrance instead of swapping digits. `GO` is shown for the final beat the
 //! session spends opening encoders, matching the PWA.
 
+use ezdit_capture::RecorderPhase;
 use rune::tok::TextStyle;
 use rune::{Curve, Easing, El, Spring, Transition, col, el, row, text};
 
@@ -20,19 +21,17 @@ pub fn numeral(countdown: u32) -> (String, &'static str) {
     }
 }
 
-/// The countdown overlay, or `None` when no countdown is running.
-///
-/// While the OS screen-share picker is open ([`Recorder::is_preparing`]) a quiet card explains
-/// the wait; the countdown itself only starts once the stream is ready.
-pub fn view<S: 'static>(recorder: &Recorder, on: impl Fn(&mut S, Msg) + 'static) -> Option<El> {
-    if recorder.is_preparing() {
-        return Some(preparing());
-    }
-    if !recorder.is_counting() {
-        return None;
+/// The countdown overlay view rendered inside the floating centered countdown window.
+pub fn overlay_view<S: 'static>(
+    phase: RecorderPhase,
+    countdown: u32,
+    on_cancel: impl Fn(&mut S) + 'static,
+) -> El {
+    if phase != RecorderPhase::Countdown {
+        return el().key("recorder/countdown-idle").w_full().h_full();
     }
     let p = palette();
-    let (number, label) = numeral(recorder.countdown);
+    let (number, label) = numeral(countdown);
     let ring = el()
         .absolute(0.0, 0.0)
         .size(144.0, 144.0)
@@ -77,25 +76,38 @@ pub fn view<S: 'static>(recorder: &Recorder, on: impl Fn(&mut S, Msg) + 'static)
                 .color(p.muted),
         )
         .child(
-            ui::button("Cancel", Variant::Secondary, Size::Sm, move |s| {
-                on(s, Msg::Cancel)
-            })
-            .key("recorder/countdown/cancel"),
+            ui::button("Cancel", Variant::Secondary, Size::Sm, on_cancel)
+                .key("recorder/countdown/cancel"),
         );
 
-    Some(
-        el().key("recorder/countdown")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .items_center()
-            .justify_center()
-            .fill(p.scrim)
-            .modal(true, |_: &mut S| ())
-            .child(card),
-    )
+    el().key("recorder/countdown")
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .fill(p.scrim)
+        .modal(true, |_: &mut S| ())
+        .child(card)
+}
+
+/// The countdown overlay, or `None` when no countdown is running.
+///
+/// While the OS screen-share picker is open ([`Recorder::is_preparing`]) a quiet card explains
+/// the wait; the countdown itself only starts once the stream is ready.
+pub fn view<S: 'static>(recorder: &Recorder, on: impl Fn(&mut S, Msg) + 'static) -> Option<El> {
+    if recorder.is_preparing() {
+        return Some(preparing_view());
+    }
+    if !recorder.is_counting() {
+        return None;
+    }
+    Some(overlay_view(recorder.phase, recorder.countdown, move |s| {
+        on(s, Msg::Cancel);
+    }))
 }
 
 /// A quiet scrim while the OS screen-share picker and capture stream are opening.
-fn preparing() -> El {
+pub fn preparing_view() -> El {
     let p = palette();
     let card = col()
         .key("recorder/preparing")
