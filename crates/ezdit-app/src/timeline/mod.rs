@@ -37,8 +37,46 @@ use self::state::{Drag as Gesture, Edge, SegmentRef};
 
 pub use self::state::TimelineState;
 
-/// Height of the keys lane.
-pub const KEYS_LANE_HEIGHT: f64 = 30.0;
+/// Time spans of every TEXT block (captions first, then keystrokes), in lane order.
+pub(crate) fn text_spans(project: &Project) -> Vec<(f64, f64)> {
+    let mut spans: Vec<(f64, f64)> = project
+        .captions
+        .iter()
+        .map(|caption| (caption.start, caption.end))
+        .collect();
+    spans.extend(
+        project
+            .keystrokes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|chip| (chip.start, chip.end)),
+    );
+    spans
+}
+
+/// Height of the unified TEXT lane for this project: the collapsed add-strip when the lane
+/// is collapsed, otherwise packed from the overlapping caption/keystroke spans.
+pub(crate) fn text_lane_height_for(project: &Project, layout: &TrackLayout) -> f64 {
+    if layout.captions_collapsed {
+        layout.captions_height
+    } else {
+        let (_, rows) = geometry::pack_text_rows(&text_spans(project));
+        geometry::text_lane_height(rows)
+    }
+}
+
+/// Extra height the TEXT lane adds beyond the captions row already in the editor layout.
+fn text_extra_height(project: &Project, layout: &TrackLayout) -> f64 {
+    text_lane_height_for(project, layout) - layout.captions_height
+}
+
+/// Responsive timeline height: fits every lane in the current window until the user
+/// manually drags the splitter (see `App::responsive_window`).
+#[must_use]
+pub fn auto_timeline_height(app: &App, window_height: f32) -> f32 {
+    geometry::auto_timeline_height(content_height(app), window_height)
+}
 
 /// The timeline panel, ready to mount in the shell.
 #[must_use]
@@ -103,7 +141,7 @@ fn body(app: &App) -> El {
     let metrics = ezdit_editor::density_metrics(density);
     let layout = lane_layout(project, app.timeline.lanes, app.timeline_h);
     let viewport = f64::from(app.timeline.viewport_height).max(1.0);
-    let total_content = geometry::content_height(&layout, KEYS_LANE_HEIGHT);
+    let total_content = geometry::content_height(&layout, text_extra_height(project, &layout));
     let scroll_top = geometry::clamp_scroll(app.timeline.scroll_top, total_content, viewport);
     let overscan = 160.0;
     let visible = |top: f64, height: f64| {
@@ -150,12 +188,9 @@ fn body(app: &App) -> El {
             TrackKind::Audio,
         ));
     }
-    if visible(layout.captions_top, layout.captions_height) {
-        children.push(lanes::captions_lane(app, &layout, scroll_top));
-    }
-    let keys_top = layout.total_height;
-    if visible(keys_top, KEYS_LANE_HEIGHT) {
-        children.push(lanes::keys_lane(app, keys_top, scroll_top));
+    let text_height = text_lane_height_for(project, &layout);
+    if visible(layout.captions_top, text_height) {
+        children.push(lanes::text_lane(app, &layout, scroll_top));
     }
 
     // A subtle boundary at the end of the project content makes the right edge unambiguous.
@@ -236,11 +271,12 @@ fn on_key(app: &mut App, event: &KeyEvent, _tx: &mut rune::Tx) -> bool {
     }
 }
 
-/// Full lane stack height in points (effects, tracks, captions, keys).
+/// Full lane stack height in points (effects, tracks and the unified TEXT lane).
 #[must_use]
 pub fn content_height(app: &App) -> f64 {
-    let layout = lane_layout(app.store.project(), app.timeline.lanes, app.timeline_h);
-    geometry::content_height(&layout, KEYS_LANE_HEIGHT)
+    let project = app.store.project();
+    let layout = lane_layout(project, app.timeline.lanes, app.timeline_h);
+    geometry::content_height(&layout, text_extra_height(project, &layout))
 }
 
 /// The lane stack with every generated SFX track folded into one row.
@@ -248,18 +284,18 @@ fn lane_layout(project: &Project, lanes: TimelineLaneVisibility, timeline_h: f32
     let density = timeline_density(f64::from(timeline_h) - TIMELINE_TOOLBAR_HEIGHT - RULER_HEIGHT);
     let has_effects = project.zooms.as_deref().is_some_and(|z| !z.is_empty())
         || project.blurs.as_deref().is_some_and(|b| !b.is_empty());
-    let has_captions = !project.captions.is_empty();
+    let has_text = !project.captions.is_empty()
+        || project
+            .keystrokes
+            .as_deref()
+            .is_some_and(|chips| !chips.is_empty());
     let effective = TimelineLaneVisibility {
         effects: if has_effects {
             Some(true)
         } else {
             lanes.effects
         },
-        captions: if has_captions {
-            Some(true)
-        } else {
-            lanes.captions
-        },
+        captions: if has_text { Some(true) } else { lanes.captions },
     };
     let layout = layout_tracks(&project.tracks, density, effective);
     geometry::merge_sfx_rows(layout, &project.tracks)
@@ -476,7 +512,7 @@ fn lane_scroll(app: &App, layout: &TrackLayout) -> f64 {
     let viewport = f64::from(app.timeline.viewport_height).max(1.0);
     geometry::clamp_scroll(
         app.timeline.scroll_top,
-        geometry::content_height(layout, KEYS_LANE_HEIGHT),
+        geometry::content_height(layout, text_extra_height(app.store.project(), layout)),
         viewport,
     )
 }
@@ -790,6 +826,37 @@ fn trim_move(app: &mut App, d: &mut rune::Drag) {
     app.timeline.guide = guide;
 }
 
+/// Dragging a fade pin: the pin element owns the gesture, so it wins over the clip's own
+/// move/trim handling only inside its hitbox at the clip's top corners.
+fn fade_drag(app: &mut App, d: &mut rune::Drag, clip_id: &ClipId, edge: Edge) {
+    match d.phase {
+        Phase::Down => {
+            select_clip(app, clip_id);
+            let origin_fade =
+                app.store
+                    .project()
+                    .find_clip(clip_id)
+                    .map_or(0.0, |clip| match edge {
+                        Edge::Start => edit::clip_fades(clip).0,
+                        Edge::End => edit::clip_fades(clip).1,
+                    });
+            app.timeline
+                .begin_fade(app.store.project(), clip_id, edge, origin_fade);
+            begin_transaction(app, "Fade clip");
+        }
+        Phase::Move => {
+            let Some(Gesture::Fade(drag)) = app.timeline.drag.as_ref() else {
+                return;
+            };
+            let pps = app.timeline.pixels_per_second.max(1.0);
+            let raw = geometry::fade_drag_value(drag.origin_fade, d.dx, pps, edge == Edge::Start);
+            let next = edit::set_clip_fade(&drag.original, clip_id, edge, raw);
+            commit(app, "Fade clip", next);
+        }
+        Phase::Up => finish_gesture(app, d.escaped()),
+    }
+}
+
 pub(crate) fn segment_drag(
     app: &mut App,
     d: &mut rune::Drag,
@@ -1014,6 +1081,39 @@ pub(crate) fn lane_action(
         .child(rune::icon(glyph, 11.0).color(p.ghost))
 }
 
+/// One circular fade pin at a clip's top corner. The pin owns its drag gesture, so it wins
+/// hit-testing over the clip's move/trim handling inside its own hitbox only. Lit solid when
+/// the clip is selected or the fade is non-zero; a faint handle otherwise, brightening on hover.
+fn fade_pin(clip_id: &ClipId, edge: Edge, center_x: f32, accent: Color, strong: bool) -> El {
+    let (slug, label, help) = match edge {
+        Edge::Start => ("fade-in", "Fade-in handle", "Drag to adjust the fade-in"),
+        Edge::End => ("fade-out", "Fade-out handle", "Drag to adjust the fade-out"),
+    };
+    let pin_id = clip_id.clone();
+    el().key(format!("timeline/clip/{clip_id}/{slug}"))
+        .absolute(
+            center_x - geometry::FADE_PIN_SIZE * 0.5,
+            geometry::FADE_PIN_TOP,
+        )
+        .size(geometry::FADE_PIN_SIZE, geometry::FADE_PIN_SIZE)
+        .radius(geometry::FADE_PIN_SIZE * 0.5)
+        .items_center()
+        .justify_center()
+        .fill(if strong { accent } else { accent.alpha(0.3) })
+        .border(1.5, Color::WHITE.alpha(if strong { 0.9 } else { 0.45 }))
+        .hover_fill(accent)
+        .cursor(rune::Cursor::ResizeEw)
+        .hit()
+        .label(label)
+        .help(help)
+        .on_drag(move |s: &mut App, d, _| fade_drag(s, d, &pin_id, edge))
+        .child(
+            el().size(4.0, 4.0)
+                .radius(2.0)
+                .fill(Color::WHITE.alpha(0.9)),
+        )
+}
+
 /// A clip on a track: a clean solid block with a subtle border, name and duration.
 pub(crate) fn clip_view(app: &App, track: &Track, clip: &Clip, height: f64) -> El {
     let p = palette();
@@ -1031,7 +1131,7 @@ pub(crate) fn clip_view(app: &App, track: &Track, clip: &Clip, height: f64) -> E
     let track_id = track.id.clone();
     let duration_label = ezdit_editor::format_duration(clip.duration);
     let body_height = (height - 6.0).max(8.0);
-    let block = el()
+    let mut block = el()
         .key(format!("timeline/clip/{}", clip.id))
         .absolute(x, 3.0)
         .w(width)
@@ -1071,6 +1171,49 @@ pub(crate) fn clip_view(app: &App, track: &Track, clip: &Clip, height: f64) -> E
                         .color(p.faint),
                 ),
         );
+    // Fade envelope + draggable pins (video and audio clips). The pin hitbox is only the
+    // pin circle at the top corners, so trimming and moving the clip stay effortless.
+    let (fade_in_s, fade_out_s) = edit::clip_fades(clip);
+    let pps = app.timeline.pixels_per_second.max(1.0);
+    let (fade_in_px, fade_out_px) = (fade_in_s * pps, fade_out_s * pps);
+    if fade_in_s > 0.001 || fade_out_s > 0.001 {
+        let ramp_fill = Color::BLACK.alpha(0.38);
+        let curve_line = Color::WHITE.alpha(0.85);
+        let curve_key = format!("timeline/clip/{}/fade-curve", clip.id);
+        block = block.child(
+            rune::canvas_with(move |size, _| {
+                paint::fade_shape(
+                    size[0],
+                    size[1],
+                    fade_in_px,
+                    fade_out_px,
+                    ramp_fill,
+                    curve_line,
+                )
+            })
+            .key(curve_key)
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full(),
+        );
+    }
+    if width >= 24.0 {
+        let (in_x, out_x) = geometry::fade_pin_centers(width, fade_in_px, fade_out_px);
+        block = block.child(fade_pin(
+            &clip.id,
+            Edge::Start,
+            in_x,
+            accent,
+            selected || fade_in_s > 0.001,
+        ));
+        block = block.child(fade_pin(
+            &clip.id,
+            Edge::End,
+            out_x,
+            accent,
+            selected || fade_out_s > 0.001,
+        ));
+    }
     if selected {
         block.shadow(6.0, 14.0, accent.alpha(0.45))
     } else {
@@ -1088,6 +1231,29 @@ pub(crate) fn segment_view(
     tone: Color,
     height: f64,
 ) -> El {
+    segment_view_at(
+        app,
+        target,
+        start,
+        end,
+        title,
+        tone,
+        (3.0, (height - 6.0).max(10.0)),
+    )
+}
+
+/// [`segment_view`] placed at an explicit sub-row offset inside its lane (the unified TEXT
+/// lane packs captions and keystrokes into sub-rows with [`geometry::text_pill_rect`]).
+pub(crate) fn segment_view_at(
+    app: &App,
+    target: &SegmentRef,
+    start: f64,
+    end: f64,
+    title: String,
+    tone: Color,
+    rect: (f64, f64),
+) -> El {
+    let (y, pill_height) = rect;
     let p = palette();
     let (x, width) = block_span(app, start, end);
     let selected = app.timeline.segment_is_selected(target);
@@ -1096,9 +1262,9 @@ pub(crate) fn segment_view(
     let target_for_start = target.clone();
     let target_for_end = target.clone();
     el().key(key)
-        .absolute(x, 3.0)
+        .absolute(x, y as f32)
         .w(width)
-        .h((height - 6.0).max(10.0) as f32)
+        .h(pill_height.max(10.0) as f32)
         .radius(4.0)
         .clip_rounded(4.0)
         .fill(if selected {
@@ -1227,7 +1393,10 @@ mod tests {
     }
 
     fn tall_timeline(rt: &mut Runtime<App>) {
-        rt.update(|s, _| s.timeline_h = crate::theme::metrics::TIMELINE_MAX);
+        rt.update(|s, _| {
+            s.timeline_h_auto = false;
+            s.timeline_h = crate::theme::metrics::TIMELINE_MAX;
+        });
         rt.frame(0.05);
     }
 
@@ -1856,9 +2025,11 @@ mod tests {
             rt.state.timeline_h,
         );
         let content = content_height(&rt.state);
+        let expected = layout.total_height - layout.captions_height
+            + text_lane_height_for(rt.state.store.project(), &layout);
         assert!(
-            (content - (layout.total_height + KEYS_LANE_HEIGHT)).abs() < 1e-9,
-            "content height is exactly the stacked lanes with no add-row padding"
+            (content - expected).abs() < 1e-9,
+            "content height is exactly the stacked lanes with the unified TEXT lane"
         );
         let viewport = f64::from(rt.state.timeline.viewport_height);
         let duration = rt.state.store.project().duration();
@@ -1975,12 +2146,16 @@ mod tests {
         rt.frame(0.05);
 
         assert!(
-            rt.presented("timeline/lane/captions").is_some(),
-            "captions lane is visible"
+            rt.presented("timeline/lane/text").is_some(),
+            "the unified TEXT lane is visible"
         );
         assert!(
-            rt.presented("timeline/lane/keys").is_some(),
-            "keys lane is visible"
+            rt.find("timeline/lane/captions").is_none(),
+            "the old separate captions lane is gone"
+        );
+        assert!(
+            rt.find("timeline/lane/keys").is_none(),
+            "the old separate keys lane is gone"
         );
 
         let caption_id = rt.state.store.project().captions[0].id.clone();
@@ -2089,13 +2264,14 @@ mod tests {
     }
 
     #[test]
-    fn captions_plus_menu_adds_caption_or_opens_whisper_dialog() {
+    fn text_plus_menu_adds_caption_keystroke_or_opens_whisper_dialog() {
         let mut rt = runtime(1440.0, 900.0);
         tall_timeline(&mut rt);
 
-        // Open Captions '+' menu and pick "Add caption".
-        press(&mut rt, "timeline/lane/captions/add");
+        // Open the TEXT '+' menu: Caption, Keystroke and Generate captions are offered.
+        press(&mut rt, "timeline/lane/text/add");
         assert!(rt.presented("timeline/add-menu/caption").is_some());
+        assert!(rt.presented("timeline/add-menu/keystroke").is_some());
         assert!(
             rt.presented("timeline/add-menu/generate-captions")
                 .is_some()
@@ -2110,8 +2286,26 @@ mod tests {
         );
         assert!(rt.state.store.selected_clip().is_none());
 
-        // Open Captions '+' menu and pick "Generate captions" -> opens Whisper dialog.
-        press(&mut rt, "timeline/lane/captions/add");
+        // Pick "Add keystroke": a chip appears, selected in the inspector.
+        press(&mut rt, "timeline/lane/text/add");
+        press(&mut rt, "timeline/add-menu/keystroke");
+        assert!(rt.state.timeline.add_menu.is_none());
+        let chips = rt
+            .state
+            .store
+            .project()
+            .keystrokes
+            .as_deref()
+            .expect("keystroke added");
+        assert_eq!(chips.len(), 1);
+        assert_eq!(
+            rt.state.inspector_ui.selected_keystroke.as_ref(),
+            Some(&chips[0].id)
+        );
+        assert!(rt.state.inspector_ui.selected_caption.is_none());
+
+        // Pick "Generate captions" -> opens Whisper dialog.
+        press(&mut rt, "timeline/lane/text/add");
         press(&mut rt, "timeline/add-menu/generate-captions");
         assert!(rt.state.timeline.add_menu.is_none());
         assert!(rt.state.captions_state.open);
@@ -2130,9 +2324,9 @@ mod tests {
         tall_timeline(&mut rt);
 
         assert!(rt.presented("timeline/lane/effects").is_some());
-        assert!(rt.presented("timeline/lane/captions").is_some());
+        assert!(rt.presented("timeline/lane/text").is_some());
         assert!(rt.find("timeline/lane/effects/blocks").is_some());
-        assert!(rt.find("timeline/lane/captions/blocks").is_some());
+        assert!(rt.find("timeline/lane/text/blocks").is_some());
     }
 
     #[test]
@@ -2211,5 +2405,172 @@ mod tests {
         assert!(rt.state.preview.selected_blur.is_none());
         assert!(rt.state.inspector_ui.selected_caption.is_none());
         assert!(rt.state.inspector_ui.selected_keystroke.is_none());
+    }
+
+    #[test]
+    fn overlapping_caption_and_keystroke_pack_into_separate_text_subrows() {
+        let mut rt = runtime(1440.0, 900.0);
+        tall_timeline(&mut rt);
+        rt.update(|s, _| {
+            // Caption 1s..3s and keystroke 2s..3s overlap in time.
+            let mut project = edit::add_caption_at(s.store.project(), 1.0);
+            project = edit::add_keystroke_at(&project, 2.0);
+            s.store = ezdit_model::Store::new(project);
+        });
+        rt.frame(0.05);
+
+        let (text_rect, _) = rt.presented("timeline/lane/text").expect("TEXT lane");
+        let caption_id = rt.state.store.project().captions[0].id.clone();
+        let keystroke_id = rt
+            .state
+            .store
+            .project()
+            .keystrokes
+            .as_deref()
+            .expect("chips")[0]
+            .id
+            .clone();
+        let (caption_rect, _) = rt
+            .presented(&format!("timeline/segment/caption/{caption_id}"))
+            .expect("caption pill");
+        let (key_rect, _) = rt
+            .presented(&format!("timeline/segment/keystroke/{keystroke_id}"))
+            .expect("keystroke pill");
+        for rect in [caption_rect, key_rect] {
+            assert!(
+                rect[1] >= text_rect[1] && rect[1] + rect[3] <= text_rect[1] + text_rect[3],
+                "both pills render inside the one TEXT lane: {rect:?} in {text_rect:?}"
+            );
+        }
+        assert!(
+            (caption_rect[1] - key_rect[1]).abs() > 4.0,
+            "overlapping pills land on different sub-rows: {caption_rect:?} vs {key_rect:?}"
+        );
+    }
+
+    #[test]
+    fn fade_in_pin_drag_sets_the_video_fade_as_one_undo_entry() {
+        let mut rt = runtime(1440.0, 900.0);
+        let id = ClipId::from("clip-screen");
+        let before = edit::clip_fades(rt.state.store.project().find_clip(&id).expect("clip")).0;
+        let history = rt.state.store.history_len();
+        drag(&mut rt, "timeline/clip/clip-screen/fade-in", 70.0, 0.0);
+        let after = edit::clip_fades(rt.state.store.project().find_clip(&id).expect("clip")).0;
+        assert!(
+            (after - before - 1.0).abs() < 0.2,
+            "70px at 70px/s grows fade-in by ~1s: {before} -> {after}"
+        );
+        assert_eq!(
+            rt.state.store.history_len(),
+            history + 1,
+            "one drag = one undo entry"
+        );
+        rt.state.undo();
+        rt.frame(0.15);
+        let restored = edit::clip_fades(rt.state.store.project().find_clip(&id).expect("clip")).0;
+        assert!(
+            (restored - before).abs() < 1e-9,
+            "undo restores the fade-in"
+        );
+    }
+
+    #[test]
+    fn fade_out_pin_drag_sets_the_audio_fade_as_one_undo_entry() {
+        let mut rt = runtime(1440.0, 900.0);
+        // Zoom out so the 27 s clip's right edge (and its fade-out pin) is on screen.
+        rt.update(|s, _| {
+            s.timeline.pixels_per_second = 30.0;
+            s.timeline.target_pixels_per_second = 30.0;
+            s.timeline.scroll_left = 0.0;
+            s.timeline.target_scroll_left = 0.0;
+        });
+        rt.frame(0.05);
+        let id = ClipId::from("clip-narration");
+        let before = edit::clip_fades(rt.state.store.project().find_clip(&id).expect("clip")).1;
+        let history = rt.state.store.history_len();
+        drag(&mut rt, "timeline/clip/clip-narration/fade-out", -30.0, 0.0);
+        let clip = rt.state.store.project().find_clip(&id).expect("clip");
+        let after = edit::clip_fades(clip).1;
+        assert!(
+            (after - before - 1.0).abs() < 0.2,
+            "dragging the fade-out pin left 30px at 30px/s grows the audio fade-out by ~1s: {before} -> {after}"
+        );
+        assert_eq!(clip.fade_out, after, "audio fade-out uses the audio field");
+        assert_eq!(
+            rt.state.store.history_len(),
+            history + 1,
+            "one drag = one undo entry"
+        );
+    }
+
+    #[test]
+    fn fade_curve_and_pins_render_on_a_faded_clip() {
+        let mut rt = runtime(1440.0, 900.0);
+        tall_timeline(&mut rt);
+        let id = ClipId::from("clip-screen");
+        rt.update(|s, _| {
+            let mut project = edit::set_clip_fade(s.store.project(), &id, Edge::Start, 0.5);
+            project = edit::set_clip_fade(&project, &id, Edge::End, 0.5);
+            s.store = ezdit_model::Store::new(project);
+        });
+        rt.frame(0.05);
+
+        assert!(
+            rt.find("timeline/clip/clip-screen/fade-curve").is_some(),
+            "the shaded fade ramp is painted on the clip"
+        );
+        let (clip_rect, _) = rt.presented("timeline/clip/clip-screen").expect("clip");
+        let (pin_rect, _) = rt
+            .presented("timeline/clip/clip-screen/fade-in")
+            .expect("fade-in pin");
+        let pin_center_x = pin_rect[0] + pin_rect[2] * 0.5;
+        let expected_x = clip_rect[0] + (0.5 * rt.state.timeline.pixels_per_second) as f32;
+        assert!(
+            (pin_center_x - expected_x).abs() < 6.0,
+            "fade-in pin sits fade_in_px from the clip's left edge: {pin_center_x} vs {expected_x}"
+        );
+        assert!(
+            pin_rect[1] < clip_rect[1] + clip_rect[3] * 0.5,
+            "the pin lives in the clip's top band"
+        );
+        assert!(
+            rt.presented("timeline/clip/clip-screen/fade-out").is_some(),
+            "fade-out pin renders too"
+        );
+    }
+
+    #[test]
+    fn timeline_auto_fits_all_lanes_until_the_splitter_is_dragged() {
+        let mut rt = runtime(1280.0, 800.0);
+        assert!(
+            rt.state.timeline_h_auto,
+            "height auto-fits until a manual resize"
+        );
+        let content = content_height(&rt.state);
+        let viewport = f64::from(rt.state.timeline_h) - TIMELINE_TOOLBAR_HEIGHT - RULER_HEIGHT;
+        assert!(
+            content <= viewport + 1.0,
+            "every lane fits without vertical scrolling: content {content} > viewport {viewport} (h={})",
+            rt.state.timeline_h
+        );
+        assert!(
+            f64::from(rt.state.timeline_h) <= 800.0 * 0.48 + 1.0,
+            "auto height stays within 48% of the window: {}",
+            rt.state.timeline_h
+        );
+
+        let before = rt.state.timeline_h;
+        drag(&mut rt, "timeline-splitter", 0.0, -60.0);
+        assert!(
+            !rt.state.timeline_h_auto,
+            "the splitter takes manual control"
+        );
+        let manual = rt.state.timeline_h;
+        assert!(manual > before + 20.0, "splitter drag grew the timeline");
+        rt.frame(0.1);
+        assert!(
+            (rt.state.timeline_h - manual).abs() < 0.5,
+            "the manual height is preserved across frames"
+        );
     }
 }

@@ -27,8 +27,8 @@ pub const LABEL_WIDTH: f64 = LANE_LABEL_WIDTH;
 pub enum LaneAddMenu {
     /// The Effects lane `+` menu (Add Zoom / Add Blur).
     Effects,
-    /// The Captions lane `+` menu (Add caption / Generate captions).
-    Captions,
+    /// The unified TEXT lane `+` menu (Add caption / Add keystroke / Generate captions).
+    Text,
 }
 
 /// Which edge of a block a trim gesture moves.
@@ -161,6 +161,19 @@ pub struct SegmentDrag {
     pub end_on_timeline: f64,
 }
 
+/// An in-flight fade-pin drag on a clip.
+#[derive(Clone, Debug)]
+pub struct FadeDrag {
+    /// Project snapshot taken when the press started.
+    pub original: Project,
+    /// The clip whose fade is being dragged.
+    pub clip_id: ClipId,
+    /// Which pin is grabbed: start = fade-in, end = fade-out.
+    pub edge: Edge,
+    /// The fade duration when the press started, in seconds.
+    pub origin_fade: f64,
+}
+
 /// A live marquee / rubber-band box in lane-space points.
 #[derive(Clone, Debug)]
 pub struct Marquee {
@@ -197,6 +210,8 @@ pub enum Drag {
     Clip(ClipDrag),
     /// A clip edge is being trimmed.
     Trim(TrimDrag),
+    /// A clip fade pin is being dragged.
+    Fade(FadeDrag),
     /// A zoom, caption, keystroke or blur block is being moved or trimmed.
     Segment(SegmentDrag),
     /// A rubber-band box is selecting clips on the lanes.
@@ -767,6 +782,22 @@ impl TimelineState {
             original: project.clone(),
             clip_id: clip_id.clone(),
             edge,
+        }));
+    }
+
+    /// Starts a fade-pin drag, capturing the fade the pin sits at.
+    pub fn begin_fade(
+        &mut self,
+        project: &Project,
+        clip_id: &ClipId,
+        edge: Edge,
+        origin_fade: f64,
+    ) {
+        self.drag = Some(Drag::Fade(FadeDrag {
+            original: project.clone(),
+            clip_id: clip_id.clone(),
+            edge,
+            origin_fade,
         }));
     }
 

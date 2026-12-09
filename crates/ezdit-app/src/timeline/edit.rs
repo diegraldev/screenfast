@@ -85,6 +85,54 @@ pub fn trim_clip(project: &Project, clip_id: &ClipId, edge: Edge, time: f64) -> 
     touch(project, tracks)
 }
 
+/// The `(fade_in, fade_out)` pair a clip actually renders with: audio clips ramp their
+/// gain, visual clips ramp against black.
+#[must_use]
+pub fn clip_fades(clip: &ezdit_model::Clip) -> (f64, f64) {
+    if clip.kind == ezdit_model::ClipKind::Audio {
+        (clip.fade_in, clip.fade_out)
+    } else {
+        (clip.video_fade_in, clip.video_fade_out)
+    }
+}
+
+/// Sets one side of a clip's fade, clamped to `[0, duration - other_fade]` so the two
+/// ramps never overlap. Returns the input unchanged for locked tracks, missing clips and
+/// no-ops, so callers can wrap a whole pin drag in one store transaction.
+#[must_use]
+pub fn set_clip_fade(project: &Project, clip_id: &ClipId, edge: Edge, value: f64) -> Project {
+    let Some(track) = project.find_track_of_clip(clip_id) else {
+        return project.clone();
+    };
+    if track.locked {
+        return project.clone();
+    }
+    let Some(clip) = project.find_clip(clip_id) else {
+        return project.clone();
+    };
+    let (fade_in, fade_out) = clip_fades(clip);
+    let (current, other) = match edge {
+        Edge::Start => (fade_in, fade_out),
+        Edge::End => (fade_out, fade_in),
+    };
+    let clamped = ezdit_editor::clamp_fade(value, clip.duration, other);
+    if (clamped - current).abs() < 1e-9 {
+        return project.clone();
+    }
+    let fades = match edge {
+        Edge::Start => ezdit_model::ClipFades {
+            fade_in: Some(clamped),
+            fade_out: None,
+        },
+        Edge::End => ezdit_model::ClipFades {
+            fade_in: None,
+            fade_out: Some(clamped),
+        },
+    };
+    let next = ezdit_model::set_clip_fades(&std::sync::Arc::new(project.clone()), clip_id, fades);
+    (*next).clone()
+}
+
 /// Moves a lane block to a new start time, preserving its length.
 #[must_use]
 pub fn move_segment(project: &Project, target: &SegmentRef, start: f64) -> Project {
@@ -415,6 +463,58 @@ mod tests {
         let id = ClipId::from("clip-screen");
         let trimmed = trim_clip(&project, &id, Edge::Start, 0.0);
         assert_eq!(trimmed, project);
+    }
+
+    #[test]
+    fn fade_pins_clamp_against_the_other_fade_and_the_clip_duration() {
+        let project = create_demo_project();
+        let id = ClipId::from("clip-screen"); // 27 s screen clip, video fades
+        // Fade-in grows freely…
+        let faded = set_clip_fade(&project, &id, Edge::Start, 2.0);
+        let clip = faded.find_clip(&id).expect("clip");
+        assert!((clip_fades(clip).0 - 2.0).abs() < 1e-9);
+        assert_eq!(
+            clip.fade_in, 0.15,
+            "visual clips keep their audio fades untouched"
+        );
+        // …but never past the clip end minus the existing fade-out.
+        let out = set_clip_fade(&faded, &id, Edge::End, 3.0);
+        let clamped = set_clip_fade(&out, &id, Edge::Start, 100.0);
+        let clip = clamped.find_clip(&id).expect("clip");
+        let (fade_in, fade_out) = clip_fades(clip);
+        assert!(
+            (fade_in + fade_out - clip.duration).abs() < 1e-9,
+            "ramps meet but never overlap: {fade_in} + {fade_out} of {}",
+            clip.duration
+        );
+        // Negative drags clamp to zero.
+        let zeroed = set_clip_fade(&clamped, &id, Edge::Start, -5.0);
+        assert_eq!(clip_fades(zeroed.find_clip(&id).expect("clip")).0, 0.0);
+    }
+
+    #[test]
+    fn audio_fade_pins_use_the_audio_fade_fields() {
+        let project = create_demo_project();
+        let id = ClipId::from("clip-mic");
+        let faded = set_clip_fade(&project, &id, Edge::End, 0.75);
+        let clip = faded.find_clip(&id).expect("clip");
+        assert!((clip.fade_out - 0.75).abs() < 1e-9);
+        assert_eq!(
+            clip.video_fade_out, 0.0,
+            "audio clips keep their video fades untouched"
+        );
+    }
+
+    #[test]
+    fn no_op_fade_edits_return_the_same_project() {
+        let project = create_demo_project();
+        let id = ClipId::from("clip-screen");
+        let current = clip_fades(project.find_clip(&id).expect("clip")).0;
+        assert_eq!(set_clip_fade(&project, &id, Edge::Start, current), project);
+        assert_eq!(
+            set_clip_fade(&project, &ClipId::from("missing"), Edge::Start, 1.0),
+            project
+        );
     }
 
     #[test]

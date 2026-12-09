@@ -5,7 +5,9 @@
 //! timeline zero directly after the label column.
 
 use ezdit_editor::TrackLayout;
-use ezdit_editor::timeline_math::{MAX_PIXELS_PER_SECOND, MIN_PIXELS_PER_SECOND};
+use ezdit_editor::timeline_math::{
+    MAX_PIXELS_PER_SECOND, MIN_PIXELS_PER_SECOND, RULER_HEIGHT, TIMELINE_TOOLBAR_HEIGHT,
+};
 use ezdit_model::{Track, TrackKind};
 
 /// Name prefix shared by the generated click and typing sound tracks.
@@ -123,13 +125,155 @@ pub fn merge_sfx_rows(mut layout: TrackLayout, tracks: &[Track]) -> TrackLayout 
     layout
 }
 
-/// The exact stacked lane height: layout rows and keys.
+/// The exact stacked lane height: layout rows plus any extra the unified TEXT lane
+/// needs beyond the captions row already counted in `layout.total_height`.
 ///
 /// This deliberately has no phantom padding: `scroll_top` may only reach
 /// `content_height - viewport_height`, so the last row can never reveal empty space.
 #[must_use]
-pub fn content_height(layout: &TrackLayout, keys_height: f64) -> f64 {
-    layout.total_height + keys_height
+pub fn content_height(layout: &TrackLayout, extra_height: f64) -> f64 {
+    layout.total_height + extra_height
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unified TEXT lane (captions + keystrokes share one lane, packed into sub-rows)
+// ---------------------------------------------------------------------------------------------
+
+/// Smallest height of the unified TEXT lane (one sub-row of pills).
+pub const TEXT_LANE_MIN_HEIGHT: f64 = 30.0;
+/// Vertical padding above and below the TEXT pills.
+pub const TEXT_PAD_Y: f64 = 3.0;
+/// Height of one TEXT pill when the lane packs several sub-rows.
+pub const TEXT_PILL_HEIGHT: f64 = 20.0;
+/// Gap between stacked TEXT sub-rows.
+pub const TEXT_PILL_GAP: f64 = 4.0;
+
+/// Greedily packs time spans into sub-rows so overlapping blocks never obscure each other.
+///
+/// Spans are considered in start order (ties broken by end, then input order for stability);
+/// each span takes the first sub-row whose last block ends at or before its start. Returns the
+/// sub-row index per input span (in input order) plus the number of sub-rows used (at least 1).
+#[must_use]
+pub fn pack_text_rows(spans: &[(f64, f64)]) -> (Vec<usize>, usize) {
+    let mut order: Vec<usize> = (0..spans.len()).collect();
+    order.sort_by(|&a, &b| {
+        spans[a]
+            .0
+            .total_cmp(&spans[b].0)
+            .then_with(|| spans[a].1.total_cmp(&spans[b].1))
+            .then_with(|| a.cmp(&b))
+    });
+    let mut rows = vec![0usize; spans.len()];
+    let mut row_ends: Vec<f64> = Vec::new();
+    for index in order {
+        let (start, end) = spans[index];
+        let row = row_ends
+            .iter()
+            .position(|&last_end| last_end <= start + 1e-9)
+            .unwrap_or_else(|| {
+                row_ends.push(end);
+                row_ends.len() - 1
+            });
+        if row_ends[row] < end {
+            row_ends[row] = end;
+        }
+        rows[index] = row;
+    }
+    (rows, row_ends.len().max(1))
+}
+
+/// Height of the unified TEXT lane for a given number of packed sub-rows.
+#[must_use]
+pub fn text_lane_height(rows: usize) -> f64 {
+    if rows <= 1 {
+        TEXT_LANE_MIN_HEIGHT
+    } else {
+        let rows = rows as f64;
+        2.0 * TEXT_PAD_Y + rows * TEXT_PILL_HEIGHT + (rows - 1.0) * TEXT_PILL_GAP
+    }
+}
+
+/// `(y, height)` of a TEXT pill inside its lane for sub-row `row` of `rows`.
+#[must_use]
+pub fn text_pill_rect(row: usize, rows: usize, lane_height: f64) -> (f64, f64) {
+    if rows <= 1 {
+        (TEXT_PAD_Y, (lane_height - 2.0 * TEXT_PAD_Y).max(1.0))
+    } else {
+        (
+            TEXT_PAD_Y + row as f64 * (TEXT_PILL_HEIGHT + TEXT_PILL_GAP),
+            TEXT_PILL_HEIGHT,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fade pins on clips
+// ---------------------------------------------------------------------------------------------
+
+/// Diameter of a clip's fade pin in points.
+pub const FADE_PIN_SIZE: f32 = 12.0;
+/// Distance of the fade pins from the clip's top edge.
+pub const FADE_PIN_TOP: f32 = 2.0;
+
+/// Pin centres for a clip of `width` points: fade-in sits `fade_in_px` from the left edge,
+/// fade-out sits `fade_out_px` from the right edge. Centres stay inside the clip so a zero
+/// fade still leaves a grabbable handle at the corner.
+#[must_use]
+pub fn fade_pin_centers(width: f32, fade_in_px: f64, fade_out_px: f64) -> (f32, f32) {
+    let half = FADE_PIN_SIZE * 0.5;
+    if width <= FADE_PIN_SIZE {
+        let centre = width * 0.5;
+        return (centre, centre);
+    }
+    let in_x = (fade_in_px as f32).clamp(half, width - half);
+    let out_x = (width - fade_out_px as f32).clamp(half, width - half);
+    (in_x, out_x)
+}
+
+/// Raw (unclamped) fade duration after dragging a pin by `dx` points at `pixels_per_second`.
+/// The caller clamps with [`ezdit_editor::clamp_fade`] against the other fade.
+#[must_use]
+pub fn fade_drag_value(origin_fade: f64, dx: f32, pixels_per_second: f64, is_start: bool) -> f64 {
+    let pps = if pixels_per_second.is_finite() && pixels_per_second > 0.0 {
+        pixels_per_second
+    } else {
+        1.0
+    };
+    let delta = f64::from(dx) / pps;
+    if is_start {
+        origin_fade + delta
+    } else {
+        origin_fade - delta
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Responsive auto-fit timeline height
+// ---------------------------------------------------------------------------------------------
+
+/// Breathing room below the last lane when the timeline auto-fits the window.
+pub const TIMELINE_BREATHING: f64 = 8.0;
+/// The auto-fitted timeline never exceeds this fraction of the window height.
+pub const TIMELINE_WINDOW_FRACTION: f64 = 0.48;
+/// Floor for the auto-fitted timeline height.
+pub const TIMELINE_AUTO_MIN: f64 = 200.0;
+
+/// Height that shows every lane without vertical scrolling: toolbar + ruler + lane stack +
+/// breathing room, capped at [`TIMELINE_WINDOW_FRACTION`] of the window and clamped to
+/// `[TIMELINE_AUTO_MIN, TIMELINE_MAX]`. A non-positive window height means "unknown", so the
+/// needed height wins.
+#[must_use]
+pub fn auto_timeline_height(content_height: f64, window_height: f32) -> f32 {
+    let needed =
+        TIMELINE_TOOLBAR_HEIGHT + RULER_HEIGHT + content_height.max(0.0) + TIMELINE_BREATHING;
+    let capped = if window_height.is_finite() && window_height > 0.0 {
+        needed.min(f64::from(window_height) * TIMELINE_WINDOW_FRACTION)
+    } else {
+        needed
+    };
+    capped
+        .max(TIMELINE_AUTO_MIN)
+        .min(crate::theme::metrics::TIMELINE_MAX as f64) as f32
 }
 
 #[cfg(test)]
@@ -225,6 +369,97 @@ mod tests {
             (merged.captions_top - (layout.captions_top - layout.rows[1].height)).abs() < 1e-9,
             "lanes below move up by the removed height"
         );
+    }
+
+    #[test]
+    fn text_rows_pack_overlaps_into_separate_subrows() {
+        // Caption 1-3s and keystroke 2-2.5s overlap: different sub-rows.
+        let (rows, count) = pack_text_rows(&[(1.0, 3.0), (2.0, 2.5), (5.0, 6.0)]);
+        assert_eq!(count, 2);
+        assert_ne!(rows[0], rows[1], "overlapping blocks never share a sub-row");
+        assert_eq!(
+            rows[2], rows[0],
+            "a later block reuses the freed first sub-row"
+        );
+        // Adjacent (touching) blocks may share a sub-row.
+        let (rows, count) = pack_text_rows(&[(0.0, 1.0), (1.0, 2.0)]);
+        assert_eq!(count, 1);
+        assert_eq!(rows, vec![0, 0]);
+        // No blocks still reports one lane row.
+        let (rows, count) = pack_text_rows(&[]);
+        assert!(rows.is_empty());
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn text_lane_height_grows_with_subrows() {
+        assert_eq!(text_lane_height(0), TEXT_LANE_MIN_HEIGHT);
+        assert_eq!(text_lane_height(1), TEXT_LANE_MIN_HEIGHT);
+        let two = text_lane_height(2);
+        assert!(two > TEXT_LANE_MIN_HEIGHT);
+        let (y0, h0) = text_pill_rect(0, 2, two);
+        let (y1, h1) = text_pill_rect(1, 2, two);
+        assert_eq!(h0, TEXT_PILL_HEIGHT);
+        assert_eq!(h1, TEXT_PILL_HEIGHT);
+        assert!(
+            y1 >= y0 + h0 + TEXT_PILL_GAP - 1e-9,
+            "sub-rows never overlap"
+        );
+        assert!(
+            (y1 + h1 + TEXT_PAD_Y - two).abs() < 1e-9,
+            "pills fit inside the lane"
+        );
+        let (_, single_h) = text_pill_rect(0, 1, TEXT_LANE_MIN_HEIGHT);
+        assert_eq!(single_h, TEXT_LANE_MIN_HEIGHT - 2.0 * TEXT_PAD_Y);
+    }
+
+    #[test]
+    fn fade_pins_sit_at_the_fade_edges_and_stay_inside_the_clip() {
+        let (in_x, out_x) = fade_pin_centers(400.0, 70.0, 140.0);
+        assert!(
+            (in_x - 70.0).abs() < 1e-4,
+            "fade-in pin at fade_in_px: {in_x}"
+        );
+        assert!(
+            (out_x - 260.0).abs() < 1e-4,
+            "fade-out pin at width-fade_out_px: {out_x}"
+        );
+        // Zero fades park the pins at the corners, still grabbable.
+        let (in_x, out_x) = fade_pin_centers(400.0, 0.0, 0.0);
+        assert!((in_x - FADE_PIN_SIZE * 0.5).abs() < 1e-4);
+        assert!((out_x - (400.0 - FADE_PIN_SIZE * 0.5)).abs() < 1e-4);
+        // Oversized fades clamp inside the clip.
+        let (in_x, out_x) = fade_pin_centers(400.0, 10_000.0, 10_000.0);
+        assert!(in_x <= 400.0 - FADE_PIN_SIZE * 0.5 && out_x >= FADE_PIN_SIZE * 0.5);
+    }
+
+    #[test]
+    fn fade_drag_value_moves_with_the_pointer_direction() {
+        // Dragging the fade-in pin right (70 px at 70 px/s) grows the fade by 1 s.
+        assert!((fade_drag_value(0.5, 70.0, 70.0, true) - 1.5).abs() < 1e-9);
+        // Dragging the fade-out pin left grows the fade-out.
+        assert!((fade_drag_value(0.5, -70.0, 70.0, false) - 1.5).abs() < 1e-9);
+        // Dragging either pin toward its clip edge shrinks toward zero (clamped by caller).
+        assert!(fade_drag_value(0.5, -70.0, 70.0, true) < 0.0);
+        assert!(fade_drag_value(1.0, 35.0, 70.0, true).is_finite());
+    }
+
+    #[test]
+    fn auto_height_fits_every_lane_until_the_window_cap() {
+        // Needed: 36 toolbar + 28 ruler + 262 lanes + 8 breathing = 334.
+        let fitted = auto_timeline_height(262.0, 900.0);
+        assert!(
+            (fitted - 334.0).abs() < 0.01,
+            "fits content exactly: {fitted}"
+        );
+        // Small window: capped at 48% of the window height.
+        let capped = auto_timeline_height(262.0, 500.0);
+        assert!((capped - 240.0).abs() < 0.01, "48% of 500: {capped}");
+        // Tiny window: the 200 pt floor wins over the cap.
+        assert_eq!(auto_timeline_height(262.0, 300.0), TIMELINE_AUTO_MIN as f32);
+        // Unknown window height: needed height wins, clamped to the panel maximum.
+        let huge = auto_timeline_height(10_000.0, 0.0);
+        assert_eq!(huge, crate::theme::metrics::TIMELINE_MAX);
     }
 
     #[test]

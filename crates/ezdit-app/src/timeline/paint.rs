@@ -4,6 +4,7 @@
 //! call and never allocates element nodes for every tick.
 
 use ezdit_editor::{RulerTick, time_to_x};
+use rune::shape::Path;
 use rune::{Color, Shape};
 
 /// Ruler tick marks.
@@ -44,6 +45,90 @@ pub fn ruler_shape(
     shape
 }
 
+/// Smoothstep easing used by the fade curves: `0` at 0, `1` at 1, flat at both ends.
+#[must_use]
+pub fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Points of the fade-in envelope across a clip of `width` x `height`: starts silent at the
+/// bottom-left corner and eases up to full height at `fade_in_px`.
+#[must_use]
+pub fn fade_in_points(width: f32, height: f32, fade_in_px: f64) -> Vec<[f32; 2]> {
+    let fade = (fade_in_px as f32).clamp(0.0, width.max(0.0));
+    const SEGMENTS: usize = 14;
+    (0..=SEGMENTS)
+        .map(|i| {
+            let t = i as f32 / SEGMENTS as f32;
+            [t * fade, height * (1.0 - smoothstep(t))]
+        })
+        .collect()
+}
+
+/// Points of the fade-out envelope: full height until `width - fade_out_px`, easing down to
+/// silence at the bottom-right corner.
+#[must_use]
+pub fn fade_out_points(width: f32, height: f32, fade_out_px: f64) -> Vec<[f32; 2]> {
+    let fade = (fade_out_px as f32).clamp(0.0, width.max(0.0));
+    const SEGMENTS: usize = 14;
+    (0..=SEGMENTS)
+        .map(|i| {
+            let t = i as f32 / SEGMENTS as f32;
+            [width - fade + t * fade, height * smoothstep(t)]
+        })
+        .collect()
+}
+
+/// The fade envelope painted on a clip: a shaded ramp over each fading edge plus a crisp
+/// curve stroke along the envelope. Zero-length fades paint nothing.
+#[must_use]
+pub fn fade_shape(
+    width: f32,
+    height: f32,
+    fade_in_px: f64,
+    fade_out_px: f64,
+    fill: Color,
+    line: Color,
+) -> Shape {
+    let mut shape = Shape::new();
+    if width <= 0.0 || height <= 0.0 {
+        return shape;
+    }
+    let in_points = fade_in_points(width, height, fade_in_px);
+    if fade_in_px > 0.5 {
+        let mut polygon = vec![[0.0, 0.0]];
+        polygon.extend(in_points.iter().copied());
+        polygon.push([in_points.last().map_or(0.0, |p| p[0]), 0.0]);
+        shape = shape.fill(polygon, fill);
+        let path = points_to_path(&in_points);
+        shape = shape.stroke_path(&path, 1.5, rune::LineCap::Round, line);
+    }
+    let out_points = fade_out_points(width, height, fade_out_px);
+    if fade_out_px > 0.5 {
+        let start_x = out_points.first().map_or(width, |p| p[0]);
+        let mut polygon = vec![[start_x, 0.0]];
+        polygon.extend(out_points.iter().copied());
+        polygon.push([width, 0.0]);
+        shape = shape.fill(polygon, fill);
+        let path = points_to_path(&out_points);
+        shape = shape.stroke_path(&path, 1.5, rune::LineCap::Round, line);
+    }
+    shape
+}
+
+fn points_to_path(points: &[[f32; 2]]) -> Path {
+    let mut path = Path::new();
+    for (index, point) in points.iter().enumerate() {
+        path = if index == 0 {
+            path.move_to(*point)
+        } else {
+            path.line_to(*point)
+        };
+    }
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,5 +147,40 @@ mod tests {
             Color::WHITE,
         );
         assert!(!shape.ops.is_empty());
+    }
+
+    #[test]
+    fn fade_curves_ease_between_silence_and_full_height() {
+        let in_points = fade_in_points(200.0, 40.0, 100.0);
+        assert_eq!(in_points[0], [0.0, 40.0], "fade-in starts silent (bottom)");
+        let last = *in_points.last().expect("points");
+        assert!(
+            (last[0] - 100.0).abs() < 1e-4 && last[1].abs() < 1e-4,
+            "ends at full height"
+        );
+        for pair in in_points.windows(2) {
+            assert!(pair[1][0] >= pair[0][0] && pair[1][1] <= pair[0][1] + 1e-6);
+        }
+        let out_points = fade_out_points(200.0, 40.0, 100.0);
+        assert_eq!(
+            out_points[0],
+            [100.0, 0.0],
+            "fade-out starts at full height"
+        );
+        let last = *out_points.last().expect("points");
+        assert!((last[0] - 200.0).abs() < 1e-4 && (last[1] - 40.0).abs() < 1e-4);
+        // Oversized fades clamp to the clip width.
+        let clamped = fade_in_points(200.0, 40.0, 9_999.0);
+        assert!((clamped.last().expect("points")[0] - 200.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn fade_shape_is_empty_without_fades_and_paints_with_them() {
+        let none = fade_shape(200.0, 40.0, 0.0, 0.0, Color::BLACK, Color::WHITE);
+        assert!(none.is_empty(), "zero fades paint nothing");
+        let faded = fade_shape(200.0, 40.0, 70.0, 70.0, Color::BLACK, Color::WHITE);
+        assert!(!faded.is_empty(), "non-zero fades shade both ramps");
+        let only_in = fade_shape(200.0, 40.0, 70.0, 0.0, Color::BLACK, Color::WHITE);
+        assert!(!only_in.is_empty());
     }
 }

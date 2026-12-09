@@ -125,6 +125,9 @@ pub struct App {
     pub inspector_w: f32,
     /// Timeline height in points.
     pub timeline_h: f32,
+    /// Whether the timeline height still auto-fits the window and lane stack (until the
+    /// user manually drags the timeline splitter).
+    pub timeline_h_auto: bool,
     /// Inspector and export settings.
     pub settings: Settings,
     /// Frame timing.
@@ -275,6 +278,7 @@ impl App {
             media_w_auto: true,
             inspector_w: metrics::INSPECTOR_W,
             timeline_h: metrics::TIMELINE_H,
+            timeline_h_auto: true,
             settings: shell_settings,
             perf: Perf::default(),
             timeline: crate::timeline::TimelineState::new(),
@@ -335,6 +339,10 @@ impl App {
             last_clock: 0.0,
         };
         app.last_project_arc = app.store.project_arc();
+        // Auto-fit starts from the needed height for this document, so the very first
+        // frame already lays out at the right height (no one-frame settle); the window
+        // cap applies on the first root layout once the window size is known.
+        app.timeline_h = crate::timeline::auto_timeline_height(&app, 0.0);
         app.commands = commands();
         app.refresh_captions_summary();
         app.sync_settings_state_from_app();
@@ -430,6 +438,20 @@ impl App {
         };
         self.inspector_ui.open_context(context);
         self.collapse.media = false;
+    }
+
+    /// Shrinks or grows the timeline to fit every lane in the current window (toolbar +
+    /// ruler + lane stack + breathing room, capped at 48% of the window height) until the
+    /// user manually drags the timeline splitter; a manual height is then preserved,
+    /// clamped to the panel bounds by the splitter itself.
+    pub fn responsive_window(&mut self, window_width: f32, window_height: f32) {
+        self.responsive_panel_width(window_width);
+        if self.timeline_h_auto && !self.collapse.timeline {
+            let target = crate::timeline::auto_timeline_height(self, window_height);
+            if (target - self.timeline_h).abs() > 0.5 {
+                self.timeline_h = target;
+            }
+        }
     }
 
     /// Keeps the options panel generous on first layout, then respects the splitter.
@@ -1629,6 +1651,9 @@ impl App {
                 if matches!(target, Resize::Media) {
                     self.media_w_auto = false;
                 }
+                if matches!(target, Resize::Timeline) {
+                    self.timeline_h_auto = false;
+                }
                 self.resize_origin = match target {
                     Resize::Media => self.media_w,
                     Resize::Inspector => self.inspector_w,
@@ -2699,6 +2724,7 @@ fn view_body(app: &App) -> El {
         .h_full()
         .fill(p.canvas)
         .clip_rounded(0.0)
+        .on_layout(|s: &mut App, rect: [f32; 4]| s.responsive_window(rect[2], rect[3]))
         .on_drop_files(|s: &mut App, files, _tx| s.queue_import_paths(files.to_vec()))
         .on_drop_hover(|s: &mut App, over, _tx| s.media_library.set_dragging(over))
         .child(shell::header(app))

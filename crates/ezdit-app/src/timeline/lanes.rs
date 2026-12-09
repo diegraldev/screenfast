@@ -520,99 +520,77 @@ pub(super) fn divider_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
     )
 }
 
-/// Caption lane with editable caption blocks.
-pub(super) fn captions_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> El {
+/// The unified TEXT lane: captions (sky-cyan) and keystrokes (gold) share one lane,
+/// packed into sub-rows so overlapping blocks never obscure each other.
+pub(super) fn text_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> El {
     let p = palette();
-    let height = layout.captions_height;
+    let project = app.store.project();
+    let height = super::text_lane_height_for(project, layout);
     let top = layout.captions_top - scroll_top;
     let label = row()
         .grow(1.0)
         .items_center()
         .gap(6.0)
         .child(rune::icon(&icons::Captions, 12.0).color(p.accent_caption))
-        .child(tile_label("CAPTIONS"))
+        .child(tile_label("TEXT"))
         .child(el().grow(1.0))
         .child(
             lane_action(
-                "Add caption options",
+                "Add text at playhead",
                 &icons::Plus,
-                "Add a caption or generate captions",
-                |s: &mut App| s.timeline.toggle_add_menu(LaneAddMenu::Captions),
+                "Add a caption or keystroke at the playhead",
+                |s: &mut App| s.timeline.toggle_add_menu(LaneAddMenu::Text),
             )
-            .key("timeline/lane/captions/add"),
+            .key("timeline/lane/text/add"),
         );
     let mut blocks = Vec::new();
-    let range = app.timeline.visible_range();
     if !layout.captions_collapsed {
-        for caption in &app.store.project().captions {
-            let duration = caption.end - caption.start;
-            if !clip_intersects_range(caption.start, duration, range) {
+        let spans = super::text_spans(project);
+        let (rows, row_count) = super::geometry::pack_text_rows(&spans);
+        let range = app.timeline.visible_range();
+        for (index, caption) in project.captions.iter().enumerate() {
+            if !clip_intersects_range(caption.start, caption.end - caption.start, range) {
                 continue;
             }
-            blocks.push(segment_view(
+            let rect = super::geometry::text_pill_rect(rows[index], row_count, height);
+            blocks.push(super::segment_view_at(
                 app,
                 &SegmentRef::Caption(caption.id.clone()),
                 caption.start,
                 caption.end,
                 caption.text.clone(),
                 p.accent_caption,
-                height,
+                rect,
+            ));
+        }
+        let keystroke_offset = project.captions.len();
+        for (index, chip) in project
+            .keystrokes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            if !clip_intersects_range(chip.start, chip.end - chip.start, range) {
+                continue;
+            }
+            let rect =
+                super::geometry::text_pill_rect(rows[keystroke_offset + index], row_count, height);
+            blocks.push(super::segment_view_at(
+                app,
+                &SegmentRef::Keystroke(chip.id.clone()),
+                chip.start,
+                chip.end,
+                keystroke_title(chip),
+                p.accent_keys,
+                rect,
             ));
         }
     }
     lane(
         app,
-        "timeline/lane/captions".to_owned(),
+        "timeline/lane/text".to_owned(),
         top,
-        height,
-        label,
-        blocks,
-    )
-}
-
-/// Keystroke chip lane.
-pub(super) fn keys_lane(app: &App, top: f64, scroll_top: f64) -> El {
-    let p = palette();
-    let height = super::KEYS_LANE_HEIGHT;
-    let label = row()
-        .grow(1.0)
-        .items_center()
-        .gap(6.0)
-        .child(rune::icon(&icons::Keyboard, 12.0).color(p.accent_keys))
-        .child(tile_label("KEYS"))
-        .child(el().grow(1.0))
-        .child(lane_action(
-            "Add keystroke at playhead",
-            &icons::Plus,
-            "Add a keystroke chip at the playhead",
-            add_keystroke,
-        ));
-    let mut blocks = Vec::new();
-    let range = app.timeline.visible_range();
-    for chip in app
-        .store
-        .project()
-        .keystrokes
-        .as_deref()
-        .unwrap_or_default()
-    {
-        if !clip_intersects_range(chip.start, chip.end - chip.start, range) {
-            continue;
-        }
-        blocks.push(segment_view(
-            app,
-            &SegmentRef::Keystroke(chip.id.clone()),
-            chip.start,
-            chip.end,
-            keystroke_title(chip),
-            p.accent_keys,
-            height,
-        ));
-    }
-    lane(
-        app,
-        "timeline/lane/keys".to_owned(),
-        top - scroll_top,
         height,
         label,
         blocks,
@@ -652,8 +630,8 @@ pub(super) fn add_menu_popover(app: &App) -> Option<El> {
                     },
                 )),
         ),
-        LaneAddMenu::Captions => (
-            "timeline/lane/captions/add",
+        LaneAddMenu::Text => (
+            "timeline/lane/text/add",
             col()
                 .gap(2.0)
                 .child(ui::menu_row(
@@ -666,6 +644,18 @@ pub(super) fn add_menu_popover(app: &App) -> Option<El> {
                     |s: &mut App| {
                         s.timeline.add_menu = None;
                         super::add_caption(s);
+                    },
+                ))
+                .child(ui::menu_row(
+                    "timeline/add-menu/keystroke".to_owned(),
+                    &icons::Keyboard,
+                    "Add keystroke",
+                    "",
+                    "",
+                    false,
+                    |s: &mut App| {
+                        s.timeline.add_menu = None;
+                        add_keystroke(s);
                     },
                 ))
                 .child(ui::menu_row(
