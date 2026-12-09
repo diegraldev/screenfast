@@ -692,6 +692,14 @@ impl CombinedSource {
             && engine.asset_metadata(asset).is_some()
         {
             match engine.preview_frame(asset, source_time) {
+                Ok(Some(lease)) if lease.timestamp > source_time + 1e-3 => {
+                    // A frame from *after* the playhead (e.g. the frame left over from before a
+                    // seek backwards while the exact frame is still decoding) must not be shown:
+                    // keeping it froze the layer on the pre-seek picture until playback reached
+                    // it again. Drop it and let the pending decode land instead.
+                    self.frames.remove(asset);
+                    self.pending_frames = true;
+                }
                 Ok(Some(lease)) => {
                     if !lease.exact {
                         self.pending_frames = true;
@@ -716,6 +724,16 @@ impl CombinedSource {
                 }
                 Ok(None) => {
                     self.pending_frames = true;
+                    // No frame at or before the playhead yet: a prepared frame from later in
+                    // the file (left over from before a seek backwards) would freeze the layer
+                    // on the pre-seek picture, so drop it until the decode lands.
+                    if self
+                        .frames
+                        .get(asset)
+                        .is_some_and(|existing| existing.timestamp > source_time + 1e-3)
+                    {
+                        self.frames.remove(asset);
+                    }
                 }
                 Err(_) => {}
             }

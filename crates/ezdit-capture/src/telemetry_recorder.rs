@@ -254,6 +254,39 @@ impl InputCollector {
         }
     }
 
+    /// Rescales every stored normalized position onto a new surface size.
+    ///
+    /// The collector starts with a nominal 1920x1080 surface before the first captured frame
+    /// reveals the real (possibly window-sized) one; without this, relative pointer integration
+    /// divides by the wrong dimensions and the whole track is scaled/offset.
+    fn resize(&mut self, width: u32, height: u32) {
+        let new_width = f64::from(width.max(1));
+        let new_height = f64::from(height.max(1));
+        if new_width == self.width && new_height == self.height {
+            return;
+        }
+        let scale_x = self.width / new_width;
+        let scale_y = self.height / new_height;
+        self.last = (
+            (self.last.0 * scale_x).clamp(0.0, 1.0),
+            (self.last.1 * scale_y).clamp(0.0, 1.0),
+        );
+        for event in &mut self.events {
+            match event {
+                TelemetryEvent::Move { x, y, .. }
+                | TelemetryEvent::Down { x, y, .. }
+                | TelemetryEvent::Up { x, y, .. }
+                | TelemetryEvent::Wheel { x, y, .. } => {
+                    *x = (*x * scale_x).clamp(0.0, 1.0);
+                    *y = (*y * scale_y).clamp(0.0, 1.0);
+                }
+                TelemetryEvent::Key { .. } | TelemetryEvent::Cursor { .. } => {}
+            }
+        }
+        self.width = new_width;
+        self.height = new_height;
+    }
+
     fn rebase(&mut self, t: f64) -> f64 {
         // Backend events are stamped in seconds since the backend started (its own
         // `Instant` origin), never in recording-clock units, so the only sound epoch is the
@@ -423,6 +456,14 @@ impl TelemetryProvider for InputTelemetryProvider {
         }
     }
 
+    fn set_surface_size(&mut self, width: u32, height: u32) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        if let Ok(mut collector) = self.collector.lock() {
+            collector.resize(width, height);
+        }
+    }
+
     fn stop(&mut self) -> Result<Option<TelemetryTrack>, CaptureError> {
         self.active.store(false, Ordering::SeqCst);
         if !self.started {
@@ -520,6 +561,9 @@ impl TelemetryRecorder {
         self.height = height.max(1);
         self.mapping.width = f64::from(self.width);
         self.mapping.height = f64::from(self.height);
+        if let Some(provider) = self.provider.as_mut() {
+            provider.set_surface_size(width, height);
+        }
     }
 
     /// Records one HUD rectangle if it moved or the heartbeat elapsed.
@@ -919,6 +963,40 @@ mod tests {
             "post-pause event at {}",
             times[1]
         );
+    }
+
+    #[test]
+    fn collector_rescales_stored_positions_when_the_real_surface_size_arrives() {
+        // The collector starts on a nominal 1920x1080 surface; a window capture at half that
+        // size must rescale already-collected positions instead of leaving the track scaled.
+        let mut collector = InputCollector::new(1920, 1080);
+        collector.push(InputEvent::MoveAbs {
+            t: 0.0,
+            x: 480.0,
+            y: 270.0,
+        });
+        collector.push(InputEvent::Down {
+            t: 0.1,
+            button: MouseButton::Left,
+        });
+        collector.resize(960, 540);
+        // (480, 270) on the nominal surface was (0.25, 0.25); on the real 960x540 surface the
+        // same pixel is (0.5, 0.5), and the click stays glued to the rescaled cursor.
+        match &collector.events[0] {
+            TelemetryEvent::Move { x, y, .. } => {
+                assert!((x - 0.5).abs() < 1e-9 && (y - 0.5).abs() < 1e-9, "{x},{y}");
+            }
+            other => panic!("expected move, got {other:?}"),
+        }
+        match &collector.events[1] {
+            TelemetryEvent::Down { x, y, .. } => {
+                assert!((x - 0.5).abs() < 1e-9 && (y - 0.5).abs() < 1e-9, "{x},{y}");
+            }
+            other => panic!("expected down, got {other:?}"),
+        }
+        // Resizing again to the same size is a no-op.
+        collector.resize(960, 540);
+        assert_eq!(collector.events.len(), 2);
     }
 
     #[test]

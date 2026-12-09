@@ -390,6 +390,7 @@ mod tests {
 
     fn recorded(id: &str, kind: AssetKind, width: u32, height: u32) -> RecordedAsset {
         RecordedAsset {
+            start_offset: 0.0,
             id: id.to_owned(),
             kind,
             mime_type: if kind == AssetKind::Mic || kind == AssetKind::SystemAudio {

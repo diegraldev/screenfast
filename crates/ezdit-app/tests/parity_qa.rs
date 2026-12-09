@@ -174,6 +174,7 @@ fn click_track() -> TelemetryTrack {
 
 fn recorded(kind: AssetKind, id: &str) -> RecordedAsset {
     RecordedAsset {
+        start_offset: 0.0,
         id: id.to_owned(),
         kind,
         mime_type: "video/mp4".to_owned(),

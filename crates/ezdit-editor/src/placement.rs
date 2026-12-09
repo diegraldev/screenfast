@@ -35,6 +35,11 @@ pub struct PlacementAsset {
     pub clip_kind: Option<ClipKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    /// Seconds to shift the clip past the placement time: a recorded source that delivered its
+    /// first frame late (webcam warm-up) starts this far into the take, which keeps it in sync
+    /// with the sources that started on time.
+    #[serde(default, skip_serializing_if = "is_zero_offset")]
+    pub start_offset: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,6 +84,10 @@ pub struct PlacementResult {
 pub struct MultiPlacementResult {
     pub project: Project,
     pub clips: Vec<PlacedClip>,
+}
+
+fn is_zero_offset(value: &f64) -> bool {
+    *value == 0.0
 }
 
 /// Resolves the clip kind for an asset.
@@ -297,10 +306,15 @@ pub fn insert_media_asset(
     let clip_kind = clip_kind_for_asset(asset);
     let track_kind = track_kind_for_clip(clip_kind);
     let duration = MIN_DURATION.max(duration_for_asset(asset));
-    let start = if options.at.is_finite() {
-        options.at.max(0.0)
+    let offset = if asset.start_offset.is_finite() {
+        asset.start_offset.max(0.0)
     } else {
         0.0
+    };
+    let start = if options.at.is_finite() {
+        options.at.max(0.0) + offset
+    } else {
+        offset
     };
     let clip = create_clip_for_asset(asset, options, start);
 
@@ -367,5 +381,52 @@ pub fn insert_media_assets(
     MultiPlacementResult {
         project: working,
         clips,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ezdit_core::ProjectId;
+
+    #[test]
+    fn a_late_starting_source_is_placed_at_its_offset() {
+        // A webcam whose first frame arrived a second after the take started must land one
+        // second into the timeline, not on top of the screen/mic clips it would lip-sync
+        // against if it were shifted early.
+        let project = Project::blank(ProjectId::from("placement-offset"), "Placement offset");
+        let asset = PlacementAsset {
+            id: AssetId::from("take-webcam"),
+            name: "take-webcam".into(),
+            kind: MediaKind::Video,
+            clip_kind: Some(ClipKind::Webcam),
+            duration: Some(9.0),
+            start_offset: 1.25,
+            width: Some(1280),
+            height: Some(720),
+        };
+        let placed = insert_media_asset(
+            &project,
+            &asset,
+            &PlacementOptions {
+                at: 0.0,
+                canvas: project.canvas,
+                track_id: None,
+            },
+        )
+        .expect("asset places");
+        let clip = placed
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .find(|clip| clip.id == placed.clip_id)
+            .expect("placed clip exists");
+        assert!(
+            (clip.start - 1.25).abs() < 1e-9,
+            "clip starts at {}",
+            clip.start
+        );
+        assert!((clip.duration - 9.0).abs() < 1e-9);
     }
 }

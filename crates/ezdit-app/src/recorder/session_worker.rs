@@ -571,6 +571,7 @@ mod tests {
             surface: CaptureSurface::Monitor,
             panel_mode: PanelMode::None,
             screen: RecordedAsset {
+                start_offset: 0.0,
                 id: "rec-1-screen".to_owned(),
                 kind: AssetKind::Screen,
                 mime_type: "video/mp4".to_owned(),

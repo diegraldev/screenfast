@@ -146,6 +146,14 @@ pub struct RecordedAsset {
     pub file_name: String,
     pub bytes: u64,
     pub duration: f64,
+    /// Seconds from the shared take start until this source delivered its first frame.
+    ///
+    /// Video files are muxed from content time zero, so a source that started late (webcam
+    /// warm-up) carries a positive offset here and timeline placement shifts its clip by it,
+    /// keeping lip-sync with the mic. Audio files pad the delay as leading silence and
+    /// report zero.
+    #[serde(default)]
+    pub start_offset: f64,
     pub width: Option<u32>,
     pub height: Option<u32>,
 }
@@ -180,6 +188,13 @@ pub trait TelemetryProvider: Send {
 
     /// Pauses or resumes collection; events during a pause are dropped.
     fn set_active(&mut self, _active: bool) {}
+
+    /// Reports the real captured-surface size once the first frame reveals it.
+    ///
+    /// Providers start before the first frame (with a nominal size); pointer positions
+    /// normalized against the wrong surface are systematically offset, so providers that
+    /// normalize coordinates should rescale what they collected so far.
+    fn set_surface_size(&mut self, _width: u32, _height: u32) {}
 
     /// Stops collecting and returns the track, or `None` when nothing was captured.
     fn stop(&mut self) -> Result<Option<TelemetryTrack>, CaptureError>;

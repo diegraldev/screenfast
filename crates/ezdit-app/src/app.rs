@@ -1091,6 +1091,7 @@ impl App {
             source: media::AssetSource::Voiceover,
         };
         let placement = ezdit_editor::placement::PlacementAsset {
+            start_offset: 0.0,
             id: asset_id.clone(),
             name: name.clone(),
             kind: MediaKind::Audio,
@@ -2267,6 +2268,7 @@ fn placement_for_asset(
     project_asset: &ProjectAsset,
 ) -> ezdit_editor::placement::PlacementAsset {
     ezdit_editor::placement::PlacementAsset {
+        start_offset: 0.0,
         id: bin.id.clone(),
         name: bin.name.clone(),
         kind: project_asset.metadata.kind,

@@ -411,6 +411,16 @@ impl RecordingSession {
         if self.phase == RecorderPhase::Countdown && self.countdown_remaining() == 0 {
             self.begin()?;
         }
+        // Forward the real surface size to telemetry as soon as the first frame reveals it, so
+        // pointer normalization uses the captured resolution instead of the nominal default.
+        if matches!(
+            self.phase,
+            RecorderPhase::Recording | RecorderPhase::Paused | RecorderPhase::Stopping
+        ) && let Some((width, height)) = self.screen_size()
+            && let Some(telemetry) = self.telemetry.as_mut()
+        {
+            telemetry.set_surface_size(width, height);
+        }
         self.emit();
         Ok(())
     }
@@ -1144,6 +1154,26 @@ fn worker_loop(
                         Ok(writer) => {
                             audio.insert(kind, writer);
                             audio_specs.insert(kind, (sample_rate, channels));
+                            // The device opened after the shared take start: pad its delay as
+                            // leading silence so the waveform stays aligned with the video
+                            // instead of shifting early by the open latency.
+                            let silence_frames =
+                                crate::writer::leading_silence_frames(chunk.timestamp, sample_rate);
+                            if silence_frames > 0
+                                && let Some(padded) = audio.get_mut(&kind)
+                            {
+                                let silence = vec![
+                                    0.0_f32;
+                                    (silence_frames as usize)
+                                        .saturating_mul(channels as usize)
+                                ];
+                                if let Err(error) = padded.write(&silence) {
+                                    warn(storage_error_message(Some(&error.to_string())));
+                                    audio.remove(&kind);
+                                    audio_specs.remove(&kind);
+                                    continue;
+                                }
+                            }
                         }
                         Err(error) => {
                             warn(format!("{} could not be saved: {error}", kind_label(kind)));
@@ -1198,6 +1228,7 @@ fn worker_loop(
                                 file_name: written.file_name,
                                 bytes: written.bytes,
                                 duration: written.duration,
+                                start_offset: written.start_offset,
                                 width: written.width,
                                 height: written.height,
                             },
@@ -1219,6 +1250,7 @@ fn worker_loop(
                                 file_name: written.file_name,
                                 bytes: written.bytes,
                                 duration: written.duration,
+                                start_offset: written.start_offset,
                                 width: None,
                                 height: None,
                             },

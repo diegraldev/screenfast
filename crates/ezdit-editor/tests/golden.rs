@@ -967,15 +967,15 @@ fn placement_golden() {
     compare(
         &json!({
             "clipKind": [
-                clip_kind_for_asset(&PlacementAsset { id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Video, clip_kind: None, duration: None, width: None, height: None }),
-                clip_kind_for_asset(&PlacementAsset { id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Image, clip_kind: None, duration: None, width: None, height: None }),
-                clip_kind_for_asset(&PlacementAsset { id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Audio, clip_kind: None, duration: None, width: None, height: None }),
-                clip_kind_for_asset(&PlacementAsset { id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Video, clip_kind: Some(ClipKind::Webcam), duration: None, width: None, height: None })
+                clip_kind_for_asset(&PlacementAsset { start_offset: 0.0, id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Video, clip_kind: None, duration: None, width: None, height: None }),
+                clip_kind_for_asset(&PlacementAsset { start_offset: 0.0, id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Image, clip_kind: None, duration: None, width: None, height: None }),
+                clip_kind_for_asset(&PlacementAsset { start_offset: 0.0, id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Audio, clip_kind: None, duration: None, width: None, height: None }),
+                clip_kind_for_asset(&PlacementAsset { start_offset: 0.0, id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Video, clip_kind: Some(ClipKind::Webcam), duration: None, width: None, height: None })
             ],
             "duration": [
-                duration_for_asset(&PlacementAsset { id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Image, clip_kind: None, duration: None, width: None, height: None }),
-                duration_for_asset(&PlacementAsset { id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Audio, clip_kind: None, duration: None, width: None, height: None }),
-                duration_for_asset(&PlacementAsset { id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Video, clip_kind: None, duration: Some(42.0), width: None, height: None })
+                duration_for_asset(&PlacementAsset { start_offset: 0.0, id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Image, clip_kind: None, duration: None, width: None, height: None }),
+                duration_for_asset(&PlacementAsset { start_offset: 0.0, id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Audio, clip_kind: None, duration: None, width: None, height: None }),
+                duration_for_asset(&PlacementAsset { start_offset: 0.0, id: "a".into(), name: "Screen take".into(), kind: ezdit_model::MediaKind::Video, clip_kind: None, duration: Some(42.0), width: None, height: None })
             ],
             "constants": {"IMAGE_CLIP_DURATION": IMAGE_CLIP_DURATION, "AUDIO_CLIP_DURATION": AUDIO_CLIP_DURATION},
             "transforms": {
@@ -993,6 +993,7 @@ fn placement_golden() {
         ..demo_project()
     };
     let video_asset = PlacementAsset {
+        start_offset: 0.0,
         id: "media-screen".into(),
         name: "Screen take".into(),
         kind: ezdit_model::MediaKind::Video,
@@ -1011,6 +1012,7 @@ fn placement_golden() {
         },
     );
     let audio_asset = PlacementAsset {
+        start_offset: 0.0,
         id: "media-mic".into(),
         name: "Screen take".into(),
         kind: ezdit_model::MediaKind::Audio,
@@ -1048,6 +1050,7 @@ fn placement_golden() {
     let requested = insert_media_asset(
         &demo,
         &PlacementAsset {
+            start_offset: 0.0,
             id: "media-audio".into(),
             name: "Screen take".into(),
             kind: ezdit_model::MediaKind::Audio,
@@ -1065,6 +1068,7 @@ fn placement_golden() {
     let wrong = insert_media_asset(
         &demo,
         &PlacementAsset {
+            start_offset: 0.0,
             id: "media-audio".into(),
             name: "Screen take".into(),
             kind: ezdit_model::MediaKind::Audio,
@@ -1096,6 +1100,7 @@ fn placement_golden() {
         &empty,
         &[
             PlacementAsset {
+                start_offset: 0.0,
                 id: "take-screen".into(),
                 name: "Screen take".into(),
                 kind: ezdit_model::MediaKind::Video,
@@ -1105,6 +1110,7 @@ fn placement_golden() {
                 height: None,
             },
             PlacementAsset {
+                start_offset: 0.0,
                 id: "take-webcam".into(),
                 name: "Screen take".into(),
                 kind: ezdit_model::MediaKind::Video,

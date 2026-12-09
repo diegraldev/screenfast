@@ -139,6 +139,7 @@ impl ImportedRecordingAsset {
             kind: self.media_kind(),
             clip_kind: Some(self.clip_kind()),
             duration: (self.recorded.duration > 0.0).then_some(self.recorded.duration),
+            start_offset: self.recorded.start_offset,
             width: self.recorded.width,
             height: self.recorded.height,
         }
@@ -270,6 +271,7 @@ mod tests {
 
     fn asset(kind: AssetKind, id: &str, file_name: &str) -> RecordedAsset {
         RecordedAsset {
+            start_offset: 0.0,
             id: id.to_owned(),
             kind,
             mime_type: "video/mp4".to_owned(),
@@ -331,6 +333,17 @@ mod tests {
         let placement = source.to_placement_asset();
         assert_eq!(placement.clip_kind, Some(ClipKind::Screen));
         assert_eq!(placement.duration, Some(4.5));
+    }
+
+    #[test]
+    fn a_late_starting_source_carries_its_offset_into_placement() {
+        // A webcam that warmed up for a second after the take started must be placed a second
+        // into the timeline (its first-frame delay), not shifted early against the mic.
+        let mut source = imported(AssetKind::Webcam);
+        source.recorded.start_offset = 1.05;
+        let placement = source.to_placement_asset();
+        assert_eq!(placement.clip_kind, Some(ClipKind::Webcam));
+        assert!((placement.start_offset - 1.05).abs() < 1e-9);
     }
 
     #[test]

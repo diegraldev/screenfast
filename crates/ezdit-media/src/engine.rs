@@ -49,6 +49,12 @@ pub struct MediaEngine {
 struct PreviewPump {
     /// Highest requested horizon, in source seconds.
     horizon: Mutex<Option<f64>>,
+    /// Last playhead reported by the preview, so a seek backwards can be told apart from a
+    /// forward playback tick even when the horizon value itself does not change.
+    last_playhead: Mutex<Option<f64>>,
+    /// The preview found a gap ahead of the playhead (a frame the pump already passed was
+    /// evicted from the shared cache): restart the decode cursor at the playhead.
+    reset_cursor: AtomicBool,
     /// A request arrived and the pump has not picked it up yet.
     pending: Mutex<bool>,
     wake: Condvar,
@@ -59,6 +65,33 @@ struct PreviewPump {
 
 /// A backward playhead jump larger than this resets the horizon; smaller jitter keeps it.
 const HORIZON_RESET_BACK: f64 = 0.75;
+
+/// A backward playhead step larger than this is a seek, not jitter: the pump must wake and
+/// re-decode from the new position even when the (lead-inflated) horizon barely moves. Playback
+/// ticks only ever move the playhead forward, so any real backward step is user intent.
+const SEEK_BACK_RESET: f64 = 0.1;
+
+/// How far behind the playhead a cached frame may end before the preview asks the pump to
+/// re-decode from the playhead (see [`PreviewPump::request_seek`]).
+const PREVIEW_GAP_SEEK_SECS: f64 = 0.25;
+
+/// Decides whether the pump's decode cursor must restart at `desired`.
+///
+/// The cursor (`next_time`) normally sits up to a whole lead ahead of the playhead inside the
+/// already-cached window, so comparing `desired` against the cursor is wrong: once the
+/// cache-walk advances past `desired + HORIZON_RESET_BACK` it would snap the cursor back to
+/// `desired` and walk the same cached frames forever, never decoding and never waiting — the
+/// preview then shows the paused frame until the playhead climbs back to it. Resets are keyed
+/// on the *playhead* (`desired`) moving, not on the cursor: a backward jump versus the previous
+/// iteration's desired position, or a forward leap over the sequential-decode gap.
+fn pump_should_reset(next_time: Option<f64>, last_desired: Option<f64>, desired: f64) -> bool {
+    match (next_time, last_desired) {
+        (None, _) => true,
+        (Some(time), _) if desired > time + MAX_SEQUENTIAL_GAP => true,
+        (_, Some(previous)) => desired < previous - SEEK_BACK_RESET,
+        _ => false,
+    }
+}
 
 /// Raises a forward decode horizon without moving it backwards for normal playback ticks.
 ///
@@ -85,6 +118,8 @@ impl PreviewPump {
         let lead_secs = frame_step * look_ahead.max(DEFAULT_LOOK_AHEAD_FRAMES) as f64;
         let pump = Arc::new(Self {
             horizon: Mutex::new(None),
+            last_playhead: Mutex::new(None),
+            reset_cursor: AtomicBool::new(false),
             pending: Mutex::new(false),
             wake: Condvar::new(),
             stopped: AtomicBool::new(false),
@@ -96,24 +131,30 @@ impl PreviewPump {
             .name(format!("ezdit-preview-{}", asset.as_str()))
             .spawn(move || {
                 let mut next_time: Option<f64> = None;
+                let mut last_desired: Option<f64> = None;
                 while let Some(first) = shared.wait_for_request() {
                     let mut horizon = first;
                     loop {
                         if shared.stopped.load(Ordering::Relaxed) {
                             return;
                         }
-                        // A newer playhead may have raised the horizon while we decoded.
-                        horizon = shared.current_horizon().max(horizon);
+                        // The shared horizon is the authority: a seek backwards lowers it while
+                        // we decode, and max-ing with a stale local copy would keep decoding
+                        // toward the pre-seek horizon forever.
+                        let current = shared.current_horizon();
+                        if current.is_finite() {
+                            horizon = current;
+                        }
                         let desired = (horizon - shared.lead_secs).max(0.0);
-                        // Reset only for a real scrub backwards or a far forward jump; normal
-                        // playback ticks move the start by one display frame.
-                        let reset = next_time.is_none_or(|time| {
-                            desired < time - HORIZON_RESET_BACK
-                                || desired > time + MAX_SEQUENTIAL_GAP
-                        });
-                        if reset {
+                        // Reset only when the playhead itself jumps (seek back / far forward);
+                        // the cache-walk legitimately runs ahead of `desired` by up to a lead.
+                        // A gap-triggered seek (evicted frame behind the cursor) forces it too.
+                        if shared.reset_cursor.swap(false, Ordering::Relaxed)
+                            || pump_should_reset(next_time, last_desired, desired)
+                        {
                             next_time = Some(desired);
                         }
+                        last_desired = Some(desired);
                         let mut time = next_time.unwrap_or(desired);
                         if time >= horizon {
                             break;
@@ -140,12 +181,19 @@ impl PreviewPump {
                             break;
                         }
                         let mut next = time;
+                        if let Some(last) = decoded.last() {
+                            next = last.timestamp + last.duration.max(frame_step);
+                        }
                         {
                             let mut guard = cache.lock();
-                            for frame in decoded {
-                                next = frame.timestamp + frame.duration.max(frame_step);
+                            // Insert newest first: under cache pressure (another asset's pump
+                            // churning the shared cache) the batch's early frames — the ones
+                            // nearest the playhead — must not be the first evicted by their
+                            // own batch-mates.
+                            for frame in decoded.into_iter().rev() {
                                 insert_preview_frame_locked(&mut guard, &thread_asset, frame);
                             }
+                            let _ = guard.find(&thread_asset, desired);
                         }
                         // Always make progress, even for a zero-duration frame.
                         next_time = Some(if next > time { next } else { time + frame_step });
@@ -163,15 +211,42 @@ impl PreviewPump {
         if self.stopped.load(Ordering::Relaxed) {
             return;
         }
+        // A backward step is a seek: lower the horizon straight to the new playhead and wake
+        // the pump even if `raised_horizon` would have kept the old (lead-inflated) value —
+        // otherwise a seek back smaller than the lead never wakes the pump at all and the
+        // preview keeps showing the paused frame.
+        let mut last = self.last_playhead.lock();
+        let seeked_back = last.is_some_and(|previous| playhead < previous - SEEK_BACK_RESET);
+        *last = Some(playhead);
+        drop(last);
         let mut current = self.horizon.lock();
-        let next = raised_horizon(*current, playhead, self.lead_secs);
-        let changed = current.is_none_or(|prev| (next - prev).abs() > 1e-6);
+        let next = if seeked_back {
+            playhead + self.lead_secs
+        } else {
+            raised_horizon(*current, playhead, self.lead_secs)
+        };
+        let changed = seeked_back || current.is_none_or(|prev| (next - prev).abs() > 1e-6);
         *current = Some(next);
         drop(current);
         if changed {
             *self.pending.lock() = true;
             self.wake.notify_one();
         }
+    }
+
+    /// Restarts decoding at `playhead`: used when the cached frame at the playhead is missing
+    /// even though the pump already decoded past it (the shared cache evicted it under pressure
+    /// from another asset's pump). Without this the cursor never revisits the gap and the layer
+    /// freezes on the last surviving frame.
+    fn request_seek(&self, playhead: f64) {
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        *self.last_playhead.lock() = Some(playhead);
+        *self.horizon.lock() = Some(playhead + self.lead_secs);
+        self.reset_cursor.store(true, Ordering::Relaxed);
+        *self.pending.lock() = true;
+        self.wake.notify_one();
     }
 
     fn current_horizon(&self) -> f64 {
@@ -382,6 +457,22 @@ impl MediaEngine {
         let pump = self.preview_pump(asset, &entry)?;
         pump.request(target);
         let cached = self.cache.lock().find_or_at_or_before(asset, target);
+        match cached.as_ref() {
+            Some((frame, exact))
+                if !exact
+                    && target - (frame.timestamp + frame.duration) > PREVIEW_GAP_SEEK_SECS =>
+            {
+                // The frame covering the playhead is gone (evicted after the pump passed it):
+                // send the pump back to decode it instead of freezing on this stale frame.
+                pump.request_seek(target);
+            }
+            None if target > 0.0 => {
+                // Nothing at or before the playhead is cached (e.g. every frame there was
+                // evicted): re-seek the pump instead of leaving it asleep on a stale horizon.
+                pump.request_seek(target);
+            }
+            _ => {}
+        }
         Ok(cached.map(|(frame, _exact)| self.lease_of(frame, target)))
     }
 
@@ -716,6 +807,78 @@ mod tests {
         assert!(second > first, "a forward tick raises the horizon");
         let scrubbed = raised_horizon(Some(second), 0.0, lead);
         assert!(scrubbed < second - 0.5, "a backwards scrub resets it");
+    }
+
+    #[test]
+    fn pump_reset_keys_on_playhead_jumps_not_on_the_cache_walk() {
+        // Steady playback: the decode cursor runs ahead of the playhead by up to a lead, which
+        // must not look like a backwards seek. (Regression: comparing `desired` against the
+        // walk cursor snapped it back to the playhead forever once the walk passed
+        // playhead + 0.75s, so the pump looped over cached frames and never decoded again —
+        // after pause + seek-back the preview froze on the paused frame.)
+        assert!(!pump_should_reset(Some(5.9), Some(5.0), 5.0,));
+        assert!(!pump_should_reset(Some(5.9), Some(5.0), 5.05));
+        // Seek backwards while paused: desired drops well below the previous desired.
+        assert!(pump_should_reset(Some(9.7), Some(5.0), 2.0));
+        // Even a small seek back resets so frames near the new playhead are re-decoded.
+        assert!(pump_should_reset(Some(9.7), Some(5.0), 4.8));
+        // Forward leap over the sequential gap resets; ordinary ticks do not.
+        assert!(pump_should_reset(Some(2.0), Some(2.0), 5.0));
+        assert!(!pump_should_reset(Some(2.0), Some(2.0), 2.016));
+        // No cursor yet always resets.
+        assert!(pump_should_reset(None, None, 0.0));
+        assert!(pump_should_reset(None, Some(3.0), 3.0));
+    }
+
+    #[test]
+    fn pause_then_seek_back_shows_the_frame_at_the_new_position() {
+        // Regression test: play to ~0.9s, pause, seek back to 0.15s. The preview must quickly
+        // serve the frame covering 0.15s, not stay frozen on the 0.9s frame until the playhead
+        // climbs back to it. The tiny cache forces eviction of the early frames during the
+        // forward pass, so the pump genuinely has to re-decode after the seek.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/test-media/video.mp4");
+        let engine = MediaEngine::new(MediaEngineOptions {
+            max_frame_bytes: 16 * 1024 * 1024,
+            max_frame_entries: 6,
+            look_ahead_frames: 48,
+        });
+        let (id, _) = engine.import(&path).expect("fixture imports");
+
+        // Play forward to the pause point, letting the pump run ahead.
+        let mut t = 0.0_f64;
+        while t <= 0.9 {
+            let _ = engine.preview_frame(&id, t);
+            thread::sleep(Duration::from_millis(10));
+            t += 0.05;
+        }
+        thread::sleep(Duration::from_millis(200));
+        let paused = engine
+            .preview_frame(&id, 0.9)
+            .expect("paused frame")
+            .expect("a frame is decoded by the pause point");
+        assert!(paused.timestamp > 0.7, "paused at {}", paused.timestamp);
+
+        // Seek back and keep rendering at the new playhead (paused): the exact frame there
+        // must arrive promptly instead of the layer staying on the paused frame.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let landed = loop {
+            match engine.preview_frame(&id, 0.15) {
+                Ok(Some(lease)) if lease.exact && lease.timestamp < 0.3 => break lease,
+                _ => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no frame at the seek-back position within 5s (still frozen)"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        assert!(
+            landed.timestamp < paused.timestamp - 0.5,
+            "seek-back frame {} must replace the paused frame {}",
+            landed.timestamp,
+            paused.timestamp
+        );
     }
 
     #[test]

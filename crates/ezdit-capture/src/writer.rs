@@ -112,6 +112,19 @@ pub struct EncodedSample {
     pub data: Vec<u8>,
 }
 
+/// How many leading silent frames align an audio file to the shared take start.
+///
+/// Audio sources (mic, system loopback) open after the take clock starts, so their first chunk
+/// carries a positive take-relative timestamp. Padding that much silence puts the waveform on
+/// the same timeline as the video instead of shifting it early by the device-open latency.
+#[must_use]
+pub(crate) fn leading_silence_frames(first_timestamp: f64, sample_rate: u32) -> u64 {
+    if !first_timestamp.is_finite() || first_timestamp <= 0.0 || sample_rate == 0 {
+        return 0;
+    }
+    (first_timestamp.min(3600.0) * f64::from(sample_rate)).round() as u64
+}
+
 /// What the platform encoder says about one video track.
 #[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq)]
@@ -172,6 +185,11 @@ pub struct WrittenAsset {
     pub file_name: String,
     pub bytes: u64,
     pub duration: f64,
+    /// Take-relative timestamp of the first sample. Video files start at content time zero, so
+    /// a source that delivered its first frame late (webcam warm-up) reports the delay here and
+    /// placement shifts the clip by it; audio files pad the delay as leading silence instead
+    /// and report zero.
+    pub start_offset: f64,
     pub width: Option<u32>,
     pub height: Option<u32>,
 }
@@ -193,6 +211,9 @@ pub struct Mp4AssetWriter {
     /// Timestamp of the last queued sample, so decode times follow real capture time instead of
     /// silently compressing when the compositor drops frames.
     last_timestamp: Option<f64>,
+    /// Take-relative timestamp of the first queued sample: how long after the shared take start
+    /// this source actually began delivering frames.
+    first_timestamp: Option<f64>,
     bytes_written: u64,
     finished: bool,
 }
@@ -244,6 +265,7 @@ impl Mp4AssetWriter {
             sequence: 1,
             next_decode_time: 0,
             last_timestamp: None,
+            first_timestamp: None,
             bytes_written: written,
             finished: false,
         })
@@ -281,6 +303,10 @@ impl Mp4AssetWriter {
             }
             _ => nominal,
         };
+        if self.first_timestamp.is_none() && sample.timestamp.is_finite() && sample.timestamp > 0.0
+        {
+            self.first_timestamp = Some(sample.timestamp);
+        }
         self.last_timestamp = Some(sample.timestamp);
         self.pending_seconds += duration;
         self.pending.push(EncodedSample { duration, ..sample });
@@ -321,6 +347,7 @@ impl Mp4AssetWriter {
             file_name: self.file_name,
             bytes: self.bytes_written,
             duration,
+            start_offset: self.first_timestamp.unwrap_or(0.0),
             width: Some(self.spec.width),
             height: Some(self.spec.height),
         })
@@ -753,6 +780,9 @@ impl WavAssetWriter {
             file_name: self.file_name,
             bytes: 44 + self.data_bytes,
             duration: self.frames as f64 / f64::from(self.sample_rate),
+            // The writer already padded the device-open delay as leading silence, so the file
+            // itself is aligned to the take start.
+            start_offset: 0.0,
             width: None,
             height: None,
         })
@@ -913,6 +943,47 @@ mod tests {
             asset.duration
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_late_first_frame_reports_a_start_offset_instead_of_shifting_the_track() {
+        // A webcam that warms up for a second delivers its first frame at take-relative
+        // t=1.0, then at a steady (VFR) 10 fps. The file must keep content-relative decode
+        // times and report the delay separately, so placement can shift the clip instead of
+        // the whole track playing a second early against the mic.
+        let dir = temp_dir("latefirst");
+        let mut writer = Mp4AssetWriter::create(&dir, "take-webcam.mp4", spec()).expect("writer");
+        for timestamp in [1.0, 1.1, 1.2] {
+            writer
+                .write(EncodedSample {
+                    timestamp,
+                    duration: 1.0 / 30.0,
+                    keyframe: timestamp == 1.0,
+                    data: vec![0, 0, 0, 2, 0x65, 0x01],
+                })
+                .expect("sample");
+        }
+        let asset = writer.finish().expect("finish");
+        assert!(
+            (asset.start_offset - 1.0).abs() < 1e-9,
+            "start offset {}",
+            asset.start_offset
+        );
+        assert!(
+            asset.duration > 0.2 && asset.duration < 0.3,
+            "content duration {} must not include the warm-up delay",
+            asset.duration
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn leading_silence_aligns_a_late_audio_source_to_the_take_start() {
+        assert_eq!(leading_silence_frames(0.0, 48_000), 0);
+        assert_eq!(leading_silence_frames(-1.0, 48_000), 0);
+        assert_eq!(leading_silence_frames(f64::NAN, 48_000), 0);
+        assert_eq!(leading_silence_frames(1.25, 48_000), 60_000);
+        assert_eq!(leading_silence_frames(0.5, 0), 0);
     }
 
     #[test]

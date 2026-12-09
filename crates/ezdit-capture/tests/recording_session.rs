@@ -377,6 +377,7 @@ fn mic_capture_is_written_when_a_provider_is_injected() {
 #[test]
 fn assets_are_import_ready() {
     let asset = RecordedAsset {
+        start_offset: 0.0,
         id: "take-screen".to_owned(),
         kind: AssetKind::Screen,
         mime_type: "video/mp4".to_owned(),
