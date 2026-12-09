@@ -119,6 +119,8 @@ pub struct App {
     pub collapse: Collapse,
     /// Media panel width in points.
     pub media_w: f32,
+    /// Whether the panel width still follows the window (until the user drags the splitter).
+    media_w_auto: bool,
     /// Inspector width in points.
     pub inspector_w: f32,
     /// Timeline height in points.
@@ -270,6 +272,7 @@ impl App {
             preview,
             collapse: Collapse::default(),
             media_w: metrics::MEDIA_W,
+            media_w_auto: true,
             inspector_w: metrics::INSPECTOR_W,
             timeline_h: metrics::TIMELINE_H,
             settings: shell_settings,
@@ -368,7 +371,10 @@ impl App {
     }
 
     /// Selects an icon-rail category; pressing the active one collapses the panel.
+    ///
+    /// Any rail press leaves the contextual element panel and returns to the general tab.
     pub fn activate_left_tab(&mut self, tab: inspector::LeftTab) {
+        self.inspector_ui.close_context();
         if self.inspector_ui.left_tab == tab {
             self.collapse.media = !self.collapse.media;
         } else {
@@ -377,35 +383,107 @@ impl App {
         }
     }
 
-    /// Points the options panel at the rail category that matches the current selection.
+    /// Points the options panel at the contextual element matching the current selection.
     ///
-    /// Called after timeline selections so picking a zoom block, caption, blur, audio clip or
-    /// webcam clip lands on the right cards; the user can still switch tabs by hand.
+    /// Called after timeline and preview selections so picking a clip, zoom block, caption,
+    /// blur, or keystroke opens its own inspector; the user can still switch tabs by hand.
     pub fn focus_left_tab(&mut self) {
-        use inspector::LeftTab;
-        let tab = if self.inspector_ui.selected_blur.is_some() {
-            Some(LeftTab::Effects)
-        } else if self.inspector_ui.selected_zoom.is_some() {
-            Some(LeftTab::Zoom)
-        } else if self.inspector_ui.selected_caption.is_some() {
-            Some(LeftTab::Captions)
-        } else if self.inspector_ui.selected_keystroke.is_some() {
-            Some(LeftTab::Cursor)
-        } else if let Some(id) = self.store.selected_clip() {
-            self.store
-                .project()
-                .find_clip(id)
-                .map(|clip| match clip.kind {
-                    ClipKind::Audio => LeftTab::Audio,
-                    _ => LeftTab::Video,
-                })
-        } else {
-            None
+        use inspector::{ContextPanel, LeftTab};
+        let context = self
+            .inspector_ui
+            .selected_blur
+            .clone()
+            .map(ContextPanel::Blur)
+            .or_else(|| {
+                self.inspector_ui
+                    .selected_zoom
+                    .clone()
+                    .map(ContextPanel::Zoom)
+            })
+            .or_else(|| {
+                self.inspector_ui
+                    .selected_caption
+                    .clone()
+                    .map(ContextPanel::Caption)
+            })
+            .or_else(|| {
+                self.inspector_ui
+                    .selected_keystroke
+                    .clone()
+                    .map(ContextPanel::Keystroke)
+            })
+            .or_else(|| self.store.selected_clip().cloned().map(ContextPanel::Clip));
+        let Some(context) = context else {
+            self.inspector_ui.close_context();
+            return;
         };
-        if let Some(tab) = tab {
-            self.inspector_ui.left_tab = tab;
-            self.collapse.media = false;
+        self.inspector_ui.left_tab = match &context {
+            ContextPanel::Clip(id) => {
+                match self.store.project().find_clip(id).map(|clip| clip.kind) {
+                    Some(ClipKind::Audio) => LeftTab::Audio,
+                    Some(_) => LeftTab::Canvas,
+                    None => self.inspector_ui.left_tab,
+                }
+            }
+            ContextPanel::Zoom(_) | ContextPanel::Blur(_) => LeftTab::Effects,
+            ContextPanel::Caption(_) | ContextPanel::Keystroke(_) => LeftTab::Text,
+        };
+        self.inspector_ui.open_context(context);
+        self.collapse.media = false;
+    }
+
+    /// Keeps the options panel generous on first layout, then respects the splitter.
+    pub fn responsive_panel_width(&mut self, window_width: f32) {
+        if !self.media_w_auto {
+            return;
         }
+        let target = (window_width * 0.25).clamp(metrics::MEDIA_MIN, metrics::MEDIA_MAX);
+        if (target - self.media_w).abs() > 0.5 {
+            self.media_w = target;
+        }
+    }
+
+    /// Switches the project canvas to an aspect preset, keeping the preview in sync.
+    pub fn set_canvas_aspect(&mut self, width: u32, height: u32) {
+        let width = width.max(16);
+        let height = height.max(16);
+        let changed = self.store.execute(
+            "Canvas aspect",
+            Box::new(move |project| {
+                if project.canvas.width == width && project.canvas.height == height {
+                    return false;
+                }
+                project.canvas.width = width;
+                project.canvas.height = height;
+                true
+            }),
+        );
+        if changed {
+            self.preview
+                .view
+                .set_canvas(f64::from(width), f64::from(height));
+            self.preview.request_render();
+        }
+    }
+
+    /// Returns the preview to the base Fit view.
+    pub fn preview_fit(&mut self) {
+        self.preview.set_fit(0);
+        self.preview.view.reset();
+        self.preview.request_render();
+    }
+
+    /// Zooms the preview to 100 % (one project pixel per stage point), centred.
+    pub fn preview_actual_size(&mut self) {
+        self.preview.view.set_scale_centered(1.0);
+        self.preview.request_render();
+    }
+
+    /// Centres the current preview zoom without changing its scale.
+    pub fn preview_center(&mut self) {
+        let scale = self.preview.view.effective().scale;
+        self.preview.view.set_scale_centered(scale);
+        self.preview.request_render();
     }
 
     /// Toggles the timeline.
@@ -1548,6 +1626,9 @@ impl App {
         match phase {
             Phase::Down => {
                 self.resize = target;
+                if matches!(target, Resize::Media) {
+                    self.media_w_auto = false;
+                }
                 self.resize_origin = match target {
                     Resize::Media => self.media_w,
                     Resize::Inspector => self.inspector_w,
@@ -3071,8 +3152,12 @@ mod tests {
         let (media, _) = rt.presented("media-panel").expect("media panel");
         let media_w = media[2];
         assert!(
-            (280.0..=320.0).contains(&media_w),
-            "options panel is at its 300 pt default, got {media_w}"
+            (metrics::MEDIA_MIN..=metrics::MEDIA_MAX).contains(&media_w),
+            "options panel sits inside its responsive range, got {media_w}"
+        );
+        assert!(
+            media_w >= metrics::MEDIA_W - 1.0,
+            "the 1440 pt window gives the panel at least its 360 pt default, got {media_w}"
         );
         let (timeline, _) = rt.presented("timeline").expect("timeline");
         assert!(timeline[3] >= metrics::TIMELINE_MIN, "timeline has height");
@@ -3157,10 +3242,18 @@ mod tests {
             s.focus_left_tab();
         });
         rt.frame(0.05);
-        assert_eq!(rt.state.inspector_ui.left_tab, inspector::LeftTab::Zoom);
+        assert_eq!(rt.state.inspector_ui.left_tab, inspector::LeftTab::Effects);
+        assert!(
+            rt.state.inspector_ui.context.is_some(),
+            "the zoom segment opens its contextual panel"
+        );
 
-        rt.update(|s, _| s.activate_left_tab(inspector::LeftTab::Zoom));
+        rt.update(|s, _| s.activate_left_tab(inspector::LeftTab::Effects));
         assert!(rt.state.collapse.media, "pressing the active tab collapses");
+        assert!(
+            rt.state.inspector_ui.context.is_none(),
+            "a rail press returns to the general tab"
+        );
         rt.update(|s, _| s.activate_left_tab(inspector::LeftTab::Audio));
         assert!(!rt.state.collapse.media, "a new tab reopens the panel");
         assert_eq!(rt.state.inspector_ui.left_tab, inspector::LeftTab::Audio);
@@ -3175,6 +3268,40 @@ mod tests {
             inspector::LeftTab::Audio,
             "an audio clip lands on the Audio tab"
         );
+    }
+
+    #[test]
+    fn rail_has_six_project_categories_and_no_video_tab() {
+        let rt = runtime(1440.0, 900.0);
+        for key in ["media", "canvas", "effects", "cursor", "audio", "text"] {
+            assert!(
+                rt.find(&format!("options-rail/{key}")).is_some(),
+                "{key} is on the rail"
+            );
+        }
+        for gone in ["video", "zoom", "captions"] {
+            assert!(
+                rt.find(&format!("options-rail/{gone}")).is_none(),
+                "{gone} is merged away"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_header_offers_aspect_format_and_zoom() {
+        let rt = runtime(1440.0, 900.0);
+        for key in [
+            "preview/aspect/0",
+            "preview/aspect/1",
+            "preview/aspect/2",
+            "preview/aspect/3",
+            "preview/format",
+            "preview/zoom/fit",
+            "preview/zoom/actual",
+            "preview/zoom/center",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} is in the preview header");
+        }
     }
 
     #[test]
@@ -3253,10 +3380,10 @@ mod tests {
         // Inspector bound to the store: selecting the screen clip shows
         // its transform card.
         rt.update(|s, _| {
-            s.store.select_clip(Some(ClipId::from("clip-screen")));
-            s.inspector_ui.tab = inspector::Tab::Clip;
-            s.inspector_ui.clip_group = inspector::ClipGroup::Transform;
-            s.inspector_ui.left_tab = inspector::LeftTab::Video;
+            let id = ClipId::from("clip-screen");
+            s.store.select_clip(Some(id.clone()));
+            s.inspector_ui
+                .open_context(inspector::ContextPanel::Clip(id));
         });
         rt.frame(0.1);
         assert!(

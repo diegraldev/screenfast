@@ -1,9 +1,9 @@
-//! Blur / redaction card: the project's blur blocks and their geometry, strength and timing.
+//! Blur / redaction cards: general defaults and the selected block's own settings.
 
 use ezdit_model::{BlurBlock, BlurBlockId, BlurFollowMode};
 use rune::{El, col, row};
 
-use super::super::{Host, Section, widgets};
+use super::super::{ContextPanel, Host, Section, widgets};
 
 const FOLLOW: &[(&str, &str)] = &[("fixed", "Fixed"), ("cursor", "Cursor"), ("zoom", "Zoom")];
 
@@ -42,92 +42,109 @@ fn update<S: Host>(
     state.set_blurs(label, blocks);
 }
 
-/// Builds the blur card.
-pub fn view<S: Host>(state: &S) -> El {
-    let p = crate::theme::palette();
-    let fps = state.project().canvas.fps;
-    let timeline = state.project().duration().max(0.1);
-    let max_start = (timeline - 0.1).max(0.0);
-    let blocks: Vec<BlurBlock> = {
-        let mut blocks = state.project().blurs.clone().unwrap_or_default();
-        blocks.sort_by(|a, b| a.start.total_cmp(&b.start));
-        blocks
-    };
-    let selected = state
-        .ui()
-        .selected_blur
-        .clone()
-        .or_else(|| blocks.first().map(|block| block.id.clone()));
-    let badge = (!blocks.is_empty()).then(|| blocks.len().to_string());
+/// Builds the general blur defaults card: what a new block starts from.
+pub fn general<S: Host>(state: &S) -> El {
     let playhead = state.playhead();
+    let strength = state.ui().blur_default_strength;
+    let feather = state.ui().blur_default_feather;
+    let radius = state.ui().blur_default_radius;
+    let follow = state.ui().blur_default_follow;
 
-    let mut list = col().w_full().gap(3.0);
-    for (index, block) in blocks.iter().enumerate() {
-        let id = block.id.clone();
-        let is_active = selected.as_ref() == Some(&id);
-        list = list.child(
-            row()
-                .key(format!("blur/{}", block.id))
-                .role("option")
-                .label(format!("Blur {}", index + 1))
-                .checked(is_active)
-                .focusable(true)
-                .w_full()
-                .h(26.0)
-                .px(6.0)
-                .gap(6.0)
-                .items_center()
-                .radius(5.0)
-                .fill(if is_active { p.steel_soft } else { p.sunken })
-                .border(1.0, if is_active { p.line_control } else { p.line })
-                .hover_fill(p.hover)
-                .on_press(move |s: &mut S| {
-                    s.ui_mut().selected_blur = Some(id.clone());
-                })
-                .child(
-                    rune::text(format!("Blur {}", index + 1))
-                        .font(rune::tok::TextStyle::new(10.5, 460.0))
-                        .color(if is_active { p.ink } else { p.muted })
-                        .grow(1.0)
-                        .truncate(),
-                )
-                .child(super::super::meta(format!(
-                    "{} · {:.1}s",
-                    crate::shell::timecode(block.start, fps),
-                    block.duration
-                ))),
-        );
-    }
+    let strength_slider = widgets::slider(
+        state,
+        "blur/default-strength",
+        "Strength",
+        (strength * 100.0) as f32,
+        0.0,
+        100.0,
+        "%",
+        false,
+        |s, value| {
+            s.ui_mut().blur_default_strength = value as f64 / 100.0;
+        },
+    );
+    let feather_slider = widgets::slider(
+        state,
+        "blur/default-feather",
+        "Feather",
+        (feather * 100.0) as f32,
+        0.0,
+        50.0,
+        "%",
+        false,
+        |s, value| {
+            s.ui_mut().blur_default_feather = value as f64 / 100.0;
+        },
+    );
+    let radius_slider = widgets::slider(
+        state,
+        "blur/default-corner",
+        "Corner",
+        (radius * 100.0) as f32,
+        0.0,
+        50.0,
+        "%",
+        false,
+        |s, value| {
+            s.ui_mut().blur_default_radius = value as f64 / 100.0;
+        },
+    );
+    let follow_tabs = widgets::tabs(
+        state,
+        "blur/default-follow",
+        FOLLOW,
+        follow_index(follow),
+        {
+            move |s, index| {
+                s.ui_mut().blur_default_follow = follow_at(index);
+            }
+        },
+    );
 
-    let mut body = col().w_full().gap(8.0);
     let add = move |s: &mut S| {
-        let block = super::super::pure::create_blur_block(playhead);
+        let mut block = super::super::pure::create_blur_block(playhead);
+        block.strength = s.ui().blur_default_strength;
+        block.feather = s.ui().blur_default_feather;
+        block.radius = Some(s.ui().blur_default_radius);
+        block.follow = s.ui().blur_default_follow;
         let id = block.id.clone();
         let mut next = s.project().blurs.clone().unwrap_or_default();
         next.push(block);
         next.sort_by(|a, b| a.start.total_cmp(&b.start));
         s.set_blurs("Add blur block", next);
-        s.ui_mut().selected_blur = Some(id);
+        s.ui_mut().selected_blur = Some(id.clone());
+        s.ui_mut().open_context(ContextPanel::Blur(id));
     };
 
-    let Some(block) = blocks
-        .iter()
-        .find(|block| selected.as_ref() == Some(&block.id))
-        .cloned()
-    else {
-        body = body
-            .child(widgets::note("No blur blocks yet."))
+    widgets::section(state, Section::Blur, None, None, move || {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(follow_tabs)
+            .child(strength_slider)
+            .child(feather_slider)
+            .child(radius_slider)
             .child(widgets::action(
                 state,
                 "Add block at playhead",
                 crate::ui::Variant::Secondary,
                 add,
-            ));
-        return widgets::section(state, Section::Blur, badge, None, move || body);
-    };
+            ))
+            .child(widgets::note(
+                "Defaults for every new blur block. Drag blocks directly on the preview to move \
+                 and resize them.",
+            ))
+    })
+}
+
+/// Builds the contextual card for one blur block.
+pub fn item<S: Host>(state: &S, block: &BlurBlock) -> El {
+    let timeline = state.project().duration().max(0.1);
+    let max_start = (timeline - 0.1).max(0.0);
+    let id = block.id.clone();
 
     let follow = widgets::tabs(state, "blur/follow", FOLLOW, follow_index(block.follow), {
-        let id = block.id.clone();
+        let id = id.clone();
         move |s, index| {
             update(s, &id, "Blur follow", timeline, |block| {
                 block.follow = follow_at(index);
@@ -135,58 +152,39 @@ pub fn view<S: Host>(state: &S) -> El {
         }
     });
 
-    let mut fields = col().w_full().gap(8.0);
-    fields = fields.child(follow);
-    let pairs = [
-        (
-            "Rotation",
-            "blur/rotation",
-            block.rotation,
-            -180.0,
-            180.0,
-            1.0,
-            "°",
-        ),
-        (
-            "Corner",
-            "blur/corner",
-            (block.radius.unwrap_or(0.22)) * 100.0,
-            0.0,
-            50.0,
-            1.0,
-            "%",
-        ),
-    ];
-    let mut index = 0;
-    while index + 1 < pairs.len() {
-        let fields_pair =
-            [pairs[index], pairs[index + 1]].map(|(label, key, value, min, max, step, suffix)| {
-                let id = block.id.clone();
-                widgets::scrub(
-                    state,
-                    key,
-                    label,
-                    value,
-                    min,
-                    max,
-                    step,
-                    suffix,
-                    move |s, value| {
-                        update(s, &id, label, timeline, |block| match key {
-                            "blur/rotation" => block.rotation = value,
-                            _ => block.radius = Some(value / 100.0),
-                        });
-                    },
-                )
+    let rotation_id = id.clone();
+    let rotation = widgets::scrub(
+        state,
+        "blur/rotation",
+        "Rotation",
+        block.rotation,
+        -180.0,
+        180.0,
+        1.0,
+        "°",
+        move |s, value| {
+            update(s, &rotation_id, "Blur rotation", timeline, |block| {
+                block.rotation = value;
             });
-        let mut fields_pair = fields_pair.into_iter();
-        if let (Some(left), Some(right)) = (fields_pair.next(), fields_pair.next()) {
-            fields = fields.child(widgets::pair(left, right));
-        }
-        index += 2;
-    }
-
-    let strength_id = block.id.clone();
+        },
+    );
+    let corner_id = id.clone();
+    let corner = widgets::scrub(
+        state,
+        "blur/corner",
+        "Corner",
+        block.radius.unwrap_or(0.22) * 100.0,
+        0.0,
+        50.0,
+        1.0,
+        "%",
+        move |s, value| {
+            update(s, &corner_id, "Blur corner", timeline, |block| {
+                block.radius = Some(value / 100.0);
+            });
+        },
+    );
+    let strength_id = id.clone();
     let strength = widgets::slider(
         state,
         "blur/strength",
@@ -202,7 +200,7 @@ pub fn view<S: Host>(state: &S) -> El {
             });
         },
     );
-    let feather_id = block.id.clone();
+    let feather_id = id.clone();
     let feather = widgets::slider(
         state,
         "blur/feather",
@@ -218,7 +216,7 @@ pub fn view<S: Host>(state: &S) -> El {
             });
         },
     );
-    let start_id = block.id.clone();
+    let start_id = id.clone();
     let start = widgets::scrub(
         state,
         "blur/start",
@@ -234,7 +232,7 @@ pub fn view<S: Host>(state: &S) -> El {
             });
         },
     );
-    let duration_id = block.id.clone();
+    let duration_id = id.clone();
     let duration = widgets::scrub(
         state,
         "blur/duration",
@@ -250,52 +248,58 @@ pub fn view<S: Host>(state: &S) -> El {
             });
         },
     );
-    let fade_id = block.id.clone();
-    let fade = widgets::slider(
-        state,
-        "blur/fade",
-        "Fade",
-        block.fade.unwrap_or(0.0) as f32,
-        0.0,
-        0.6,
-        "s",
-        false,
-        move |s, value| {
-            update(s, &fade_id, "Blur fade", timeline, |block| {
-                block.fade = Some(value as f64);
-            });
-        },
-    );
 
-    let remove_id = block.id.clone();
+    let remove_id = id.clone();
     let remove = move |s: &mut S| {
         let mut next = s.project().blurs.clone().unwrap_or_default();
         next.retain(|block| block.id != remove_id);
         s.set_blurs("Remove blur block", next);
         s.ui_mut().selected_blur = None;
+        s.ui_mut().close_context();
     };
 
-    body = body
-        .child(list)
-        .child(widgets::action(
-            state,
-            "Add block at playhead",
-            crate::ui::Variant::Secondary,
-            add,
-        ))
-        .child(crate::ui::hairline())
-        .child(fields)
-        .child(strength)
-        .child(feather)
-        .child(crate::ui::section_label("TIMING"))
-        .child(widgets::pair(start, duration))
-        .child(fade)
-        .child(widgets::action(
-            state,
-            "Remove block",
-            crate::ui::Variant::Danger,
-            remove,
-        ));
+    let p = crate::theme::palette();
+    let range = row()
+        .w_full()
+        .h(24.0)
+        .px(6.0)
+        .items_center()
+        .justify_between()
+        .radius(5.0)
+        .fill(p.sunken)
+        .child(
+            rune::text("Range")
+                .font(rune::tok::TextStyle::new(10.0, 440.0))
+                .color(p.faint),
+        )
+        .child(super::super::meta(format!(
+            "{} → {}",
+            crate::shell::timecode(block.start, state.project().canvas.fps),
+            crate::shell::timecode(block.start + block.duration, state.project().canvas.fps)
+        )));
 
-    widgets::section(state, Section::Blur, badge, None, move || body)
+    widgets::section(
+        state,
+        Section::Blur,
+        Some(format!("{:.0}%", block.strength * 100.0)),
+        None,
+        move || {
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(range)
+                .child(follow)
+                .child(strength)
+                .child(feather)
+                .child(widgets::pair(rotation, corner))
+                .child(crate::ui::section_label("TIMING"))
+                .child(widgets::pair(start, duration))
+                .child(widgets::action(
+                    state,
+                    "Remove block",
+                    crate::ui::Variant::Danger,
+                    remove,
+                ))
+        },
+    )
 }

@@ -226,6 +226,23 @@ impl ViewportState {
         true
     }
 
+    /// Sets an absolute zoom, centred on the composition.
+    ///
+    /// Used by the preview header's `100%` and `Center` controls.
+    pub fn set_scale_centered(&mut self, scale: f64) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let min = (self.base.scale * MIN_ZOOM_FACTOR).max(1e-4);
+        let max = (self.base.scale * MAX_ZOOM_FACTOR).max(min);
+        let scale = scale.clamp(min, max);
+        self.manual = Some(ManualView {
+            scale,
+            offset_x: (self.stage.width - self.canvas.width * scale) / 2.0,
+            offset_y: (self.stage.height - self.canvas.height * scale) / 2.0,
+        });
+    }
+
     /// Pans the manual view by a stage-space delta.
     #[allow(dead_code)]
     pub fn pan_by(&mut self, dx: f64, dy: f64) -> bool {

@@ -1,4 +1,4 @@
-//! Keys card: keystroke overlay style and the editable key blocks.
+//! Keystroke cards: general overlay style and the selected chip's editor.
 
 use ezdit_model::{KeystrokeChip, KeystrokePosition, KeystrokeStylePatch};
 use rune::edit::TextEdit;
@@ -72,19 +72,27 @@ fn commit_keystroke_text<S: Host>(state: &mut S) {
     state.set_keystrokes("Edit keystroke", next);
 }
 
-/// Builds the keys card. `clip` enables regenerating chips from recording
-/// telemetry through [`Host::regenerate_auto_edit`].
-pub fn view<S: Host>(state: &S, clip: Option<&ezdit_model::Clip>) -> El {
-    let p = crate::theme::palette();
-    let fps = state.project().canvas.fps;
+fn add_keystroke<S: Host>(state: &mut S) {
     let playhead = state.playhead();
+    let block = pure::create_keystroke(playhead);
+    let id = block.id.clone();
+    let text = block.text.clone();
+    let mut next = state.project().keystrokes.clone().unwrap_or_default();
+    next.push(block);
+    state.set_keystrokes("Add keystroke", next);
+    state.ui_mut().selected_keystroke = Some(id.clone());
+    state.ui_mut().keystroke_edit = TextEdit::new(&text);
+    state.ui_mut().keystroke_edit_id = Some(id);
+}
+
+/// Builds the general keystroke overlay card.
+pub fn general<S: Host>(state: &S, _clip: Option<&ezdit_model::Clip>) -> El {
     let style = state
         .project()
         .keystroke_style
         .clone()
         .unwrap_or_else(pure::default_keystroke_style);
-    let blocks: Vec<KeystrokeChip> = state.project().keystrokes.clone().unwrap_or_default();
-    let active = active_keystroke(state);
+    let blocks = state.project().keystrokes.as_deref().unwrap_or_default();
     let badge = (!blocks.is_empty()).then(|| blocks.len().to_string());
 
     let toggle = crate::ui::toggle("Keystroke overlay", style.enabled, |s: &mut S, on| {
@@ -96,7 +104,6 @@ pub fn view<S: Host>(state: &S, clip: Option<&ezdit_model::Clip>) -> El {
             },
         );
     });
-
     let positions = widgets::select(
         state,
         "keys/position",
@@ -112,7 +119,6 @@ pub fn view<S: Host>(state: &S, clip: Option<&ezdit_model::Clip>) -> El {
             );
         },
     );
-
     let size = widgets::slider(
         state,
         "keys/size",
@@ -152,140 +158,9 @@ pub fn view<S: Host>(state: &S, clip: Option<&ezdit_model::Clip>) -> El {
         },
     );
 
-    let mut list = col()
-        .w_full()
-        .gap(3.0)
-        .max_h(150.0)
-        .scroll(rune::ScrollSpec::default());
-    for block in &blocks {
-        let id = block.id.clone();
-        let text = block.text.clone();
-        let is_active = active.as_ref().is_some_and(|item| item.id == id);
-        let remove_id = block.id.clone();
-        list = list.child(
-            row()
-                .key(format!("key/{}", block.id))
-                .role("option")
-                .label(block.text.clone())
-                .checked(is_active)
-                .focusable(true)
-                .w_full()
-                .h(26.0)
-                .px(6.0)
-                .gap(6.0)
-                .items_center()
-                .radius(5.0)
-                .fill(if is_active { p.steel_soft } else { p.sunken })
-                .border(1.0, if is_active { p.line_control } else { p.line })
-                .hover_fill(p.hover)
-                .on_press(move |s: &mut S| {
-                    s.ui_mut().selected_keystroke = Some(id.clone());
-                    s.ui_mut().keystroke_edit = TextEdit::new(&text);
-                    s.ui_mut().keystroke_edit_id = Some(id.clone());
-                })
-                .child(super::super::meta(crate::shell::timecode(block.start, fps)))
-                .child(
-                    rune::text(block.text.clone())
-                        .font(rune::tok::TextStyle::new(10.5, 470.0).mono())
-                        .color(if is_active { p.ink } else { p.muted })
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(crate::ui::icon_button(
-                    &crate::icons::Trash,
-                    "Delete keystroke",
-                    crate::ui::Size::Sm,
-                    move |s: &mut S| {
-                        let mut next = s.project().keystrokes.clone().unwrap_or_default();
-                        next.retain(|block| block.id != remove_id);
-                        if s.ui().selected_keystroke.as_ref() == Some(&remove_id) {
-                            s.ui_mut().selected_keystroke = None;
-                            s.ui_mut().keystroke_edit_id = None;
-                        }
-                        s.set_keystrokes("Delete keystroke", next);
-                    },
-                )),
-        );
-    }
-
-    let text_editor = active.map(|active| {
-        let synced = state.ui().keystroke_edit_id.as_ref() == Some(&active.id);
-        let fallback_edit;
-        let draft = if synced {
-            &state.ui().keystroke_edit
-        } else {
-            fallback_edit = TextEdit::new(&active.text);
-            &fallback_edit
-        };
-        let changed = draft.text != active.text;
+    widgets::section(state, Section::Keys, badge, None, move || {
         col()
             .w_full()
-            .gap(6.0)
-            .child(crate::ui::section_label("KEY / SHORTCUT"))
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .items_center()
-                    .child(
-                        el().grow(1.0)
-                            .h(28.0)
-                            .px(7.0)
-                            .radius(5.0)
-                            .fill(p.field)
-                            .border(1.0, p.line)
-                            .items_center()
-                            .child(
-                                rune::text_input(draft, TextStyle::new(11.0, 460.0).mono())
-                                    .key("keys/text")
-                                    .label("Keystroke text")
-                                    .grow(1.0)
-                                    .single_line()
-                                    .placeholder("Key or shortcut", p.ghost)
-                                    .on_edit(edit_keystroke_text::<S>)
-                                    .on_submit(|s: &mut S, _| commit_keystroke_text(s)),
-                            ),
-                    )
-                    .child(
-                        crate::ui::button(
-                            "Apply",
-                            crate::ui::Variant::Secondary,
-                            crate::ui::Size::Sm,
-                            |s: &mut S| commit_keystroke_text(s),
-                        )
-                        .key("keys/apply")
-                        .disabled(!changed)
-                        .opacity(if changed { 1.0 } else { 0.45 }),
-                    ),
-            )
-    });
-
-    let add = move |s: &mut S| {
-        let block = pure::create_keystroke(playhead);
-        let id = block.id.clone();
-        let text = block.text.clone();
-        let mut next = s.project().keystrokes.clone().unwrap_or_default();
-        next.push(block);
-        s.set_keystrokes("Add keystroke", next);
-        s.ui_mut().selected_keystroke = Some(id.clone());
-        s.ui_mut().keystroke_edit = TextEdit::new(&text);
-        s.ui_mut().keystroke_edit_id = Some(id);
-    };
-    let clear = |s: &mut S| s.set_keystrokes("Clear keystrokes", Vec::new());
-    let regenerate_clip = clip.map(|clip| clip.id.clone());
-    let can_regenerate = clip.is_some_and(|clip| state.can_regenerate_auto_edit(&clip.id));
-    let regenerate = {
-        let clip_id = regenerate_clip.clone();
-        move |s: &mut S| {
-            if let Some(clip_id) = &clip_id {
-                s.regenerate_auto_edit(clip_id);
-            }
-        }
-    };
-
-    widgets::section(state, Section::Keys, badge, None, move || {
-        let mut body = col()
             .gap(8.0)
             .child(toggle)
             .child(positions)
@@ -295,40 +170,132 @@ pub fn view<S: Host>(state: &S, clip: Option<&ezdit_model::Clip>) -> El {
                 state,
                 "Add block at playhead",
                 crate::ui::Variant::Secondary,
-                add,
+                add_keystroke::<S>,
             ))
-            .child(crate::ui::hairline())
-            .child(list);
-        if let Some(editor) = text_editor {
-            body = body.child(editor);
-        }
-        if regenerate_clip.is_some() {
-            let button = crate::ui::button(
-                "Regenerate from recording",
+            .child(widgets::note(
+                "Chips render in preview and export as a subtle overlay over the recording. \
+                 Select one on the timeline to edit its text.",
+            ))
+    })
+}
+
+/// Builds the contextual card for one keystroke chip.
+pub fn item<S: Host>(state: &S, chip: &KeystrokeChip, _clip: Option<&ezdit_model::Clip>) -> El {
+    let p = crate::theme::palette();
+    let fps = state.project().canvas.fps;
+    let active = active_keystroke(state).unwrap_or_else(|| chip.clone());
+    let synced = state.ui().keystroke_edit_id.as_ref() == Some(&active.id);
+    let fallback_edit;
+    let draft = if synced {
+        &state.ui().keystroke_edit
+    } else {
+        fallback_edit = TextEdit::new(&active.text);
+        &fallback_edit
+    };
+    let changed = draft.text != active.text;
+
+    let text_row = row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(
+            el().grow(1.0)
+                .h(28.0)
+                .px(7.0)
+                .radius(5.0)
+                .fill(p.field)
+                .border(1.0, p.line)
+                .items_center()
+                .child(
+                    rune::text_input(draft, TextStyle::new(11.0, 460.0).mono())
+                        .key("keys/text")
+                        .label("Keystroke text")
+                        .grow(1.0)
+                        .single_line()
+                        .placeholder("Key or shortcut", p.ghost)
+                        .on_edit(edit_keystroke_text::<S>)
+                        .on_submit(|s: &mut S, _| commit_keystroke_text(s)),
+                ),
+        )
+        .child(
+            crate::ui::button(
+                "Apply",
                 crate::ui::Variant::Secondary,
                 crate::ui::Size::Sm,
-                regenerate,
-            );
-            let button = if can_regenerate {
-                button
-            } else {
-                button.disabled(true).opacity(0.4)
-            };
-            body = body.child(button.w_full()).child(widgets::note(
-                "Regenerating replaces the chips, zoom blocks and SFX generated from this \
-                     clip's recorded input telemetry. Manual edits stay.",
-            ));
-        }
-        if !blocks.is_empty() {
-            body = body.child(widgets::action(
-                state,
-                "Clear all key blocks",
-                crate::ui::Variant::Ghost,
-                clear,
-            ));
-        }
-        body.child(widgets::note(
-            "Chips render in preview and export as a subtle overlay over the recording.",
-        ))
-    })
+                |s: &mut S| commit_keystroke_text(s),
+            )
+            .key("keys/apply")
+            .disabled(!changed)
+            .opacity(if changed { 1.0 } else { 0.45 }),
+        );
+
+    let start_id = active.id.clone();
+    let start = widgets::scrub(
+        state,
+        "keys/start",
+        "Start",
+        active.start,
+        0.0,
+        3600.0,
+        0.01,
+        "s",
+        move |s, value| {
+            let mut next = s.project().keystrokes.clone().unwrap_or_default();
+            if let Some(block) = next.iter_mut().find(|block| block.id == start_id) {
+                let shift = value - block.start;
+                block.start = value.max(0.0);
+                block.end = (block.end + shift).max(block.start + 0.1);
+            }
+            s.set_keystrokes("Keystroke start", next);
+        },
+    );
+    let end_id = active.id.clone();
+    let end = widgets::scrub(
+        state,
+        "keys/end",
+        "End",
+        active.end,
+        active.start + 0.1,
+        3600.0,
+        0.01,
+        "s",
+        move |s, value| {
+            let mut next = s.project().keystrokes.clone().unwrap_or_default();
+            if let Some(block) = next.iter_mut().find(|block| block.id == end_id) {
+                block.end = value.max(block.start + 0.1);
+            }
+            s.set_keystrokes("Keystroke end", next);
+        },
+    );
+
+    let remove_id = active.id.clone();
+    let remove = move |s: &mut S| {
+        let mut next = s.project().keystrokes.clone().unwrap_or_default();
+        next.retain(|block| block.id != remove_id);
+        s.ui_mut().selected_keystroke = None;
+        s.ui_mut().keystroke_edit_id = None;
+        s.set_keystrokes("Delete keystroke", next);
+        s.ui_mut().close_context();
+    };
+
+    widgets::section(
+        state,
+        Section::Keys,
+        Some(crate::shell::timecode(active.start, fps)),
+        None,
+        move || {
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(crate::ui::section_label("KEY / SHORTCUT"))
+                .child(text_row)
+                .child(widgets::pair(start, end))
+                .child(widgets::action(
+                    state,
+                    "Delete keystroke",
+                    crate::ui::Variant::Danger,
+                    remove,
+                ))
+        },
+    )
 }

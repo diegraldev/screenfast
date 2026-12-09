@@ -206,11 +206,11 @@ pub mod metrics {
     /// The vertical icon rail that switches the consolidated options panel.
     pub const ICON_RAIL_W: f32 = 68.0;
     /// Consolidated left options panel default width.
-    pub const MEDIA_W: f32 = 300.0;
+    pub const MEDIA_W: f32 = 360.0;
     /// Consolidated left options panel minimum width.
-    pub const MEDIA_MIN: f32 = 280.0;
+    pub const MEDIA_MIN: f32 = 300.0;
     /// Consolidated left options panel maximum width.
-    pub const MEDIA_MAX: f32 = 340.0;
+    pub const MEDIA_MAX: f32 = 460.0;
     /// Inspector default width.
     pub const INSPECTOR_W: f32 = 288.0;
     /// Inspector minimum width.

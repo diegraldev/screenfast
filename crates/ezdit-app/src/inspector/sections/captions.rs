@@ -1,4 +1,4 @@
-//! Captions card: the caption list and the selected caption's timing and typography.
+//! Captions cards: general typography defaults and the selected caption's editor.
 
 use ezdit_model::{Caption, CaptionFont, CaptionPatch, CaptionPosition, CaptionStyle};
 use rune::edit::TextEdit;
@@ -94,158 +94,32 @@ fn commit_caption_text<S: Host>(state: &mut S) {
     );
 }
 
-/// Builds the captions card.
-pub fn view<S: Host>(state: &S) -> El {
-    let p = crate::theme::palette();
-    let project = state.project();
-    let fps = project.canvas.fps;
+fn add_caption<S: Host>(state: &mut S) {
     let playhead = state.playhead();
-    let captions = sorted_captions(project);
-    let selected = state.ui().selected_caption.clone();
-    let badge = (!captions.is_empty()).then(|| captions.len().to_string());
+    let caption = pure::create_caption(playhead);
+    let id = caption.id.clone();
+    let text = caption.text.clone();
+    let mut next = state.project().captions.clone();
+    next.push(caption);
+    state.set_captions("Add caption", next);
+    state.ui_mut().selected_caption = Some(id.clone());
+    state.ui_mut().caption_edit = TextEdit::new(&text);
+    state.ui_mut().caption_edit_id = Some(id);
+}
 
-    let add_caption = move |s: &mut S| {
-        let caption = pure::create_caption(playhead);
-        let id = caption.id.clone();
-        let text = caption.text.clone();
-        let mut next = s.project().captions.clone();
-        next.push(caption);
-        s.set_captions("Add caption", next);
-        s.ui_mut().selected_caption = Some(id.clone());
-        s.ui_mut().caption_edit = TextEdit::new(&text);
-        s.ui_mut().caption_edit_id = Some(id);
-    };
+fn generate_button<S: Host>() -> El {
+    crate::ui::button(
+        "Generate captions",
+        crate::ui::Variant::Secondary,
+        crate::ui::Size::Sm,
+        |s: &mut S| s.open_captions(),
+    )
+    .key("captions/generate")
+    .w_full()
+}
 
-    if captions.is_empty() {
-        return widgets::section(state, Section::Captions, None, None, || {
-            col()
-                .gap(8.0)
-                .child(widgets::note(
-                    "No captions yet. Add a caption at the playhead or generate word-level \
-                     captions from the timeline audio with Whisper.",
-                ))
-                .child(widgets::action(
-                    state,
-                    "Add caption",
-                    crate::ui::Variant::Secondary,
-                    add_caption,
-                ))
-                .child(
-                    crate::ui::button(
-                        "Generate captions",
-                        crate::ui::Variant::Secondary,
-                        crate::ui::Size::Sm,
-                        |s: &mut S| s.open_captions(),
-                    )
-                    .w_full(),
-                )
-        });
-    }
-
-    let active = captions
-        .iter()
-        .find(|caption| selected.as_ref() == Some(&caption.id))
-        .or_else(|| captions.first());
-    let Some(active) = active.cloned() else {
-        return col();
-    };
-    let style = pure::resolve_caption_style(&active);
-
-    let mut list = col()
-        .w_full()
-        .gap(3.0)
-        .max_h(132.0)
-        .scroll(rune::ScrollSpec::default());
-    for caption in &captions {
-        let id = caption.id.clone();
-        let text = caption.text.clone();
-        let is_active = caption.id == active.id;
-        list = list.child(
-            row()
-                .key(format!("caption/{}", caption.id))
-                .role("option")
-                .label(caption.text.clone())
-                .checked(is_active)
-                .focusable(true)
-                .w_full()
-                .h(26.0)
-                .px(6.0)
-                .gap(6.0)
-                .items_center()
-                .radius(5.0)
-                .fill(if is_active { p.steel_soft } else { p.sunken })
-                .border(1.0, if is_active { p.line_control } else { p.line })
-                .hover_fill(p.hover)
-                .on_press(move |s: &mut S| {
-                    s.ui_mut().selected_caption = Some(id.clone());
-                    s.ui_mut().caption_edit = TextEdit::new(&text);
-                    s.ui_mut().caption_edit_id = Some(id.clone());
-                })
-                .child(super::super::meta(crate::shell::timecode(
-                    caption.start,
-                    fps,
-                )))
-                .child(
-                    rune::text(caption.text.clone())
-                        .font(rune::tok::TextStyle::new(10.5, 440.0))
-                        .color(if is_active { p.ink } else { p.muted })
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        );
-    }
-
-    let start_id = active.id.clone();
-    let active_for_start = active.clone();
-    let start = widgets::scrub(
-        state,
-        "captions/start",
-        "Start",
-        active.start,
-        0.0,
-        3600.0,
-        0.01,
-        "s",
-        move |s, value| {
-            let next = pure::retime_caption(&active_for_start, value, active_for_start.end);
-            s.edit_caption(
-                "Caption start",
-                &start_id,
-                CaptionPatch {
-                    start: Some(next.start),
-                    end: Some(next.end),
-                    words: Some(next.words),
-                    ..Default::default()
-                },
-            );
-        },
-    );
-    let end_id = active.id.clone();
-    let active_for_end = active.clone();
-    let end = widgets::scrub(
-        state,
-        "captions/end",
-        "End",
-        active.end,
-        active.start + pure::MIN_CAPTION_DURATION,
-        3600.0,
-        0.01,
-        "s",
-        move |s, value| {
-            let next = pure::retime_caption(&active_for_end, active_for_end.start, value);
-            s.edit_caption(
-                "Caption end",
-                &end_id,
-                CaptionPatch {
-                    start: Some(next.start),
-                    end: Some(next.end),
-                    words: Some(next.words),
-                    ..Default::default()
-                },
-            );
-        },
-    );
+fn style_controls<S: Host>(state: &S, active: &Caption) -> El {
+    let style = pure::resolve_caption_style(active);
 
     let font_style = style.clone();
     let font_active = active.clone();
@@ -305,6 +179,52 @@ pub fn view<S: Host>(state: &S) -> El {
         },
     );
 
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(crate::ui::section_label("TYPOGRAPHY"))
+        .child(fonts)
+        .child(size)
+        .child(crate::ui::section_label("POSITION"))
+        .child(positions)
+        .child(highlight)
+}
+
+/// Builds the general captions card: actions plus the selected caption's style.
+pub fn general<S: Host>(state: &S) -> El {
+    let captions = sorted_captions(state.project());
+    let badge = (!captions.is_empty()).then(|| captions.len().to_string());
+    let active = active_caption(state);
+
+    widgets::section(state, Section::Captions, badge, None, move || {
+        let mut body =
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(generate_button::<S>())
+                .child(widgets::action(
+                    state,
+                    "Add caption",
+                    crate::ui::Variant::Secondary,
+                    add_caption::<S>,
+                ));
+        if let Some(active) = &active {
+            body = body
+                .child(crate::ui::hairline())
+                .child(style_controls(state, active));
+        } else {
+            body = body.child(widgets::note(
+                "No captions yet. Add one at the playhead or generate word-level captions from \
+                 the timeline audio.",
+            ));
+        }
+        body
+    })
+}
+
+/// Builds the contextual card for one caption.
+pub fn item<S: Host>(state: &S, active: &Caption) -> El {
+    let p = crate::theme::palette();
     let synced = state.ui().caption_edit_id.as_ref() == Some(&active.id);
     let fallback_edit;
     let draft = if synced {
@@ -349,6 +269,57 @@ pub fn view<S: Host>(state: &S) -> El {
             .opacity(if text_changed { 1.0 } else { 0.45 }),
         );
 
+    let start_id = active.id.clone();
+    let active_for_start = active.clone();
+    let start = widgets::scrub(
+        state,
+        "captions/start",
+        "Start",
+        active.start,
+        0.0,
+        3600.0,
+        0.01,
+        "s",
+        move |s, value| {
+            let next = pure::retime_caption(&active_for_start, value, active_for_start.end);
+            s.edit_caption(
+                "Caption start",
+                &start_id,
+                CaptionPatch {
+                    start: Some(next.start),
+                    end: Some(next.end),
+                    words: Some(next.words),
+                    ..Default::default()
+                },
+            );
+        },
+    );
+    let end_id = active.id.clone();
+    let active_for_end = active.clone();
+    let end = widgets::scrub(
+        state,
+        "captions/end",
+        "End",
+        active.end,
+        active.start + pure::MIN_CAPTION_DURATION,
+        3600.0,
+        0.01,
+        "s",
+        move |s, value| {
+            let next = pure::retime_caption(&active_for_end, active_for_end.start, value);
+            s.edit_caption(
+                "Caption end",
+                &end_id,
+                CaptionPatch {
+                    start: Some(next.start),
+                    end: Some(next.end),
+                    words: Some(next.words),
+                    ..Default::default()
+                },
+            );
+        },
+    );
+
     let remove_id = active.id.clone();
     let remove = move |s: &mut S| {
         let mut next = s.project().captions.clone();
@@ -356,42 +327,30 @@ pub fn view<S: Host>(state: &S) -> El {
         s.set_captions("Delete caption", next);
         s.ui_mut().selected_caption = None;
         s.ui_mut().caption_edit_id = None;
+        s.ui_mut().close_context();
     };
 
-    let add_btn = widgets::action(
+    widgets::section(
         state,
-        "Add caption",
-        crate::ui::Variant::Secondary,
-        add_caption,
-    );
-    let generate_btn = crate::ui::button(
-        "Generate captions",
-        crate::ui::Variant::Secondary,
-        crate::ui::Size::Sm,
-        |s: &mut S| s.open_captions(),
+        Section::Captions,
+        Some(crate::shell::timecode(
+            active.start,
+            state.project().canvas.fps,
+        )),
+        None,
+        move || {
+            col()
+                .gap(8.0)
+                .child(crate::ui::section_label("TEXT"))
+                .child(text_row)
+                .child(widgets::pair(start, end))
+                .child(style_controls(state, active))
+                .child(widgets::action(
+                    state,
+                    "Delete caption",
+                    crate::ui::Variant::Danger,
+                    remove,
+                ))
+        },
     )
-    .w_full();
-
-    widgets::section(state, Section::Captions, badge, None, move || {
-        col()
-            .gap(8.0)
-            .child(list)
-            .child(widgets::pair(add_btn, generate_btn))
-            .child(crate::ui::hairline())
-            .child(crate::ui::section_label("TEXT"))
-            .child(text_row)
-            .child(widgets::pair(start, end))
-            .child(crate::ui::section_label("TYPOGRAPHY"))
-            .child(fonts)
-            .child(size)
-            .child(crate::ui::section_label("POSITION"))
-            .child(positions)
-            .child(highlight)
-            .child(widgets::action(
-                state,
-                "Delete caption",
-                crate::ui::Variant::Danger,
-                remove,
-            ))
-    })
 }

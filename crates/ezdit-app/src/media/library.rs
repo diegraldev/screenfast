@@ -980,7 +980,7 @@ mod tests {
     fn panel_bounds_distinguish_a_scrub_from_a_timeline_drop() {
         let mut library = MediaLibrary::demo(Vec::new());
         assert!(library.panel_contains([200.0, 400.0]), "metric fallback");
-        assert!(!library.panel_contains([340.0, 400.0]));
+        assert!(!library.panel_contains([470.0, 400.0]));
         library.set_panel_rect([0.0, 48.0, 320.0, 400.0]);
         assert!(library.panel_contains([300.0, 300.0]));
         assert!(

@@ -27,6 +27,28 @@ fn style_at(index: usize) -> CursorStyle {
     }
 }
 
+/// Builds the general cursor card for the primary screen/video clip.
+pub fn general<S: Host>(state: &S) -> El {
+    let selected = state
+        .selected_clip()
+        .and_then(|id| state.project().find_clip(&id))
+        .filter(|clip| matches!(clip.kind, ClipKind::Screen | ClipKind::Video))
+        .cloned();
+    let clip = selected.or_else(|| {
+        state
+            .project()
+            .clips()
+            .find(|clip| matches!(clip.kind, ClipKind::Screen | ClipKind::Video))
+            .cloned()
+    });
+    match clip {
+        Some(clip) => view(state, &clip),
+        None => widgets::note(
+            "Import or record a screen take to style the synthetic cursor, its size and idle hide.",
+        ),
+    }
+}
+
 /// Builds the cursor card.
 pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
     let effects = clip.effects;

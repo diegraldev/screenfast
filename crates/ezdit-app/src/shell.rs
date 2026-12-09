@@ -174,6 +174,7 @@ pub fn body(app: &App) -> El {
         .min_h(0.0)
         .w_full()
         .fill(p.canvas)
+        .on_layout(|s: &mut App, rect: [f32; 4]| s.responsive_panel_width(rect[2]))
         .child(options_rail(app));
     if !app.collapse.media {
         band = band.child(left_panel(app)).child(ui::splitter(
@@ -252,12 +253,18 @@ fn left_panel(app: &App) -> El {
         .min_w(0.0)
         .fill(p.panel)
         .clip_rounded(0.0);
-    if tab == LeftTab::Media {
+    let context_open = app
+        .inspector_ui
+        .context
+        .as_ref()
+        .is_some_and(|context| crate::inspector::context_is_live(app, context));
+    if tab == LeftTab::Media && !context_open {
         panel = panel.child(crate::media::panel::view(app));
     } else {
-        panel = panel
-            .child(options_header(tab))
-            .child(crate::inspector::options(app, tab));
+        if !context_open {
+            panel = panel.child(options_header(tab));
+        }
+        panel = panel.child(crate::inspector::options(app, tab));
     }
     panel
 }
@@ -297,28 +304,177 @@ fn stage(app: &App) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .fill(p.canvas)
-        .child(
-            row()
-                .h(PANEL_HEADER_H)
-                .px(12.0)
-                .items_center()
-                .gap(8.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-                .child(
-                    text("Preview")
-                        .font(TextStyle::new(11.0, 560.0))
-                        .color(p.muted),
-                ),
-        )
+        .child(preview_header(app))
         .child(
             el().grow(1.0)
                 .min_h(0.0)
                 .w_full()
-                .padding(18.0)
+                .padding(8.0)
                 .items_stretch()
                 .child(preview),
         )
         .child(transport_bar(app))
+}
+
+/// Aspect presets offered in the preview header.
+const ASPECTS: &[(&str, u32, u32)] = &[
+    ("16:9", 1920, 1080),
+    ("9:16", 1080, 1920),
+    ("1:1", 1080, 1080),
+    ("4:3", 1440, 1080),
+];
+
+fn aspect_index(app: &App) -> usize {
+    let canvas = app.store.project().canvas;
+    let ratio = f64::from(canvas.width) / f64::from(canvas.height.max(1));
+    let wanted = [16.0 / 9.0, 9.0 / 16.0, 1.0, 4.0 / 3.0];
+    wanted
+        .iter()
+        .position(|value| (value - ratio).abs() < 0.02)
+        .unwrap_or(0)
+}
+
+fn header_chip(label: impl Into<String>, key: &'static str) -> El {
+    let p = palette();
+    row()
+        .key(key)
+        .h(20.0)
+        .px(7.0)
+        .radius(5.0)
+        .items_center()
+        .fill(p.sunken)
+        .border(1.0, p.line)
+        .child(
+            text(label.into())
+                .font(TextStyle::new(9.5, 500.0).mono())
+                .color(p.faint),
+        )
+}
+
+fn aspect_switcher(app: &App) -> El {
+    let p = palette();
+    let active = aspect_index(app);
+    let mut group = row()
+        .key("preview/aspect")
+        .role("radiogroup")
+        .gap(2.0)
+        .padding(2.0)
+        .radius(7.0)
+        .fill(p.sunken)
+        .border(1.0, p.line);
+    for (index, (label, width, height)) in ASPECTS.iter().enumerate() {
+        let (label, width, height) = (*label, *width, *height);
+        let on = index == active;
+        group = group.child(
+            el().key(format!("preview/aspect/{index}"))
+                .role("radio")
+                .label(label)
+                .checked(on)
+                .focusable(true)
+                .h(20.0)
+                .px(7.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(if on { p.raised } else { rune::Color::default() })
+                .hover_fill(if on { p.raised } else { p.hover })
+                .motion(motion::CONTROL)
+                .on_press(move |s: &mut App| s.set_canvas_aspect(width, height))
+                .child(text(label).font(TextStyle::new(9.5, 520.0)).color(if on {
+                    p.ink
+                } else {
+                    p.faint
+                })),
+        );
+    }
+    group
+}
+
+fn view_pill(
+    label: &'static str,
+    key: &'static str,
+    active: bool,
+    on_press: impl Fn(&mut App) + 'static,
+) -> El {
+    let p = palette();
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(20.0)
+        .px(7.0)
+        .radius(5.0)
+        .items_center()
+        .justify_center()
+        .fill(if active {
+            p.steel_soft
+        } else {
+            rune::Color::default()
+        })
+        .border(
+            1.0,
+            if active {
+                p.steel.alpha(0.35)
+            } else {
+                rune::Color::default()
+            },
+        )
+        .hover_fill(if active { p.steel_soft } else { p.raised })
+        .motion(motion::CONTROL)
+        .on_press(on_press)
+        .child(
+            text(label)
+                .font(TextStyle::new(9.5, 520.0))
+                .color(if active { p.steel_bright } else { p.faint }),
+        )
+}
+
+fn preview_header(app: &App) -> El {
+    let p = palette();
+    let canvas = app.store.project().canvas;
+    let manual = app.preview.view.effective().scale;
+    let actual = app.preview.view.is_manual() && (manual - 1.0).abs() < 1e-3;
+    let fit = !app.preview.view.is_manual();
+    row()
+        .key("preview/header")
+        .h(PANEL_HEADER_H)
+        .px(10.0)
+        .items_center()
+        .gap(6.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+        .child(icon(&icons::Monitor, 13.0).color(p.steel))
+        .child(
+            text("Preview")
+                .font(TextStyle::new(11.0, 560.0))
+                .color(p.muted),
+        )
+        .child(el().grow(1.0))
+        .child(aspect_switcher(app))
+        .child(header_chip(
+            format!("{}p · {:.0}fps", canvas.height, canvas.fps),
+            "preview/format",
+        ))
+        .child(el().w(1.0).h(16.0).mx(2.0).fill(p.line))
+        .child(
+            row()
+                .key("preview/zoom")
+                .gap(2.0)
+                .child(view_pill("Fit", "preview/zoom/fit", fit, |s: &mut App| {
+                    s.preview_fit();
+                }))
+                .child(view_pill(
+                    "100%",
+                    "preview/zoom/actual",
+                    actual,
+                    |s: &mut App| s.preview_actual_size(),
+                ))
+                .child(view_pill(
+                    "Center",
+                    "preview/zoom/center",
+                    false,
+                    |s: &mut App| s.preview_center(),
+                )),
+        )
 }
 
 fn welcome_state() -> El {
@@ -380,26 +536,6 @@ fn transport_bar(app: &App) -> El {
                 .font(TextStyle::new(10.5, 460.0).mono())
                 .color(p.faint),
         )
-        .child(ui::button(
-            "Center",
-            Variant::Ghost,
-            Size::Sm,
-            |s: &mut App| {
-                if crate::preview::actions::center_canvas(&mut s.store, s.transport.time()) {
-                    s.preview.request_render();
-                }
-            },
-        ))
-        .child(ui::button(
-            "Fit",
-            Variant::Ghost,
-            Size::Sm,
-            |s: &mut App| {
-                if crate::preview::actions::fit_canvas(&mut s.store, s.transport.time()) {
-                    s.preview.request_render();
-                }
-            },
-        ))
 }
 
 /// The bottom timeline band.

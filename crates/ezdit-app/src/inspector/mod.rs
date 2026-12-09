@@ -14,8 +14,8 @@
 use std::sync::Arc;
 
 use ezdit_model::{
-    BlurBlockId, Caption, CaptionId, CaptionPatch, Clip, ClipFades, ClipId, ClipKind, ClipPatch,
-    KeystrokeId, KeystrokeStylePatch, Project, TransformPatch, ZoomId, ZoomSegment,
+    BlurBlockId, Caption, CaptionId, CaptionPatch, Clip, ClipId, ClipKind, ClipPatch, KeystrokeId,
+    KeystrokeStylePatch, Project, TransformPatch, ZoomId, ZoomSegment,
 };
 use rune::edit::TextEdit;
 use rune::tok::TextStyle;
@@ -31,7 +31,10 @@ mod widgets;
 
 pub use widgets::Swatch;
 
-/// Which scope the inspector is showing.
+/// Which scope the legacy inspector view was showing.
+///
+/// The consolidated options panel now derives its scope from the rail and the contextual
+/// selection, but the timeline still records the edited element's scope here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
     /// The selected clip's properties.
@@ -41,43 +44,12 @@ pub enum Tab {
     Project,
 }
 
-/// The groups inside the clip tab.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ClipGroup {
-    /// Placement, scale and opacity.
-    #[default]
-    Transform,
-    /// Radii, shadows, frames and fades.
-    Look,
-    /// Cursor, zooms and masks.
-    Camera,
-    /// Keystroke overlay.
-    Keys,
-    /// Gain and fades.
-    Audio,
-}
-
-/// The groups inside the project tab.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ProjectGroup {
-    /// Read-only canvas overview.
-    #[default]
-    Canvas,
-    /// Background fill.
-    Look,
-    /// Caption list and style.
-    Captions,
-    /// Keystroke overlay and blocks.
-    Keys,
-    /// Blur / redaction blocks.
-    Effects,
-}
-
 /// The categories in the vertical icon rail.
 ///
 /// The rail replaces the old right-hand inspector column: each entry selects what the single
 /// left options panel shows. `Media` is rendered by the shell (the media bin owns its own host
-/// trait); every other variant maps onto the cards in [`Section`].
+/// trait); every other variant maps onto the general cards in [`Section`]. Individual elements
+/// selected on the timeline or canvas open their own contextual panel instead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LeftTab {
     /// The media library.
@@ -85,31 +57,25 @@ pub enum LeftTab {
     Media,
     /// Canvas overview and background look.
     Canvas,
-    /// Clip transform, appearance, fades and webcam.
-    Video,
-    /// Zoom keyframes and the selected zoom segment.
-    Zoom,
-    /// Cursor styling and keystroke overlay.
-    Cursor,
-    /// Clip gain, fades and mute.
-    Audio,
-    /// Caption list, timing and style.
-    Captions,
-    /// Blur / redaction blocks.
+    /// General zoom and blur defaults.
     Effects,
+    /// General cursor styling.
+    Cursor,
+    /// General audio mix and SFX.
+    Audio,
+    /// General captions and keystroke overlay.
+    Text,
 }
 
 impl LeftTab {
     /// Every rail entry, top to bottom.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 6] = [
         Self::Media,
         Self::Canvas,
-        Self::Video,
-        Self::Zoom,
+        Self::Effects,
         Self::Cursor,
         Self::Audio,
-        Self::Captions,
-        Self::Effects,
+        Self::Text,
     ];
 
     /// A stable key for element identity and tests.
@@ -118,12 +84,10 @@ impl LeftTab {
         match self {
             Self::Media => "media",
             Self::Canvas => "canvas",
-            Self::Video => "video",
-            Self::Zoom => "zoom",
+            Self::Effects => "effects",
             Self::Cursor => "cursor",
             Self::Audio => "audio",
-            Self::Captions => "captions",
-            Self::Effects => "effects",
+            Self::Text => "text",
         }
     }
 
@@ -133,12 +97,10 @@ impl LeftTab {
         match self {
             Self::Media => "Media",
             Self::Canvas => "Canvas",
-            Self::Video => "Video",
-            Self::Zoom => "Zoom",
+            Self::Effects => "Effects",
             Self::Cursor => "Cursor",
             Self::Audio => "Audio",
-            Self::Captions => "Text",
-            Self::Effects => "Effects",
+            Self::Text => "Text",
         }
     }
 
@@ -148,12 +110,10 @@ impl LeftTab {
         match self {
             Self::Media => "MEDIA",
             Self::Canvas => "CANVAS & BACKGROUND",
-            Self::Video => "VIDEO & TRANSFORM",
-            Self::Zoom => "ZOOM",
-            Self::Cursor => "CURSOR & KEYS",
+            Self::Effects => "EFFECTS",
+            Self::Cursor => "CURSOR",
             Self::Audio => "AUDIO",
-            Self::Captions => "CAPTIONS",
-            Self::Effects => "EFFECTS & BLUR",
+            Self::Text => "TEXT & CAPTIONS",
         }
     }
 
@@ -163,12 +123,53 @@ impl LeftTab {
         match self {
             Self::Media => &icons::FolderOpen,
             Self::Canvas => &icons::Monitor,
-            Self::Video => &icons::Film,
-            Self::Zoom => &icons::ZoomIn,
+            Self::Effects => &icons::Sparkles,
             Self::Cursor => &icons::Pointer,
             Self::Audio => &icons::Volume,
-            Self::Captions => &icons::Captions,
-            Self::Effects => &icons::Sparkles,
+            Self::Text => &icons::Captions,
+        }
+    }
+}
+
+/// The specific element whose contextual panel is open in the left options panel.
+///
+/// A rail click clears it and returns to that category's general cards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextPanel {
+    /// A selected timeline clip (video, webcam or audio).
+    Clip(ClipId),
+    /// A selected zoom segment.
+    Zoom(ZoomId),
+    /// A selected blur block.
+    Blur(BlurBlockId),
+    /// A selected caption.
+    Caption(CaptionId),
+    /// A selected keystroke chip.
+    Keystroke(KeystrokeId),
+}
+
+impl ContextPanel {
+    /// A stable key for the panel body and tests.
+    #[must_use]
+    pub fn key(&self) -> String {
+        match self {
+            Self::Clip(id) => format!("clip-{}", id.as_str()),
+            Self::Zoom(id) => format!("zoom-{}", id.as_str()),
+            Self::Blur(id) => format!("blur-{}", id.as_str()),
+            Self::Caption(id) => format!("caption-{}", id.as_str()),
+            Self::Keystroke(id) => format!("keystroke-{}", id.as_str()),
+        }
+    }
+
+    /// The short badge shown in the contextual header.
+    #[must_use]
+    pub fn badge(&self) -> &'static str {
+        match self {
+            Self::Clip(_) => "CLIP",
+            Self::Zoom(_) => "ZOOM",
+            Self::Blur(_) => "BLUR",
+            Self::Caption(_) => "CAPTION",
+            Self::Keystroke(_) => "KEYSTROKE",
         }
     }
 }
@@ -180,8 +181,8 @@ pub enum Section {
     Transform,
     /// Layer appearance.
     Appearance,
-    /// Video fades.
-    Fades,
+    /// Per-clip crop.
+    Crop,
     /// Webcam mask and matte.
     Webcam,
     /// Synthetic cursor.
@@ -209,7 +210,7 @@ impl Section {
     pub const ALL: [Self; 13] = [
         Self::Transform,
         Self::Appearance,
-        Self::Fades,
+        Self::Crop,
         Self::Webcam,
         Self::Cursor,
         Self::Zoom,
@@ -228,7 +229,7 @@ impl Section {
         match self {
             Self::Transform => "transform",
             Self::Appearance => "appearance",
-            Self::Fades => "fades",
+            Self::Crop => "crop",
             Self::Webcam => "webcam",
             Self::Cursor => "cursor",
             Self::Zoom => "zoom",
@@ -248,7 +249,7 @@ impl Section {
         match self {
             Self::Transform => "TRANSFORM",
             Self::Appearance => "APPEARANCE",
-            Self::Fades => "FADES",
+            Self::Crop => "CROP",
             Self::Webcam => "WEBCAM",
             Self::Cursor => "CURSOR",
             Self::Zoom => "ZOOM",
@@ -268,7 +269,7 @@ impl Section {
         match self {
             Self::Transform => &icons::Maximize,
             Self::Appearance => &icons::Wand,
-            Self::Fades => &icons::Film,
+            Self::Crop => &icons::Scissors,
             Self::Webcam => &icons::Video,
             Self::Cursor => &icons::Pointer,
             Self::Zoom | Self::ZoomSegment => &icons::ZoomIn,
@@ -289,16 +290,14 @@ impl Section {
     }
 }
 
-/// Inspector-owned interface state: tabs, open cards, popups and lane selections.
+/// Inspector-owned interface state: rail category, open cards, popups and lane selections.
 pub struct InspectorUi {
-    /// Active scope.
+    /// Legacy scope recorded by timeline selection.
     pub tab: Tab,
-    /// Active clip group.
-    pub clip_group: ClipGroup,
-    /// Active project group.
-    pub project_group: ProjectGroup,
     /// The active icon-rail category.
     pub left_tab: LeftTab,
+    /// The specific element whose contextual panel is open, if any.
+    pub context: Option<ContextPanel>,
     /// The open select popup, if any.
     pub open_select: Option<&'static str>,
     /// Selected zoom block in the Effects lane.
@@ -323,6 +322,14 @@ pub struct InspectorUi {
     pub zoom_default_lead_in: f64,
     /// Default tail ramp (seconds) for newly added zoom segments.
     pub zoom_default_tail: f64,
+    /// Default strength for newly added blur blocks.
+    pub blur_default_strength: f64,
+    /// Default feather for newly added blur blocks.
+    pub blur_default_feather: f64,
+    /// Default corner radius for newly added blur blocks.
+    pub blur_default_radius: f64,
+    /// Default follow mode for newly added blur blocks.
+    pub blur_default_follow: ezdit_model::BlurFollowMode,
     open: [bool; Section::ALL.len()],
 }
 
@@ -333,14 +340,13 @@ impl Default for InspectorUi {
 }
 
 impl InspectorUi {
-    /// A fresh panel with every card open on the clip tab.
+    /// A fresh panel on the Media rail with every card open.
     #[must_use]
     pub fn new() -> Self {
         Self {
             tab: Tab::Clip,
-            clip_group: ClipGroup::Transform,
-            project_group: ProjectGroup::Canvas,
             left_tab: LeftTab::Media,
+            context: None,
             open_select: None,
             selected_zoom: None,
             selected_caption: None,
@@ -353,6 +359,10 @@ impl InspectorUi {
             zoom_default_scale: pure::ZOOM_DEFAULT_SCALE,
             zoom_default_lead_in: pure::ZOOM_DEFAULT_LEAD_IN,
             zoom_default_tail: pure::ZOOM_DEFAULT_TAIL,
+            blur_default_strength: 0.85,
+            blur_default_feather: 0.12,
+            blur_default_radius: 0.22,
+            blur_default_follow: ezdit_model::BlurFollowMode::Fixed,
             open: [true; Section::ALL.len()],
         }
     }
@@ -367,6 +377,16 @@ impl InspectorUi {
     pub fn toggle(&mut self, section: Section) {
         let index = section.index();
         self.open[index] = !self.open[index];
+    }
+
+    /// Opens the contextual panel for one element.
+    pub fn open_context(&mut self, context: ContextPanel) {
+        self.context = Some(context);
+    }
+
+    /// Returns to the general rail tab.
+    pub fn close_context(&mut self) {
+        self.context = None;
     }
 }
 
@@ -416,13 +436,6 @@ pub trait Host: 'static {
     fn edit_transform(&mut self, label: &'static str, clip_id: &ClipId, patch: TransformPatch) {
         let project = self.project_arc();
         let next = ezdit_model::set_clip_transform(&project, clip_id, patch);
-        self.commit(label, next);
-    }
-
-    /// Sets audio or video fades.
-    fn edit_fades(&mut self, label: &'static str, clip_id: &ClipId, fades: ClipFades) {
-        let project = self.project_arc();
-        let next = ezdit_model::set_clip_fades(&project, clip_id, fades);
         self.commit(label, next);
     }
 
@@ -492,153 +505,6 @@ pub trait Host: 'static {
     fn open_captions(&mut self) {}
 }
 
-fn toggle_select<S: Host>(state: &mut S, id: &'static str) {
-    let open = state.ui().open_select == Some(id);
-    state.ui_mut().open_select = if open { None } else { Some(id) };
-}
-
-/// Labels for the clip groups, per clip kind.
-const VISUAL_GROUPS: &[(&str, &str)] = &[
-    ("transform", "Transform"),
-    ("look", "Look"),
-    ("camera", "Camera"),
-    ("audio", "Audio"),
-];
-const WEBCAM_GROUPS: &[(&str, &str)] = &[
-    ("transform", "Transform"),
-    ("look", "Look"),
-    ("camera", "Camera"),
-    ("audio", "Audio"),
-];
-const AUDIO_GROUPS: &[(&str, &str)] = &[("audio", "Audio")];
-const PROJECT_GROUPS: &[(&str, &str)] = &[("canvas", "Canvas"), ("look", "Look")];
-
-fn clip_groups(kind: ClipKind) -> &'static [(&'static str, &'static str)] {
-    match kind {
-        ClipKind::Screen | ClipKind::Video | ClipKind::Image => VISUAL_GROUPS,
-        ClipKind::Webcam => WEBCAM_GROUPS,
-        ClipKind::Audio => AUDIO_GROUPS,
-    }
-}
-
-fn clip_group_index(kind: ClipKind, group: ClipGroup) -> usize {
-    let key = match group {
-        ClipGroup::Transform => "transform",
-        ClipGroup::Look => "look",
-        ClipGroup::Camera => "camera",
-        ClipGroup::Keys => "keys",
-        ClipGroup::Audio => "audio",
-    };
-    clip_groups(kind)
-        .iter()
-        .position(|(candidate, _)| *candidate == key)
-        .unwrap_or_default()
-}
-
-fn clip_group_from(index: usize, kind: ClipKind) -> ClipGroup {
-    match clip_groups(kind).get(index).map(|(key, _)| *key) {
-        Some("look") => ClipGroup::Look,
-        Some("camera") => ClipGroup::Camera,
-        Some("keys") => ClipGroup::Keys,
-        Some("audio") => ClipGroup::Audio,
-        _ => ClipGroup::Transform,
-    }
-}
-
-fn project_group_index(group: ProjectGroup) -> usize {
-    let key = match group {
-        ProjectGroup::Canvas => "canvas",
-        ProjectGroup::Look => "look",
-        ProjectGroup::Captions => "captions",
-        ProjectGroup::Keys => "keys",
-        ProjectGroup::Effects => "effects",
-    };
-    PROJECT_GROUPS
-        .iter()
-        .position(|(candidate, _)| *candidate == key)
-        .unwrap_or_default()
-}
-
-fn project_group_from(index: usize) -> ProjectGroup {
-    match PROJECT_GROUPS.get(index).map(|(key, _)| *key) {
-        Some("look") => ProjectGroup::Look,
-        Some("captions") => ProjectGroup::Captions,
-        Some("keys") => ProjectGroup::Keys,
-        Some("effects") => ProjectGroup::Effects,
-        _ => ProjectGroup::Canvas,
-    }
-}
-
-fn is_sfx_clip(project: &Project, clip: &Clip) -> bool {
-    if clip.kind != ClipKind::Audio {
-        return false;
-    }
-    project
-        .find_track_of_clip(&clip.id)
-        .is_some_and(|track| track.name.trim().starts_with("SFX"))
-        || clip
-            .media_id
-            .as_ref()
-            .is_some_and(|id| id.as_str() == "sfx-click" || id.as_str() == "sfx-typing")
-}
-
-fn clip_scope(project: &Project, clip: &Clip) -> &'static str {
-    if is_sfx_clip(project, clip) {
-        return "SFX";
-    }
-    match clip.kind {
-        ClipKind::Screen => "SCREEN",
-        ClipKind::Webcam => "CAMERA",
-        ClipKind::Video => "VIDEO",
-        ClipKind::Image => "IMAGE",
-        ClipKind::Audio => "AUDIO",
-    }
-}
-
-enum ContextSelection {
-    Zoom(Box<ZoomSegment>),
-    Blur,
-    Caption,
-    Keystroke,
-}
-
-fn context_selection<S: Host>(state: &S) -> Option<ContextSelection> {
-    let project = state.project();
-    let ui = state.ui();
-    if let Some(segment) = selected_zoom(state) {
-        return Some(ContextSelection::Zoom(Box::new(segment)));
-    }
-    if let Some(blur_id) = ui.selected_blur.as_ref()
-        && project
-            .blurs
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .any(|block| &block.id == blur_id)
-    {
-        return Some(ContextSelection::Blur);
-    }
-    if let Some(caption_id) = ui.selected_caption.as_ref()
-        && project
-            .captions
-            .iter()
-            .any(|caption| &caption.id == caption_id)
-    {
-        return Some(ContextSelection::Caption);
-    }
-    if let Some(keystroke_id) = ui.selected_keystroke.as_ref()
-        && project
-            .keystrokes
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .any(|chip| &chip.id == keystroke_id)
-    {
-        return Some(ContextSelection::Keystroke);
-    }
-    None
-}
-
 fn first_screen_clip(project: &Project) -> Option<&Clip> {
     project
         .tracks
@@ -647,159 +513,187 @@ fn first_screen_clip(project: &Project) -> Option<&Clip> {
         .find(|clip| clip.kind == ClipKind::Screen)
 }
 
-/// The inspector panel: a full-height column the shell places in its right slot.
-pub fn view<S: Host>(state: &S) -> El {
-    let p = palette();
+/// Whether the contextual panel still points at an element that exists.
+pub(crate) fn context_is_live<S: Host>(state: &S, context: &ContextPanel) -> bool {
     let project = state.project();
-    let ui = state.ui();
-    let clip = state
-        .selected_clip()
-        .and_then(|id| project.find_clip(&id))
-        .cloned();
-    let context = context_selection(state);
-    let tab = if ui.tab == Tab::Clip && clip.is_none() {
-        Tab::Project
-    } else {
-        ui.tab
-    };
-
-    let scope = match &context {
-        Some(ContextSelection::Zoom(_)) => "ZOOM",
-        Some(ContextSelection::Blur) => "BLUR",
-        Some(ContextSelection::Caption) => "CAPTIONS",
-        Some(ContextSelection::Keystroke) => "KEYS",
-        None => match (&clip, tab) {
-            (Some(clip), Tab::Clip) => clip_scope(project, clip),
-            _ => "PROJECT",
-        },
-    };
-
-    let header = row()
-        .key("inspector/header")
-        .h(34.0)
-        .px(10.0)
-        .items_center()
-        .gap(7.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-        .child(icon(&icons::Sliders, 13.0).color(p.ghost))
-        .child(ui::section_label("INSPECTOR"))
-        .child(el().grow(1.0))
-        .child(
-            row()
-                .h(18.0)
-                .px(6.0)
-                .radius(4.0)
-                .items_center()
-                .border(1.0, p.line_strong)
-                .child(
-                    text(scope)
-                        .font(TextStyle::new(9.0, 560.0).tracking(0.8).mono())
-                        .color(p.faint),
-                ),
-        );
-
-    let mut tabs = col().key("inspector/tabs").w_full().padding(8.0).gap(6.0);
-    if context.is_none() {
-        if let Some(clip) = &clip {
-            let kind = clip.kind;
-            let active = if tab == Tab::Clip { 0 } else { 1 };
-            tabs = tabs.child(widgets::tabs(
-                state,
-                "inspector/tab",
-                &[("clip", "Clip"), ("project", "Project")],
-                active,
-                move |s: &mut S, index| {
-                    s.ui_mut().tab = if index == 0 { Tab::Clip } else { Tab::Project };
-                },
-            ));
-            let groups = clip_groups(kind);
-            if tab == Tab::Clip {
-                let selected = clip_group_index(kind, state.ui().clip_group);
-                tabs = tabs.child(widgets::tabs(
-                    state,
-                    "inspector/clip-group",
-                    groups,
-                    selected,
-                    move |s: &mut S, index| {
-                        s.ui_mut().clip_group = clip_group_from(index, kind);
-                    },
-                ));
-            } else {
-                let selected = project_group_index(state.ui().project_group);
-                tabs = tabs.child(widgets::tabs(
-                    state,
-                    "inspector/project-group",
-                    PROJECT_GROUPS,
-                    selected,
-                    move |s: &mut S, index| {
-                        s.ui_mut().project_group = project_group_from(index);
-                    },
-                ));
-            }
-        } else {
-            let selected = project_group_index(state.ui().project_group);
-            tabs = tabs.child(widgets::tabs(
-                state,
-                "inspector/project-group",
-                PROJECT_GROUPS,
-                selected,
-                |s: &mut S, index| {
-                    s.ui_mut().project_group = project_group_from(index);
-                },
-            ));
-        }
+    match context {
+        ContextPanel::Clip(id) => project.find_clip(id).is_some(),
+        ContextPanel::Zoom(id) => project
+            .zooms
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|segment| &segment.id == id),
+        ContextPanel::Blur(id) => project
+            .blurs
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|block| &block.id == id),
+        ContextPanel::Caption(id) => project.captions.iter().any(|caption| &caption.id == id),
+        ContextPanel::Keystroke(id) => project
+            .keystrokes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|chip| &chip.id == id),
     }
+}
 
-    let has_context = context.is_some();
-    let mut body = col().w_full().gap(8.0);
-    if let Some(context) = context {
-        body = body.child(match context {
-            ContextSelection::Zoom(segment) => sections::zoom_segment::view(state, &segment),
-            ContextSelection::Blur => sections::blur::view(state),
-            ContextSelection::Caption => sections::captions::view(state),
-            ContextSelection::Keystroke => {
-                sections::keys::view(state, clip.as_ref().or_else(|| first_screen_clip(project)))
-            }
-        });
-    } else if let (Some(clip), Tab::Clip) = (&clip, tab) {
-        let group = clip_group_from(clip_group_index(clip.kind, ui.clip_group), clip.kind);
-        body = body.child(clip_header(state, clip, project));
-        body = body.child(clip_body(state, clip, group));
-    } else {
-        let group = project_group_from(project_group_index(ui.project_group));
-        body = body.child(project_body(state, group));
+/// The body of the consolidated left options panel.
+///
+/// A specific element selected on the timeline or canvas wins over the rail category: the panel
+/// becomes that element's contextual inspector until the user presses the back button or picks a
+/// rail icon. `LeftTab::Media` is owned by the shell (the media bin has its own host trait).
+pub fn options<S: Host>(state: &S, tab: LeftTab) -> El {
+    let context = state
+        .ui()
+        .context
+        .clone()
+        .filter(|context| context_is_live(state, context));
+    match context {
+        Some(context) => context_options(state, &context),
+        None => general_options(state, tab),
     }
+}
 
-    let scroll = col()
-        .key("inspector/scroll")
+fn options_scroll(body: El) -> El {
+    col()
+        .key("options-scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(rune::ScrollSpec::default())
         .padding(10.0)
         .gap(8.0)
-        .child(body);
+        .child(body)
+}
 
-    let mut root = col()
-        .key("inspector")
+fn context_options<S: Host>(state: &S, context: &ContextPanel) -> El {
+    let p = palette();
+    let project = state.project();
+    let clip = state
+        .selected_clip()
+        .and_then(|id| project.find_clip(&id))
+        .cloned();
+
+    let header = row()
+        .key("options-context-header")
+        .h(34.0)
+        .px(10.0)
+        .gap(7.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+        .child(icon(&icons::Sliders, 13.0).color(p.steel))
+        .child(ui::section_label(context.badge()))
+        .child(el().grow(1.0))
+        .child(
+            ui::icon_button(
+                &icons::ChevronLeft,
+                "Back to general options",
+                ui::Size::Sm,
+                |s: &mut S| s.ui_mut().close_context(),
+            )
+            .key("options-context/back"),
+        );
+
+    // Keyed per mode: the contextual body replaces the whole general card set.
+    let mut body = col()
+        .key(format!("options-body/context/{}", context.key()))
+        .w_full()
+        .gap(8.0);
+
+    match context {
+        ContextPanel::Clip(id) => {
+            let Some(clip) = project.find_clip(id).cloned() else {
+                return col().key("options-context-missing").w_full().child(header);
+            };
+            body = body.child(clip_header(state, &clip, project));
+            match clip.kind {
+                ClipKind::Audio => {
+                    body = body.child(sections::audio::view(state, &clip));
+                }
+                ClipKind::Webcam => {
+                    body = body
+                        .child(sections::transform::view(state, &clip))
+                        .child(sections::webcam::view(state, &clip))
+                        .child(sections::appearance::view(state, &clip, false))
+                        .child(sections::audio::view(state, &clip));
+                }
+                _ => {
+                    body = body
+                        .child(sections::transform::view(state, &clip))
+                        .child(sections::appearance::view(state, &clip, true))
+                        .child(sections::crop::view(state, &clip));
+                    if matches!(clip.kind, ClipKind::Screen | ClipKind::Video) {
+                        body = body.child(sections::cursor::view(state, &clip));
+                    }
+                    body = body.child(sections::audio::view(state, &clip));
+                }
+            }
+        }
+        ContextPanel::Zoom(id) => {
+            if let Some(segment) = project
+                .zooms
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|segment| &segment.id == id)
+                .cloned()
+            {
+                body = body.child(sections::zoom_segment::view(state, &segment));
+            }
+        }
+        ContextPanel::Blur(id) => {
+            if let Some(block) = project
+                .blurs
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|block| &block.id == id)
+                .cloned()
+            {
+                body = body.child(sections::blur::item(state, &block));
+            }
+        }
+        ContextPanel::Caption(id) => {
+            if let Some(caption) = project
+                .captions
+                .iter()
+                .find(|caption| &caption.id == id)
+                .cloned()
+            {
+                body = body.child(sections::captions::item(state, &caption));
+            }
+        }
+        ContextPanel::Keystroke(id) => {
+            if let Some(chip) = project
+                .keystrokes
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|chip| &chip.id == id)
+                .cloned()
+            {
+                body = body.child(sections::keys::item(
+                    state,
+                    &chip,
+                    clip.as_ref().or_else(|| first_screen_clip(project)),
+                ));
+            }
+        }
+    }
+
+    col()
+        .key("options-context")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(p.panel)
-        .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
-        .child(header);
-    if !has_context {
-        root = root.child(tabs);
-    }
-    root.child(scroll)
+        .child(header)
+        .child(options_scroll(body))
 }
 
-/// The body of the consolidated left options panel for one icon-rail category.
-///
-/// `LeftTab::Media` is owned by the shell (the media bin has its own host trait), so this
-/// renders every other category. Cards keep their existing keys, so the old inspector tests
-/// still exercise them.
-pub fn options<S: Host>(state: &S, tab: LeftTab) -> El {
+fn general_options<S: Host>(state: &S, tab: LeftTab) -> El {
     let project = state.project();
     let clip = state
         .selected_clip()
@@ -818,72 +712,23 @@ pub fn options<S: Host>(state: &S, tab: LeftTab) -> El {
                 .child(sections::project::view(state))
                 .child(sections::background::view(state));
         }
-        LeftTab::Video => {
-            if let Some(clip) = &clip {
-                body = body.child(clip_header(state, clip, project));
-                body = body.child(sections::transform::view(state, clip));
-                if clip.kind == ClipKind::Webcam {
-                    body = body
-                        .child(sections::webcam::view(state, clip))
-                        .child(sections::appearance::view(state, clip, false));
-                } else {
-                    body = body.child(sections::appearance::view(state, clip, true));
-                }
-                if clip.kind != ClipKind::Audio {
-                    body = body.child(sections::video::view(state, clip));
-                }
-            } else {
-                body = body.child(empty_hint(
-                    "No clip selected",
-                    "Pick a clip on the timeline to edit its transform, look and fades.",
+        LeftTab::Effects => {
+            body = body
+                .child(sections::zoom::general(state))
+                .child(sections::blur::general(state));
+        }
+        LeftTab::Cursor => body = body.child(sections::cursor::general(state)),
+        LeftTab::Audio => body = body.child(sections::audio::general(state)),
+        LeftTab::Text => {
+            body = body
+                .child(sections::captions::general(state))
+                .child(sections::keys::general(
+                    state,
+                    clip.as_ref().or_else(|| first_screen_clip(project)),
                 ));
-            }
         }
-        LeftTab::Zoom => {
-            if let Some(segment) = selected_zoom(state) {
-                body = body.child(sections::zoom_segment::view(state, &segment));
-            } else if let Some(clip) = &clip {
-                body = body.child(sections::zoom::view(state, clip));
-            } else {
-                body = body.child(empty_hint(
-                    "Nothing to zoom",
-                    "Select a clip or a zoom block on the timeline.",
-                ));
-            }
-        }
-        LeftTab::Cursor => {
-            if let Some(clip) = &clip
-                && matches!(clip.kind, ClipKind::Screen | ClipKind::Video)
-            {
-                body = body.child(sections::cursor::view(state, clip));
-            }
-            body = body.child(sections::keys::view(
-                state,
-                clip.as_ref().or_else(|| first_screen_clip(project)),
-            ));
-        }
-        LeftTab::Audio => {
-            if let Some(clip) = &clip {
-                body = body.child(sections::audio::view(state, clip));
-            } else {
-                body = body.child(empty_hint(
-                    "No audio selected",
-                    "Select an audio, screen or video clip to adjust gain and fades.",
-                ));
-            }
-        }
-        LeftTab::Captions => body = body.child(sections::captions::view(state)),
-        LeftTab::Effects => body = body.child(sections::blur::view(state)),
     }
-    col()
-        .key("options-scroll")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(rune::ScrollSpec::default())
-        .padding(10.0)
-        .gap(8.0)
-        .child(body)
+    options_scroll(body)
 }
 
 fn empty_hint(title: &'static str, detail: &'static str) -> El {
@@ -949,71 +794,14 @@ fn clip_header<S: Host>(_state: &S, clip: &Clip, project: &Project) -> El {
         )
 }
 
-fn clip_body<S: Host>(state: &S, clip: &Clip, group: ClipGroup) -> El {
-    let mut column = col().w_full().gap(8.0);
-    match group {
-        ClipGroup::Transform => {
-            column = column.child(sections::transform::view(state, clip));
-        }
-        ClipGroup::Look => {
-            if clip.kind == ClipKind::Webcam {
-                column = column
-                    .child(sections::webcam::view(state, clip))
-                    .child(sections::appearance::view(state, clip, false));
-            } else {
-                column = column.child(sections::appearance::view(state, clip, true));
-            }
-            if clip.kind != ClipKind::Audio {
-                column = column.child(sections::video::view(state, clip));
-            }
-        }
-        ClipGroup::Camera => {
-            if matches!(clip.kind, ClipKind::Screen | ClipKind::Video) {
-                column = column.child(sections::cursor::view(state, clip));
-            }
-        }
-        ClipGroup::Keys => {}
-        ClipGroup::Audio => {
-            column = column.child(sections::audio::view(state, clip));
-        }
-    }
-    column
-}
-
-fn project_body<S: Host>(state: &S, group: ProjectGroup) -> El {
-    let mut column = col().w_full().gap(8.0);
-    match group {
-        ProjectGroup::Look => {
-            column = column.child(sections::background::view(state));
-        }
-        ProjectGroup::Canvas
-        | ProjectGroup::Captions
-        | ProjectGroup::Keys
-        | ProjectGroup::Effects => {
-            column = column.child(sections::project::view(state));
-        }
-    }
-    column
-}
-
-fn selected_zoom<S: Host>(state: &S) -> Option<ZoomSegment> {
-    let id = state.ui().selected_zoom.as_ref()?;
-    state
-        .project()
-        .zooms
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .find(|segment| &segment.id == id)
-        .cloned()
-}
-
-/// The panel width the shell gives the inspector.
-pub const DEFAULT_WIDTH: f32 = metrics::INSPECTOR_W;
+/// The panel width the shell gives the consolidated options panel.
+pub const DEFAULT_WIDTH: f32 = metrics::MEDIA_W;
 
 /// A full panel at the default width, for embedding and tests.
 pub fn sized<S: Host>(state: &S) -> El {
-    view(state).w(DEFAULT_WIDTH).h_full()
+    options(state, state.ui().left_tab)
+        .w(DEFAULT_WIDTH)
+        .h_full()
 }
 
 /// The caption sorted by start time, used by the captions card.
@@ -1106,8 +894,28 @@ mod tests {
         }
     }
 
+    /// The old card groups, kept so the tests read the same.
+    #[derive(Clone, Copy, Debug)]
+    enum ClipGroup {
+        Transform,
+        Look,
+        Camera,
+        Keys,
+        Audio,
+    }
+
+    /// The old project groups, kept so the tests read the same.
+    #[derive(Clone, Copy, Debug)]
+    enum ProjectGroup {
+        Canvas,
+        Look,
+        Captions,
+        Keys,
+        Effects,
+    }
+
     fn test_view(state: &TestApp, _cx: &mut Cx<TestApp>) -> El {
-        view(state)
+        options(state, state.ui.left_tab)
     }
 
     pub(super) fn runtime(app: TestApp) -> Runtime<TestApp> {
@@ -1116,12 +924,11 @@ mod tests {
         rt
     }
 
-    pub(super) fn select_clip(rt: &mut Runtime<TestApp>, id: &str, group: ClipGroup) {
+    fn select_clip(rt: &mut Runtime<TestApp>, id: &str, _group: ClipGroup) {
         let id = ClipId::from(id);
         rt.update(|app, _| {
-            app.store.select_clip(Some(id));
-            app.ui.tab = Tab::Clip;
-            app.ui.clip_group = group;
+            app.store.select_clip(Some(id.clone()));
+            app.ui.open_context(ContextPanel::Clip(id));
         });
         rt.frame(0.02);
     }
@@ -1129,8 +936,12 @@ mod tests {
     fn show_project_group(rt: &mut Runtime<TestApp>, group: ProjectGroup) {
         rt.update(|app, _| {
             app.store.select_clip(None);
-            app.ui.tab = Tab::Project;
-            app.ui.project_group = group;
+            app.ui.close_context();
+            app.ui.left_tab = match group {
+                ProjectGroup::Canvas | ProjectGroup::Look => LeftTab::Canvas,
+                ProjectGroup::Captions | ProjectGroup::Keys => LeftTab::Text,
+                ProjectGroup::Effects => LeftTab::Effects,
+            };
         });
         rt.frame(0.02);
     }
@@ -1206,21 +1017,6 @@ mod tests {
     }
 
     #[test]
-    fn fades_drag_is_one_entry() {
-        let mut rt = runtime(screen());
-        select_clip(&mut rt, "clip-screen", ClipGroup::Look);
-        drag(&mut rt, "fades/in", 40.0);
-        let clip = rt
-            .state
-            .store
-            .project()
-            .find_clip(&ClipId::from("clip-screen"))
-            .expect("screen clip");
-        assert!(clip.video_fade_in > 0.0);
-        assert_eq!(rt.state.store.history_len(), 1);
-    }
-
-    #[test]
     fn webcam_shape_choice_is_one_entry() {
         let mut rt = runtime(screen());
         select_clip(&mut rt, "clip-webcam", ClipGroup::Look);
@@ -1254,54 +1050,78 @@ mod tests {
     }
 
     #[test]
-    fn default_inspector_hides_specialized_cards() {
+    fn general_tabs_do_not_list_individual_items() {
         let mut rt = runtime(screen());
-        for section in [
-            "section/keys",
-            "section/captions",
-            "section/blur",
-            "section/zoom",
-            "section/zoom-segment",
-        ] {
-            assert!(
-                rt.find(section).is_none(),
-                "default project view must not render {section}"
-            );
-        }
-        assert!(rt.find("section/canvas").is_some(), "canvas card renders");
+        show_project_group(&mut rt, ProjectGroup::Effects);
+        assert!(rt.find("section/zoom").is_some(), "zoom defaults render");
+        assert!(rt.find("section/blur").is_some(), "blur defaults render");
+        assert!(
+            rt.find("zoom/segment/zoom-1").is_none(),
+            "individual zoom segments stay out of the general tab"
+        );
 
-        show_project_group(&mut rt, ProjectGroup::Look);
+        show_project_group(&mut rt, ProjectGroup::Captions);
+        assert!(rt.find("section/captions").is_some());
+        assert!(rt.find("section/keys").is_some());
+        assert!(
+            rt.find("caption/cap-1").is_none(),
+            "individual captions stay out of the general tab"
+        );
+
+        show_project_group(&mut rt, ProjectGroup::Canvas);
+        assert!(rt.find("section/canvas").is_some(), "canvas card renders");
         assert!(
             rt.find("section/background").is_some(),
-            "background card renders in Look"
+            "background card renders"
         );
-        assert!(rt.find("section/captions").is_none());
-        assert!(rt.find("section/keys").is_none());
-        assert!(rt.find("section/blur").is_none());
 
-        for group in [
-            ClipGroup::Transform,
-            ClipGroup::Look,
-            ClipGroup::Camera,
-            ClipGroup::Audio,
-        ] {
-            select_clip(&mut rt, "clip-screen", group);
-            for section in [
-                "section/keys",
-                "section/captions",
-                "section/blur",
-                "section/zoom",
-                "section/zoom-segment",
-            ] {
-                assert!(
-                    rt.find(section).is_none(),
-                    "clip view ({group:?}) must not render {section}"
-                );
-            }
-        }
-        assert!(rt.find("section/audio").is_some());
-        select_clip(&mut rt, "clip-screen", ClipGroup::Camera);
+        select_clip(&mut rt, "clip-screen", ClipGroup::Transform);
+        assert!(rt.find("section/transform").is_some());
         assert!(rt.find("section/cursor").is_some());
+        assert!(rt.find("section/audio").is_some());
+    }
+
+    #[test]
+    fn context_back_button_returns_to_the_general_tab() {
+        let mut rt = runtime(screen());
+        select_clip(&mut rt, "clip-screen", ClipGroup::Transform);
+        assert!(rt.find("options-context/back").is_some());
+        assert!(rt.find("options-body/context/clip-clip-screen").is_some());
+        tap(&mut rt, "options-context/back");
+        assert!(
+            rt.state.ui.context.is_none(),
+            "the back button closes the contextual panel"
+        );
+        assert!(rt.find("options-body/canvas").is_some() || rt.state.ui.left_tab == LeftTab::Media);
+    }
+
+    #[test]
+    fn numeric_fade_controls_are_gone_from_every_card() {
+        let mut rt = runtime(screen());
+        select_clip(&mut rt, "clip-screen", ClipGroup::Look);
+        for key in ["fades/in", "fades/out"] {
+            assert!(rt.find(key).is_none(), "{key} must be gone");
+        }
+        select_clip(&mut rt, "clip-mic", ClipGroup::Audio);
+        for key in ["audio/fade-in", "audio/fade-out"] {
+            assert!(rt.find(key).is_none(), "{key} must be gone");
+        }
+
+        let block = pure::create_blur_block(2.0);
+        let id = block.id.clone();
+        rt.update(|app, _| {
+            app.store.execute(
+                "Add blur",
+                Box::new(move |project| {
+                    project.blurs = Some(vec![block]);
+                    true
+                }),
+            );
+            app.ui.selected_blur = Some(id.clone());
+            app.ui.open_context(ContextPanel::Blur(id));
+        });
+        rt.frame(0.02);
+        assert!(rt.find("blur/fade").is_none(), "blur fade is gone");
     }
 
     #[test]
@@ -1312,7 +1132,8 @@ mod tests {
         project.zooms = Some(vec![segment]);
         let mut rt = runtime(TestApp::new(project));
         rt.update(|app, _| {
-            app.ui.selected_zoom = Some(id);
+            app.ui.selected_zoom = Some(id.clone());
+            app.ui.open_context(ContextPanel::Zoom(id));
         });
         rt.frame(0.02);
 
@@ -1336,7 +1157,8 @@ mod tests {
         project.blurs = Some(vec![block]);
         let mut rt = runtime(TestApp::new(project));
         rt.update(|app, _| {
-            app.ui.selected_blur = Some(id);
+            app.ui.selected_blur = Some(id.clone());
+            app.ui.open_context(ContextPanel::Blur(id));
         });
         rt.frame(0.02);
 
@@ -1360,7 +1182,8 @@ mod tests {
         project.captions.push(caption);
         let mut rt = runtime(TestApp::new(project));
         rt.update(|app, _| {
-            app.ui.selected_caption = Some(id);
+            app.ui.selected_caption = Some(id.clone());
+            app.ui.open_context(ContextPanel::Caption(id));
         });
         rt.frame(0.02);
 
@@ -1384,7 +1207,8 @@ mod tests {
         project.keystrokes = Some(vec![chip]);
         let mut rt = runtime(TestApp::new(project));
         rt.update(|app, _| {
-            app.ui.selected_keystroke = Some(id);
+            app.ui.selected_keystroke = Some(id.clone());
+            app.ui.open_context(ContextPanel::Keystroke(id));
         });
         rt.frame(0.02);
 
@@ -1438,9 +1262,8 @@ mod tests {
         });
         let mut rt = runtime(TestApp::new(project));
         rt.update(|app, _| {
-            app.store.select_clip(Some(sfx_clip_id));
-            app.ui.tab = Tab::Clip;
-            app.ui.clip_group = ClipGroup::Transform;
+            app.store.select_clip(Some(sfx_clip_id.clone()));
+            app.ui.open_context(ContextPanel::Clip(sfx_clip_id));
         });
         rt.frame(0.02);
 
@@ -1458,7 +1281,8 @@ mod tests {
         project.zooms = Some(vec![segment]);
         let mut rt = runtime(TestApp::new(project));
         rt.update(|app, _| {
-            app.ui.selected_zoom = Some(id);
+            app.ui.selected_zoom = Some(id.clone());
+            app.ui.open_context(ContextPanel::Zoom(id));
         });
         rt.frame(0.02);
         assert!(
@@ -1483,6 +1307,8 @@ mod tests {
         let mut rt = runtime(TestApp::new(project));
         rt.update(|app, _| {
             app.ui.selected_caption = Some(id);
+            app.ui.left_tab = LeftTab::Text;
+            app.ui.close_context();
         });
         rt.frame(0.02);
 
@@ -1491,7 +1317,10 @@ mod tests {
         assert_eq!(rt.state.store.history_len(), 1);
 
         rt.update(|app, _| {
+            let id = app.ui.selected_caption.clone().expect("the new caption");
+            app.ui.open_context(ContextPanel::Caption(id));
             app.ui.caption_edit = TextEdit::new("Edited caption");
+            app.ui.caption_edit_id = app.ui.selected_caption.clone();
         });
         rt.frame(0.02);
         tap(&mut rt, "captions/apply");
@@ -1512,6 +1341,8 @@ mod tests {
         let mut rt = runtime(TestApp::new(project));
         rt.update(|app, _| {
             app.ui.selected_keystroke = Some(id);
+            app.ui.left_tab = LeftTab::Text;
+            app.ui.close_context();
         });
         rt.frame(0.02);
 
@@ -1528,7 +1359,10 @@ mod tests {
         assert_eq!(rt.state.store.history_len(), 1);
 
         rt.update(|app, _| {
+            let id = app.ui.selected_keystroke.clone().expect("the new chip");
+            app.ui.open_context(ContextPanel::Keystroke(id));
             app.ui.keystroke_edit = TextEdit::new("Cmd + K");
+            app.ui.keystroke_edit_id = app.ui.selected_keystroke.clone();
         });
         rt.frame(0.02);
         tap(&mut rt, "keys/apply");
@@ -1559,7 +1393,8 @@ mod tests {
         });
         let mut rt = runtime(TestApp::new(project));
         rt.update(|app, _| {
-            app.ui.selected_caption = Some(id);
+            app.ui.selected_caption = Some(id.clone());
+            app.ui.open_context(ContextPanel::Caption(id));
         });
         rt.frame(0.02);
         tap(&mut rt, "captions/font/1");
@@ -1586,7 +1421,8 @@ mod tests {
         });
         let mut rt = runtime(TestApp::new(project));
         rt.update(|app, _| {
-            app.ui.selected_caption = Some(id);
+            app.ui.selected_caption = Some(id.clone());
+            app.ui.open_context(ContextPanel::Caption(id));
         });
         rt.frame(0.02);
         drag(&mut rt, "captions/end", 20.0);
@@ -1604,6 +1440,8 @@ mod tests {
         let mut rt = runtime(TestApp::new(project));
         rt.update(|app, _| {
             app.ui.selected_keystroke = Some(id);
+            app.ui.left_tab = LeftTab::Text;
+            app.ui.close_context();
         });
         rt.frame(0.02);
         tap(&mut rt, "toggle/Keystroke overlay");
@@ -1627,6 +1465,8 @@ mod tests {
         let mut rt = runtime(TestApp::new(project));
         rt.update(|app, _| {
             app.ui.selected_blur = Some(id);
+            app.ui.left_tab = LeftTab::Effects;
+            app.ui.close_context();
         });
         rt.frame(0.02);
 
@@ -1700,7 +1540,9 @@ mod tests {
 
     #[test]
     fn canvas_card_lists_project_stats() {
-        let rt = runtime(screen());
+        let mut rt = runtime(screen());
+        rt.update(|app, _| app.ui.left_tab = LeftTab::Canvas);
+        rt.frame(0.02);
         assert!(rt.find("section/canvas").is_some(), "canvas card renders");
         let scope = rt.state.store.project().canvas;
         assert_eq!(scope.width, 1920);
@@ -1714,7 +1556,6 @@ mod tests {
         let (w, h) = (DEFAULT_WIDTH as u32, 900u32);
         let mut rt = runtime(screen());
         select_clip(&mut rt, "clip-webcam", ClipGroup::Look);
-        rt.update(|app, _| app.ui.clip_group = ClipGroup::Transform);
         for step in 1..=20 {
             rt.frame(0.1 + step as f64 * 0.1);
         }

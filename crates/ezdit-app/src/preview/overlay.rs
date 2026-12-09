@@ -9,7 +9,7 @@
 
 use ezdit_core::{Point, Rect, Size, Viewport};
 use ezdit_editor::preview_gestures::{self, Camera, ResizeHandle, SelectableClip, SnapAxis};
-use ezdit_model::{BlurBlock, Clip, ClipId, CropRect, Project, Transform};
+use ezdit_model::{BlurBlock, BlurBlockId, Clip, ClipId, CropRect, Project, Transform};
 use rune::tok::TextStyle;
 use rune::{Color, Cursor, Drag, El, Phase, el, row, text};
 
@@ -131,7 +131,7 @@ fn overlay(app: &App, frame: Rect, laid_out: bool) -> El {
         });
 
     // Blur blocks sit under the selection chrome.
-    for block in active_blurs(project, time) {
+    for block in visible_blurs(project, time, app.preview.selected_blur.as_ref()) {
         let screen = project_rect_to_screen(
             Rect::new(block.x, block.y, block.width, block.height),
             &camera,
@@ -157,7 +157,7 @@ fn overlay(app: &App, frame: Rect, laid_out: bool) -> El {
             .fill(tone.alpha(if selected { 0.08 } else { 0.04 }));
         if selected {
             let local = Rect::new(0.0, 0.0, screen.width, screen.height);
-            for (_, point) in corner_points(local) {
+            for (_, point) in resize_points(local) {
                 el = el.child(handle_dot(point, p.bone, 9.0, 1.5));
             }
             el = el.child(label_chip(
@@ -345,13 +345,8 @@ fn overlay(app: &App, frame: Rect, laid_out: bool) -> El {
 
 fn toolbar(app: &App) -> Option<El> {
     let p = palette();
-    let project = app.store.project();
     let has_selection = !app.preview.selection.is_empty();
-    let has_blur = project
-        .blurs
-        .as_deref()
-        .is_some_and(|blocks| !blocks.is_empty());
-    if !has_selection && !has_blur && !app.preview.view.is_manual() {
+    if !has_selection && !app.preview.view.is_manual() {
         return None;
     }
     let mut bar = row()
@@ -392,30 +387,6 @@ fn toolbar(app: &App) -> Option<El> {
                     s.preview.request_render();
                 },
             ));
-    }
-    if has_blur {
-        bar = bar.child(ui::button(
-            "Blur",
-            if app.preview.selected_blur.is_some() {
-                Variant::Primary
-            } else {
-                Variant::Ghost
-            },
-            UiSize::Sm,
-            |s: &mut App| {
-                if s.preview.selected_blur.is_some() {
-                    s.preview.selected_blur = None;
-                    s.inspector_ui.selected_blur = None;
-                } else {
-                    let id = active_blurs(s.store.project(), s.transport.time())
-                        .first()
-                        .map(|block| block.id.clone());
-                    s.preview.selected_blur = id.clone();
-                    s.inspector_ui.selected_blur = id;
-                }
-                s.preview.request_render();
-            },
-        ));
     }
     if app.preview.view.is_manual() {
         bar = bar.child(ui::button(
@@ -502,18 +473,6 @@ fn resize_points(rect: Rect) -> Vec<(ResizeHandle, Point)> {
         .collect()
 }
 
-fn corner_points(rect: Rect) -> Vec<(ResizeHandle, Point)> {
-    [
-        ResizeHandle::Nw,
-        ResizeHandle::Ne,
-        ResizeHandle::Se,
-        ResizeHandle::Sw,
-    ]
-    .into_iter()
-    .map(|handle| (handle, local(rect, handle)))
-    .collect()
-}
-
 fn crop_points(rect: Rect) -> Vec<(ResizeHandle, Point)> {
     resize_points(rect)
 }
@@ -565,13 +524,21 @@ fn union(rects: &[Rect]) -> Option<Rect> {
     Some(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
 }
 
-fn active_blurs(project: &Project, time: f64) -> Vec<&BlurBlock> {
+/// Blur blocks drawn at this time, plus the selected one even when the playhead is elsewhere.
+fn visible_blurs<'a>(
+    project: &'a Project,
+    time: f64,
+    selected: Option<&BlurBlockId>,
+) -> Vec<&'a BlurBlock> {
     project
         .blurs
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .filter(|block| time >= block.start && time < block.start + block.duration)
+        .filter(|block| {
+            (time >= block.start && time < block.start + block.duration)
+                || selected == Some(&block.id)
+        })
         .collect()
 }
 
@@ -627,7 +594,10 @@ fn begin(app: &mut App, point: Point) {
     let canvas = ctx.canvas;
     let camera = ctx.camera;
     let clips = preview_gestures::visible_clips(project, time);
-    let blurs: Vec<BlurBlock> = active_blurs(project, time).into_iter().cloned().collect();
+    let blurs: Vec<BlurBlock> = visible_blurs(project, time, app.preview.selected_blur.as_ref())
+        .into_iter()
+        .cloned()
+        .collect();
     let single = if app.preview.selection.len() == 1 {
         app.store
             .project()
@@ -651,12 +621,7 @@ fn begin(app: &mut App, point: Point) {
             canvas,
             viewport,
         );
-        if let Some(handle) = hit_resize(point, screen, block.rotation)
-            && matches!(
-                handle,
-                ResizeHandle::Nw | ResizeHandle::Ne | ResizeHandle::Se | ResizeHandle::Sw
-            )
-        {
+        if let Some(handle) = hit_resize(point, screen, block.rotation) {
             app.store.begin_transaction("Resize blur");
             app.preview.gesture = Some(Gesture::resize_blur(&ctx, world, block.clone(), handle));
             return;
@@ -677,6 +642,7 @@ fn begin(app: &mut App, point: Point) {
             app.preview.selection.clear();
             app.preview.crop_edit = false;
             app.store.select_clip(None);
+            app.focus_left_tab();
             app.preview.gesture = Some(Gesture::move_blur(&ctx, world, block.clone()));
             app.preview.request_render();
             return;
@@ -684,6 +650,7 @@ fn begin(app: &mut App, point: Point) {
     }
     app.preview.selected_blur = None;
     app.inspector_ui.selected_blur = None;
+    app.inspector_ui.close_context();
 
     let selectable: Vec<SelectableClip> = clips
         .iter()
@@ -772,6 +739,7 @@ fn begin(app: &mut App, point: Point) {
             app.preview.selection = selection.clone();
             app.store.select_clip(selection.first().cloned());
         }
+        app.focus_left_tab();
         let ids: Vec<ClipId> = selection
             .into_iter()
             .filter(|id| clips.iter().any(|clip| &clip.id == id))
@@ -861,6 +829,7 @@ fn end(app: &mut App, point: Point, cancelled: bool) {
             } else {
                 app.store.select_clip(ids.first().cloned());
                 app.preview.selection = ids;
+                app.focus_left_tab();
             }
         }
         app.preview.request_render();
@@ -1121,6 +1090,10 @@ mod tests {
         });
         rt.frame(0.02);
         assert!(!rt.state.preview.blur_edit, "blur_edit stays false");
+        assert!(
+            rt.find("preview/toolbar").is_none(),
+            "there is no floating Blur button: the block itself is the control"
+        );
 
         let (rect, _) = rt
             .presented("preview/overlay")
