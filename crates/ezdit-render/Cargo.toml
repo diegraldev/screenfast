@@ -29,5 +29,6 @@ ab_glyph = "0.2.32"
 puffin = ["profiling/profile-with-puffin"]
 
 [dev-dependencies]
+ezdit-media.workspace = true
 image.workspace = true
 serde_json.workspace = true

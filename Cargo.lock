@@ -1532,6 +1532,7 @@ dependencies = [
  "ab_glyph",
  "bytemuck",
  "ezdit-core",
+ "ezdit-media",
  "ezdit-model",
  "ezdit-scene",
  "image",
