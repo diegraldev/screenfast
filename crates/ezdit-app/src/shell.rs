@@ -6,10 +6,11 @@
 //! splitters and transport bar). There is deliberately no bottom status bar.
 
 use rune::tok::TextStyle;
-use rune::{El, Side, col, el, icon, row, text};
+use rune::{El, col, el, icon, row, text};
 
 use crate::app::App;
 use crate::icons;
+use crate::inspector::LeftTab;
 use crate::theme::{metrics, motion, palette};
 use crate::ui::{self, Size, Variant};
 
@@ -77,20 +78,13 @@ pub fn header(app: &App) -> El {
         )
         .child(divider())
         .child(
-            ui::icon_button(&icons::PanelLeft, "Media panel", Size::Sm, |s: &mut App| {
-                s.toggle_media()
-            })
+            ui::icon_button(
+                &icons::PanelLeft,
+                "Options panel",
+                Size::Sm,
+                |s: &mut App| s.toggle_media(),
+            )
             .opacity(if s_is_collapsed(app, Panel::Media) {
-                1.0
-            } else {
-                0.6
-            }),
-        )
-        .child(
-            ui::icon_button(&icons::PanelRight, "Inspector", Size::Sm, |s: &mut App| {
-                s.toggle_inspector()
-            })
-            .opacity(if s_is_collapsed(app, Panel::Inspector) {
                 1.0
             } else {
                 0.6
@@ -168,7 +162,10 @@ fn s_is_collapsed(app: &App, panel: Panel) -> bool {
     }
 }
 
-/// The middle band: media panel, stage and inspector.
+/// The middle band: icon rail, one consolidated options panel and the stage.
+///
+/// The old right-hand inspector column is gone: every control lives in the single left panel,
+/// and the preview canvas takes the whole remaining width.
 pub fn body(app: &App) -> El {
     let p = palette();
     let mut band = row()
@@ -177,36 +174,112 @@ pub fn body(app: &App) -> El {
         .min_h(0.0)
         .w_full()
         .fill(p.canvas)
-        .child(media_panel(app));
+        .child(options_rail(app));
     if !app.collapse.media {
-        band = band.child(ui::splitter(
+        band = band.child(left_panel(app)).child(ui::splitter(
             "media-splitter",
             true,
             |s: &mut App, phase, dx| s.resize_panel(Panel::Media, phase, dx),
         ));
     }
-    band = band.child(stage(app));
-    if !app.collapse.inspector {
-        band = band.child(ui::splitter(
-            "inspector-splitter",
-            true,
-            |s: &mut App, phase, dx| s.resize_panel(Panel::Inspector, phase, dx),
-        ));
-    }
-    band.child(inspector_panel(app))
+    band.child(stage(app))
 }
 
-fn media_panel(app: &App) -> El {
-    if app.collapse.media {
-        return rail(
-            "media",
-            Panel::Media,
-            "Media",
-            &icons::FolderOpen,
-            Side::Left,
-        );
+/// The narrow vertical icon rail that switches the consolidated options panel.
+fn options_rail(app: &App) -> El {
+    let p = palette();
+    let active = app.inspector_ui.left_tab;
+    let mut rail = col()
+        .key("options-rail")
+        .w(metrics::ICON_RAIL_W)
+        .h_full()
+        .py(8.0)
+        .gap(4.0)
+        .items_center()
+        .fill(p.panel)
+        .border_sides([0.0, 1.0, 0.0, 0.0], p.line);
+    for tab in LeftTab::ALL {
+        rail = rail.child(rail_item(tab, tab == active && !app.collapse.media));
     }
-    crate::media::panel::view(app).w(app.media_w)
+    rail.child(el().grow(1.0))
+}
+
+fn rail_item(tab: LeftTab, active: bool) -> El {
+    let p = palette();
+    col()
+        .key(format!("options-rail/{}", tab.key()))
+        .role("tab")
+        .label(tab.label())
+        .checked(active)
+        .focusable(true)
+        .w(56.0)
+        .py(7.0)
+        .gap(3.0)
+        .items_center()
+        .radius(8.0)
+        .fill(if active {
+            p.steel_soft
+        } else {
+            rune::Color::default()
+        })
+        .border(
+            1.0,
+            if active {
+                p.steel.alpha(0.35)
+            } else {
+                rune::Color::default()
+            },
+        )
+        .hover_fill(if active { p.steel_soft } else { p.raised })
+        .motion(motion::CONTROL)
+        .on_press(move |s: &mut App| s.activate_left_tab(tab))
+        .child(icon(tab.glyph(), 17.0).color(if active { p.steel_bright } else { p.muted }))
+        .child(
+            text(tab.label())
+                .font(TextStyle::new(9.5, 560.0))
+                .color(if active { p.ink } else { p.faint }),
+        )
+}
+
+/// The one left options panel: the media bin or the cards for the active rail category.
+fn left_panel(app: &App) -> El {
+    let p = palette();
+    let tab = app.inspector_ui.left_tab;
+    let mut panel = col()
+        .key("left-panel")
+        .w(app.media_w)
+        .h_full()
+        .min_w(0.0)
+        .fill(p.panel)
+        .clip_rounded(0.0);
+    if tab == LeftTab::Media {
+        panel = panel.child(crate::media::panel::view(app));
+    } else {
+        panel = panel
+            .child(options_header(tab))
+            .child(crate::inspector::options(app, tab));
+    }
+    panel
+}
+
+fn options_header(tab: LeftTab) -> El {
+    let p = palette();
+    row()
+        .key("options-header")
+        .h(34.0)
+        .px(10.0)
+        .gap(7.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+        .child(icon(tab.glyph(), 13.0).color(p.steel))
+        .child(ui::section_label(tab.title()))
+        .child(el().grow(1.0))
+        .child(ui::icon_button(
+            &icons::ChevronLeft,
+            "Collapse options panel",
+            Size::Sm,
+            |s: &mut App| s.toggle_media(),
+        ))
 }
 
 fn stage(app: &App) -> El {
@@ -327,73 +400,6 @@ fn transport_bar(app: &App) -> El {
                 }
             },
         ))
-}
-
-fn inspector_panel(app: &App) -> El {
-    if app.collapse.inspector {
-        return rail(
-            "inspector",
-            Panel::Inspector,
-            "Inspector",
-            &icons::PanelRight,
-            Side::Right,
-        );
-    }
-    el().key("inspector-slot")
-        .w(app.inspector_w)
-        .h_full()
-        .min_w(0.0)
-        .child(crate::inspector::view(app))
-}
-
-fn rail(
-    key: &'static str,
-    panel: Panel,
-    label: &'static str,
-    glyph: &'static rune::Icon,
-    side: Side,
-) -> El {
-    let p = palette();
-    let chevron = match side {
-        Side::Left => &icons::ChevronRight,
-        Side::Right => &icons::ChevronLeft,
-        _ => &icons::ChevronUp,
-    };
-    col()
-        .key(format!("{key}-rail"))
-        .role("button")
-        .label(format!("Expand {label} panel"))
-        .expanded(false)
-        .focusable(true)
-        .w(metrics::RAIL_W)
-        .h_full()
-        .py(10.0)
-        .gap(10.0)
-        .items_center()
-        .fill(p.panel)
-        .border_sides(
-            [
-                0.0,
-                if matches!(side, Side::Left) { 1.0 } else { 0.0 },
-                0.0,
-                if matches!(side, Side::Right) {
-                    1.0
-                } else {
-                    0.0
-                },
-            ],
-            p.line,
-        )
-        .hover_fill(p.panel_raised)
-        .motion(motion::PANEL)
-        .on_press(move |s: &mut App| match panel {
-            Panel::Media => s.toggle_media(),
-            Panel::Inspector => s.toggle_inspector(),
-            Panel::Timeline => s.toggle_timeline(),
-        })
-        .child(icon(glyph, 15.0).color(p.faint))
-        .child(el().grow(1.0))
-        .child(icon(chevron, 11.0).color(p.ghost))
 }
 
 /// The bottom timeline band.

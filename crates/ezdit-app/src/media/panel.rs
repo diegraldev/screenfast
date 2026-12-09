@@ -150,7 +150,7 @@ pub fn view<S: MediaHost>(host: &S) -> El {
         .key("media-panel")
         .role("region")
         .label("Media")
-        .w(metrics::MEDIA_W)
+        .w_full()
         .h_full()
         .min_w(0.0)
         .fill(p.panel)

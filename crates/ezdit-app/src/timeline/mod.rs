@@ -383,6 +383,7 @@ fn sync_inspector_selection(app: &mut App) {
     app.inspector_ui.selected_blur = app.timeline.selected_blur.clone();
     app.preview.selected_blur = app.timeline.selected_blur.clone();
     if app.timeline.selected_blur.is_some() {
+        app.focus_left_tab();
         return;
     }
     match &app.timeline.selection {
@@ -397,6 +398,7 @@ fn sync_inspector_selection(app: &mut App) {
         }
         Some(TimelineSelection::Clip(_)) | None => {}
     }
+    app.focus_left_tab();
 }
 
 fn begin_transaction(app: &mut App, label: &'static str) {
@@ -964,14 +966,20 @@ pub(crate) fn crossfade_marks(app: &App, track: &Track, height: f64) -> Vec<El> 
         .collect()
 }
 
-/// The clip colour pair for a kind.
+/// The clip colour pair `(bed, accent)` for a kind.
+///
+/// Each element type gets its own vivid hue so a glance at the timeline is enough to tell a
+/// screen take from a webcam, a caption from a zoom, or narration from music.
 #[must_use]
 pub fn clip_colors(kind: ezdit_model::ClipKind) -> (Color, Color) {
     let p = palette();
     match kind {
-        ezdit_model::ClipKind::Screen | ezdit_model::ClipKind::Video => (p.lane_screen, p.steel),
-        ezdit_model::ClipKind::Webcam | ezdit_model::ClipKind::Image => (p.lane_webcam, p.warning),
-        ezdit_model::ClipKind::Audio => (p.lane_audio, p.steel_dim),
+        ezdit_model::ClipKind::Screen | ezdit_model::ClipKind::Video => {
+            (p.lane_screen, p.accent_screen)
+        }
+        ezdit_model::ClipKind::Webcam => (p.lane_webcam, p.accent_webcam),
+        ezdit_model::ClipKind::Image => (p.lane_caption, p.accent_caption),
+        ezdit_model::ClipKind::Audio => (p.lane_audio, p.accent_audio),
     }
 }
 
@@ -1011,29 +1019,46 @@ pub(crate) fn clip_view(app: &App, track: &Track, clip: &Clip, height: f64) -> E
     let p = palette();
     let (x, width) = block_span(app, clip.start, clip.start + clip.duration);
     let selected = app.timeline.clip_is_selected(&clip.id);
-    let (lane, _accent) = clip_colors(clip.kind);
+    let (lane, accent) = clip_colors(clip.kind);
+    let glyph = match clip.kind {
+        ezdit_model::ClipKind::Screen => &crate::icons::Monitor,
+        ezdit_model::ClipKind::Webcam => &crate::icons::Video,
+        ezdit_model::ClipKind::Video => &crate::icons::Film,
+        ezdit_model::ClipKind::Image => &crate::icons::Image,
+        ezdit_model::ClipKind::Audio => &crate::icons::Music,
+    };
     let clip_id = clip.id.clone();
     let track_id = track.id.clone();
     let duration_label = ezdit_editor::format_duration(clip.duration);
     let body_height = (height - 6.0).max(8.0);
-    el().key(format!("timeline/clip/{}", clip.id))
+    let block = el()
+        .key(format!("timeline/clip/{}", clip.id))
         .absolute(x, 3.0)
         .w(width)
         .h(body_height as f32)
         .radius(5.0)
         .clip_rounded(5.0)
         .fill(lane)
-        .border(1.0, if selected { p.steel } else { p.line })
+        .border(1.0, if selected { accent } else { accent.alpha(0.55) })
         .role("button")
         .label(format!("{} clip, {duration_label}", clip.name))
         .focusable(true)
         .on_drag(move |s: &mut App, d, tx| clip_drag(s, d, tx, &clip_id, &track_id))
+        .child(el().absolute(0.0, 0.0).w(3.0).h_full().fill(accent))
         .child(
             row()
-                .absolute(7.0, 0.0)
+                .absolute(8.0, 0.0)
                 .h_full()
                 .gap(4.0)
                 .items_center()
+                .child(
+                    el().size(14.0, 14.0)
+                        .radius(3.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(accent.alpha(0.22))
+                        .child(rune::icon(glyph, 9.0).color(accent)),
+                )
                 .child(
                     text(clip.name.clone())
                         .font(TextStyle::new(9.5, 520.0))
@@ -1045,7 +1070,12 @@ pub(crate) fn clip_view(app: &App, track: &Track, clip: &Clip, height: f64) -> E
                         .font(TextStyle::new(8.5, 460.0).mono())
                         .color(p.faint),
                 ),
-        )
+        );
+    if selected {
+        block.shadow(6.0, 14.0, accent.alpha(0.45))
+    } else {
+        block
+    }
 }
 
 /// A lane block (zoom, caption, keystroke, blur) with move and trim gestures.
@@ -1072,25 +1102,27 @@ pub(crate) fn segment_view(
         .radius(4.0)
         .clip_rounded(4.0)
         .fill(if selected {
-            tone.alpha(0.32)
+            tone.alpha(0.4)
         } else {
-            tone.alpha(0.22)
+            tone.alpha(0.26)
         })
-        .border(1.0, if selected { tone } else { tone.alpha(0.55) })
+        .border(1.0, if selected { tone } else { tone.alpha(0.6) })
         .role("button")
         .label(title.clone())
         .focusable(true)
         .on_drag(move |s: &mut App, d, _| segment_drag(s, d, &target_for_body, None))
+        .child(el().absolute(0.0, 0.0).w(3.0).h_full().fill(tone))
         .child(
             row()
-                .absolute(6.0, 0.0)
-                .w((width - 12.0).max(0.0))
+                .absolute(7.0, 0.0)
+                .w((width - 13.0).max(0.0))
                 .h_full()
                 .gap(4.0)
                 .items_center()
+                .child(el().size(5.0, 5.0).radius(3.0).fill(tone))
                 .child(
                     text(title)
-                        .font(TextStyle::new(9.0, 500.0))
+                        .font(TextStyle::new(9.0, 520.0))
                         .color(p.ink)
                         .truncate(),
                 ),

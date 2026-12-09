@@ -221,7 +221,7 @@ pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
         .grow(1.0)
         .items_center()
         .gap(6.0)
-        .child(rune::icon(&icons::Sparkles, 12.0).color(p.muted))
+        .child(rune::icon(&icons::Sparkles, 12.0).color(p.accent_blur))
         .child(tile_label("EFFECTS"))
         .child(el().grow(1.0))
         .child(
@@ -247,7 +247,7 @@ pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
                     zoom.start,
                     zoom.end,
                     zoom_title(zoom),
-                    p.steel,
+                    p.accent_zoom,
                     height,
                 ));
             }
@@ -263,7 +263,7 @@ pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
                     block.start,
                     block.start + block.duration,
                     "Blur".to_owned(),
-                    p.info,
+                    p.accent_blur,
                     height,
                 ));
             }
@@ -309,7 +309,7 @@ pub(super) fn strip_lane(
 /// The label column for a track: glyph, name and the mute/lock switches.
 fn track_header(
     track_id: ezdit_model::TrackId,
-    glyph: &'static rune::text::Icon,
+    (glyph, tone): (&'static rune::text::Icon, rune::Color),
     name: &str,
     muted: bool,
     locked: bool,
@@ -322,7 +322,7 @@ fn track_header(
         .min_w(0.0)
         .items_center()
         .gap(6.0)
-        .child(rune::icon(glyph, 12.0).color(p.faint))
+        .child(rune::icon(glyph, 12.0).color(tone))
         .child(
             text(name.to_owned())
                 .font(TextStyle::new(10.5, 500.0))
@@ -390,14 +390,16 @@ pub(super) fn track_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64
     }
     let top = row_layout.top - scroll_top;
     let height = row_layout.height;
-    let glyph = match track.kind {
-        TrackKind::Audio => &icons::Mic,
-        TrackKind::Video if track.name.eq_ignore_ascii_case("webcam") => &icons::Video,
-        TrackKind::Video => &icons::Monitor,
+    let (glyph, tone) = match track.kind {
+        TrackKind::Audio => (&icons::Mic, p.accent_audio),
+        TrackKind::Video if track.name.eq_ignore_ascii_case("webcam") => {
+            (&icons::Video, p.accent_webcam)
+        }
+        TrackKind::Video => (&icons::Monitor, p.accent_screen),
     };
     let label = track_header(
         track.id.clone(),
-        glyph,
+        (glyph, tone),
         &track.name,
         track.muted,
         track.locked,
@@ -469,7 +471,7 @@ pub(super) fn sfx_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64) 
         .all(|track| track.locked);
     let label = track_header(
         primary.id.clone(),
-        &icons::Volume,
+        (&icons::Volume, palette().accent_audio),
         "SFX",
         muted,
         locked,
@@ -527,7 +529,7 @@ pub(super) fn captions_lane(app: &App, layout: &TrackLayout, scroll_top: f64) ->
         .grow(1.0)
         .items_center()
         .gap(6.0)
-        .child(rune::icon(&icons::Captions, 12.0).color(p.muted))
+        .child(rune::icon(&icons::Captions, 12.0).color(p.accent_caption))
         .child(tile_label("CAPTIONS"))
         .child(el().grow(1.0))
         .child(
@@ -553,7 +555,7 @@ pub(super) fn captions_lane(app: &App, layout: &TrackLayout, scroll_top: f64) ->
                 caption.start,
                 caption.end,
                 caption.text.clone(),
-                p.success,
+                p.accent_caption,
                 height,
             ));
         }
@@ -576,7 +578,7 @@ pub(super) fn keys_lane(app: &App, top: f64, scroll_top: f64) -> El {
         .grow(1.0)
         .items_center()
         .gap(6.0)
-        .child(rune::icon(&icons::Keyboard, 12.0).color(p.muted))
+        .child(rune::icon(&icons::Keyboard, 12.0).color(p.accent_keys))
         .child(tile_label("KEYS"))
         .child(el().grow(1.0))
         .child(lane_action(
@@ -603,7 +605,7 @@ pub(super) fn keys_lane(app: &App, top: f64, scroll_top: f64) -> El {
             chip.start,
             chip.end,
             keystroke_title(chip),
-            p.warning,
+            p.accent_keys,
             height,
         ));
     }

@@ -948,9 +948,10 @@ fn shell_panels_and_overlays_compose_without_dead_ends() {
     for key in [
         "header",
         "media-panel",
+        "options-rail",
+        "left-panel",
         "stage",
         "stage/preview",
-        "inspector",
         "timeline",
         "timeline/ruler",
     ] {
@@ -980,11 +981,17 @@ fn shell_panels_and_overlays_compose_without_dead_ends() {
         state.toggle_inspector();
     });
     runtime.frame(0.15);
-    assert!(runtime.find("media-rail").is_some());
-    assert!(runtime.find("inspector-rail").is_some());
+    assert!(
+        runtime.find("left-panel").is_none(),
+        "the options panel collapses"
+    );
+    assert!(
+        runtime.find("options-rail").is_some(),
+        "the icon rail stays available"
+    );
     assert!(
         runtime.find("stage/preview").is_some(),
-        "the preview survives both rails collapsing"
+        "the preview survives the panel collapsing"
     );
 }
 

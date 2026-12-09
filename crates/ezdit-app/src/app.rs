@@ -367,6 +367,47 @@ impl App {
         self.collapse.inspector = !self.collapse.inspector;
     }
 
+    /// Selects an icon-rail category; pressing the active one collapses the panel.
+    pub fn activate_left_tab(&mut self, tab: inspector::LeftTab) {
+        if self.inspector_ui.left_tab == tab {
+            self.collapse.media = !self.collapse.media;
+        } else {
+            self.inspector_ui.left_tab = tab;
+            self.collapse.media = false;
+        }
+    }
+
+    /// Points the options panel at the rail category that matches the current selection.
+    ///
+    /// Called after timeline selections so picking a zoom block, caption, blur, audio clip or
+    /// webcam clip lands on the right cards; the user can still switch tabs by hand.
+    pub fn focus_left_tab(&mut self) {
+        use inspector::LeftTab;
+        let tab = if self.inspector_ui.selected_blur.is_some() {
+            Some(LeftTab::Effects)
+        } else if self.inspector_ui.selected_zoom.is_some() {
+            Some(LeftTab::Zoom)
+        } else if self.inspector_ui.selected_caption.is_some() {
+            Some(LeftTab::Captions)
+        } else if self.inspector_ui.selected_keystroke.is_some() {
+            Some(LeftTab::Cursor)
+        } else if let Some(id) = self.store.selected_clip() {
+            self.store
+                .project()
+                .find_clip(id)
+                .map(|clip| match clip.kind {
+                    ClipKind::Audio => LeftTab::Audio,
+                    _ => LeftTab::Video,
+                })
+        } else {
+            None
+        };
+        if let Some(tab) = tab {
+            self.inspector_ui.left_tab = tab;
+            self.collapse.media = false;
+        }
+    }
+
     /// Toggles the timeline.
     pub fn toggle_timeline(&mut self) {
         self.collapse.timeline = !self.collapse.timeline;
@@ -3005,9 +3046,10 @@ mod tests {
         for key in [
             "header",
             "media-panel",
+            "options-rail",
+            "left-panel",
             "stage",
             "stage/preview",
-            "inspector",
             "transport",
             "timeline",
             "timeline/ruler",
@@ -3029,8 +3071,8 @@ mod tests {
         let (media, _) = rt.presented("media-panel").expect("media panel");
         let media_w = media[2];
         assert!(
-            (240.0..=260.0).contains(&media_w),
-            "media panel is at its 248 pt default, got {media_w}"
+            (280.0..=320.0).contains(&media_w),
+            "options panel is at its 300 pt default, got {media_w}"
         );
         let (timeline, _) = rt.presented("timeline").expect("timeline");
         assert!(timeline[3] >= metrics::TIMELINE_MIN, "timeline has height");
@@ -3039,7 +3081,14 @@ mod tests {
     #[test]
     fn shell_regions_exist_at_1280x800() {
         let rt = runtime(1280.0, 800.0);
-        for key in ["header", "media-panel", "stage", "inspector", "timeline"] {
+        for key in [
+            "header",
+            "media-panel",
+            "options-rail",
+            "left-panel",
+            "stage",
+            "timeline",
+        ] {
             assert!(rt.find(key).is_some(), "{key} is laid out at 1280x800");
         }
         assert!(
@@ -3090,7 +3139,42 @@ mod tests {
         rt.update(|s, _| s.toggle_media());
         rt.frame(0.2);
         assert!(rt.find("media-panel").is_none(), "panel unmounts");
-        assert!(rt.find("media-rail").is_some(), "rail replaces it");
+        assert!(
+            rt.find("left-panel").is_none(),
+            "the options panel unmounts"
+        );
+        assert!(
+            rt.find("options-rail").is_some(),
+            "the icon rail stays available"
+        );
+    }
+
+    #[test]
+    fn left_rail_tracks_selection_and_toggles_collapse() {
+        let mut rt = runtime(1440.0, 900.0);
+        rt.update(|s, _| {
+            s.inspector_ui.selected_zoom = Some(ezdit_model::ZoomId::from("zoom-1"));
+            s.focus_left_tab();
+        });
+        rt.frame(0.05);
+        assert_eq!(rt.state.inspector_ui.left_tab, inspector::LeftTab::Zoom);
+
+        rt.update(|s, _| s.activate_left_tab(inspector::LeftTab::Zoom));
+        assert!(rt.state.collapse.media, "pressing the active tab collapses");
+        rt.update(|s, _| s.activate_left_tab(inspector::LeftTab::Audio));
+        assert!(!rt.state.collapse.media, "a new tab reopens the panel");
+        assert_eq!(rt.state.inspector_ui.left_tab, inspector::LeftTab::Audio);
+
+        rt.update(|s, _| {
+            s.inspector_ui.selected_zoom = None;
+            s.store.select_clip(Some(ClipId::from("clip-mic")));
+            s.focus_left_tab();
+        });
+        assert_eq!(
+            rt.state.inspector_ui.left_tab,
+            inspector::LeftTab::Audio,
+            "an audio clip lands on the Audio tab"
+        );
     }
 
     #[test]
@@ -3172,6 +3256,7 @@ mod tests {
             s.store.select_clip(Some(ClipId::from("clip-screen")));
             s.inspector_ui.tab = inspector::Tab::Clip;
             s.inspector_ui.clip_group = inspector::ClipGroup::Transform;
+            s.inspector_ui.left_tab = inspector::LeftTab::Video;
         });
         rt.frame(0.1);
         assert!(

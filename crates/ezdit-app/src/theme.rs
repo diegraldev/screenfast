@@ -98,6 +98,29 @@ pub struct Palette {
     pub lane_webcam: Color,
     /// Audio track lane fill.
     pub lane_audio: Color,
+    /// Caption lane fill.
+    pub lane_caption: Color,
+    /// Zoom lane fill.
+    pub lane_zoom: Color,
+    /// Blur / effects lane fill.
+    pub lane_blur: Color,
+    /// Keystroke lane fill.
+    pub lane_keys: Color,
+
+    /// Screen / video clip accent.
+    pub accent_screen: Color,
+    /// Webcam clip accent.
+    pub accent_webcam: Color,
+    /// Audio clip accent.
+    pub accent_audio: Color,
+    /// Caption accent.
+    pub accent_caption: Color,
+    /// Zoom accent.
+    pub accent_zoom: Color,
+    /// Blur / effects accent.
+    pub accent_blur: Color,
+    /// Keystroke accent.
+    pub accent_keys: Color,
 }
 
 fn css(value: &str) -> Color {
@@ -148,9 +171,23 @@ pub static PALETTE: LazyLock<Palette> = LazyLock::new(|| Palette {
     success_soft: css("#8fae961f"),
     info: css("#93a9b8"),
 
-    lane_screen: css("#1a2327"),
-    lane_webcam: css("#26221b"),
-    lane_audio: css("#1a2123"),
+    // Timeline pills: a deep saturated bed with a vivid edge, so each element type reads at a
+    // glance on the dark canvas without turning the lane into a muddy grey.
+    lane_screen: css("#1c2a5e"),
+    lane_webcam: css("#0d3f38"),
+    lane_audio: css("#35215c"),
+    lane_caption: css("#0c4257"),
+    lane_zoom: css("#573208"),
+    lane_blur: css("#4d1238"),
+    lane_keys: css("#4a3a08"),
+
+    accent_screen: css("#6f9dff"),
+    accent_webcam: css("#34e2b0"),
+    accent_audio: css("#b184ff"),
+    accent_caption: css("#46d6f5"),
+    accent_zoom: css("#ffb347"),
+    accent_blur: css("#ff5fa8"),
+    accent_keys: css("#ffd84d"),
 });
 
 /// Returns the palette.
@@ -166,12 +203,14 @@ pub mod metrics {
     pub const STATUS_H: f32 = 24.0;
     /// Collapsed panel rail width.
     pub const RAIL_W: f32 = 40.0;
-    /// Media panel default width.
-    pub const MEDIA_W: f32 = 248.0;
-    /// Media panel minimum width.
-    pub const MEDIA_MIN: f32 = 224.0;
-    /// Media panel maximum width.
-    pub const MEDIA_MAX: f32 = 320.0;
+    /// The vertical icon rail that switches the consolidated options panel.
+    pub const ICON_RAIL_W: f32 = 68.0;
+    /// Consolidated left options panel default width.
+    pub const MEDIA_W: f32 = 300.0;
+    /// Consolidated left options panel minimum width.
+    pub const MEDIA_MIN: f32 = 280.0;
+    /// Consolidated left options panel maximum width.
+    pub const MEDIA_MAX: f32 = 340.0;
     /// Inspector default width.
     pub const INSPECTOR_W: f32 = 288.0;
     /// Inspector minimum width.

@@ -73,6 +73,106 @@ pub enum ProjectGroup {
     Effects,
 }
 
+/// The categories in the vertical icon rail.
+///
+/// The rail replaces the old right-hand inspector column: each entry selects what the single
+/// left options panel shows. `Media` is rendered by the shell (the media bin owns its own host
+/// trait); every other variant maps onto the cards in [`Section`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeftTab {
+    /// The media library.
+    #[default]
+    Media,
+    /// Canvas overview and background look.
+    Canvas,
+    /// Clip transform, appearance, fades and webcam.
+    Video,
+    /// Zoom keyframes and the selected zoom segment.
+    Zoom,
+    /// Cursor styling and keystroke overlay.
+    Cursor,
+    /// Clip gain, fades and mute.
+    Audio,
+    /// Caption list, timing and style.
+    Captions,
+    /// Blur / redaction blocks.
+    Effects,
+}
+
+impl LeftTab {
+    /// Every rail entry, top to bottom.
+    pub const ALL: [Self; 8] = [
+        Self::Media,
+        Self::Canvas,
+        Self::Video,
+        Self::Zoom,
+        Self::Cursor,
+        Self::Audio,
+        Self::Captions,
+        Self::Effects,
+    ];
+
+    /// A stable key for element identity and tests.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Media => "media",
+            Self::Canvas => "canvas",
+            Self::Video => "video",
+            Self::Zoom => "zoom",
+            Self::Cursor => "cursor",
+            Self::Audio => "audio",
+            Self::Captions => "captions",
+            Self::Effects => "effects",
+        }
+    }
+
+    /// The one-word label under the rail icon.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Media => "Media",
+            Self::Canvas => "Canvas",
+            Self::Video => "Video",
+            Self::Zoom => "Zoom",
+            Self::Cursor => "Cursor",
+            Self::Audio => "Audio",
+            Self::Captions => "Text",
+            Self::Effects => "Effects",
+        }
+    }
+
+    /// The panel heading.
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Media => "MEDIA",
+            Self::Canvas => "CANVAS & BACKGROUND",
+            Self::Video => "VIDEO & TRANSFORM",
+            Self::Zoom => "ZOOM",
+            Self::Cursor => "CURSOR & KEYS",
+            Self::Audio => "AUDIO",
+            Self::Captions => "CAPTIONS",
+            Self::Effects => "EFFECTS & BLUR",
+        }
+    }
+
+    /// The rail glyph.
+    #[must_use]
+    pub fn glyph(self) -> &'static rune::text::Icon {
+        match self {
+            Self::Media => &icons::FolderOpen,
+            Self::Canvas => &icons::Monitor,
+            Self::Video => &icons::Film,
+            Self::Zoom => &icons::ZoomIn,
+            Self::Cursor => &icons::Pointer,
+            Self::Audio => &icons::Volume,
+            Self::Captions => &icons::Captions,
+            Self::Effects => &icons::Sparkles,
+        }
+    }
+}
+
 /// One collapsible inspector card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -197,6 +297,8 @@ pub struct InspectorUi {
     pub clip_group: ClipGroup,
     /// Active project group.
     pub project_group: ProjectGroup,
+    /// The active icon-rail category.
+    pub left_tab: LeftTab,
     /// The open select popup, if any.
     pub open_select: Option<&'static str>,
     /// Selected zoom block in the Effects lane.
@@ -238,6 +340,7 @@ impl InspectorUi {
             tab: Tab::Clip,
             clip_group: ClipGroup::Transform,
             project_group: ProjectGroup::Canvas,
+            left_tab: LeftTab::Media,
             open_select: None,
             selected_zoom: None,
             selected_caption: None,
@@ -689,6 +792,110 @@ pub fn view<S: Host>(state: &S) -> El {
         root = root.child(tabs);
     }
     root.child(scroll)
+}
+
+/// The body of the consolidated left options panel for one icon-rail category.
+///
+/// `LeftTab::Media` is owned by the shell (the media bin has its own host trait), so this
+/// renders every other category. Cards keep their existing keys, so the old inspector tests
+/// still exercise them.
+pub fn options<S: Host>(state: &S, tab: LeftTab) -> El {
+    let project = state.project();
+    let clip = state
+        .selected_clip()
+        .and_then(|id| project.find_clip(&id))
+        .cloned();
+    let mut body = col().w_full().gap(8.0);
+    match tab {
+        LeftTab::Media => {}
+        LeftTab::Canvas => {
+            body = body
+                .child(sections::project::view(state))
+                .child(sections::background::view(state));
+        }
+        LeftTab::Video => {
+            if let Some(clip) = &clip {
+                body = body.child(clip_header(state, clip, project));
+                body = body.child(sections::transform::view(state, clip));
+                if clip.kind == ClipKind::Webcam {
+                    body = body
+                        .child(sections::webcam::view(state, clip))
+                        .child(sections::appearance::view(state, clip, false));
+                } else {
+                    body = body.child(sections::appearance::view(state, clip, true));
+                }
+                if clip.kind != ClipKind::Audio {
+                    body = body.child(sections::video::view(state, clip));
+                }
+            } else {
+                body = body.child(empty_hint(
+                    "No clip selected",
+                    "Pick a clip on the timeline to edit its transform, look and fades.",
+                ));
+            }
+        }
+        LeftTab::Zoom => {
+            if let Some(segment) = selected_zoom(state) {
+                body = body.child(sections::zoom_segment::view(state, &segment));
+            } else if let Some(clip) = &clip {
+                body = body.child(sections::zoom::view(state, clip));
+            } else {
+                body = body.child(empty_hint(
+                    "Nothing to zoom",
+                    "Select a clip or a zoom block on the timeline.",
+                ));
+            }
+        }
+        LeftTab::Cursor => {
+            if let Some(clip) = &clip
+                && matches!(clip.kind, ClipKind::Screen | ClipKind::Video)
+            {
+                body = body.child(sections::cursor::view(state, clip));
+            }
+            body = body.child(sections::keys::view(
+                state,
+                clip.as_ref().or_else(|| first_screen_clip(project)),
+            ));
+        }
+        LeftTab::Audio => {
+            if let Some(clip) = &clip {
+                body = body.child(sections::audio::view(state, clip));
+            } else {
+                body = body.child(empty_hint(
+                    "No audio selected",
+                    "Select an audio, screen or video clip to adjust gain and fades.",
+                ));
+            }
+        }
+        LeftTab::Captions => body = body.child(sections::captions::view(state)),
+        LeftTab::Effects => body = body.child(sections::blur::view(state)),
+    }
+    col()
+        .key("options-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec::default())
+        .padding(10.0)
+        .gap(8.0)
+        .child(body)
+}
+
+fn empty_hint(title: &'static str, detail: &'static str) -> El {
+    let p = palette();
+    col()
+        .w_full()
+        .padding(14.0)
+        .gap(5.0)
+        .radius(8.0)
+        .border(1.0, p.line_strong)
+        .border_dash(4.0, 4.0)
+        .child(text(title).font(TextStyle::new(12.0, 560.0)).color(p.ink))
+        .child(
+            text(detail)
+                .font(TextStyle::new(10.5, 430.0))
+                .color(p.faint),
+        )
 }
 
 fn clip_header<S: Host>(_state: &S, clip: &Clip, project: &Project) -> El {
