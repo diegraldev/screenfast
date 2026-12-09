@@ -124,7 +124,7 @@ documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 One task = one branch `rs-<task-id>-<slug>` = one PR. Commit → `git fetch origin && git rebase
 origin/main`. For `Cargo.lock` conflicts, take `origin/main` and re-run `cargo check`. Re-verify the
 DoD, push, then `gh pr create` with a short body (what / why / how verified / new deps + licences).
-**Do not merge**; the reviewer agent merges. Final reply: ≤ 10 bullets (built, public APIs, known
+Final reply: ≤ 10 bullets (built, public APIs, known
 gaps), with this last line:
 
 `PR <full URL>, head <SHA>, checks and reviews <state>`
