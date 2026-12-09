@@ -37,7 +37,7 @@ use crate::shortcuts::{self, Action};
 use crate::theme::{metrics, palette};
 use crate::toasts::Toasts;
 use crate::work::{self, ProjectCommand, WorkerEvent};
-use crate::{fonts, shell};
+use crate::{fonts, shell, ui};
 
 /// Which panels are collapsed to rails.
 #[derive(Clone, Copy, Debug, Default)]
@@ -2537,7 +2537,19 @@ fn recorder_setup_overlay(app: &App) -> Option<El> {
 }
 
 /// Rune's view function: a pure tree from [`App`].
+///
+/// The body is built inside a popup layer so anchored dropdowns and menus collect into one
+/// overlay mounted after everything else. Rune paints in tree order without a z-index, so this
+/// is what keeps an open menu above the controls below its trigger.
 pub fn view(app: &App, _cx: &mut Cx<App>) -> El {
+    let (mut root, popups) = ui::with_popup_layer(|| view_body(app));
+    for popup in popups {
+        root = root.child(popup);
+    }
+    root
+}
+
+fn view_body(app: &App) -> El {
     let p = palette();
     let mut root = col()
         .key("root")

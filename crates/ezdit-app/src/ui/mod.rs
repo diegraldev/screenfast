@@ -13,6 +13,8 @@
 
 #![allow(dead_code)]
 
+use std::cell::RefCell;
+
 use rune::tok::TextStyle;
 use rune::{Color, El, Phase, Side, Spring, Transition, col, el, icon, row, text};
 
@@ -268,6 +270,59 @@ pub fn segmented<S: 'static>(
     group
 }
 
+thread_local! {
+    /// Popups registered while a [`with_popup_layer`] build is running.
+    static POPUP_LAYER: RefCell<Option<Vec<El>>> = const { RefCell::new(None) };
+}
+
+/// Restores the previous popup layer even when the view build panics.
+struct PopupLayerGuard {
+    previous: Option<Vec<El>>,
+}
+
+impl Drop for PopupLayerGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        POPUP_LAYER.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// Builds a view and collects the anchored popups it mounts through [`popup`].
+///
+/// Rune paints in tree order and has no z-index, so a menu built beside its trigger is covered
+/// by every later sibling. Build the window inside this helper and append the returned layer
+/// after the body: the popups then paint above the whole window.
+pub fn with_popup_layer<T>(build: impl FnOnce() -> T) -> (T, Vec<El>) {
+    let previous = POPUP_LAYER.with(|slot| slot.borrow_mut().replace(Vec::new()));
+    let guard = PopupLayerGuard { previous };
+    let built = build();
+    let layer = POPUP_LAYER
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_default();
+    drop(guard);
+    (built, layer)
+}
+
+/// Whether a [`with_popup_layer`] build is running, so a popup should be anchored and collected
+/// instead of mounted in flow.
+pub fn popup_layer_active() -> bool {
+    POPUP_LAYER.with(|slot| slot.borrow().is_some())
+}
+
+/// Registers `element` in the active popup layer.
+///
+/// Returns `None` when it was collected, or the element back when no layer is active so the
+/// caller can keep it inline (isolated component tests, for example).
+pub fn popup(element: El) -> Option<El> {
+    POPUP_LAYER.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(layer) => {
+            layer.push(element);
+            None
+        }
+        None => Some(element),
+    })
+}
+
 /// A select field. `open` is owned by the caller (one open select per app is enough).
 ///
 /// The popup is an anchored modal listbox: click-outside and Escape dismiss it, and each option
@@ -310,17 +365,10 @@ pub fn select<S: 'static>(
     let mut field = col().w_full().gap(4.0).child(trigger);
     if open {
         let on_select = std::rc::Rc::new(on_select);
-        // The list is in flow, right under its field. An anchored overlay would
-        // be clipped by the inspector's scroll viewport (and would paint behind
-        // sibling panels on some platforms); a real surface in the field stays
-        // visible and clickable everywhere, and the surrounding scroll view can
-        // reach it when the field sits near an edge.
         let mut menu = col()
             .key(format!("{id}/menu"))
             .role("listbox")
             .label(format!("{id} options"))
-            .w_full()
-            .min_w(0.0)
             .max_h(240.0)
             .padding(4.0)
             .gap(1.0)
@@ -358,11 +406,23 @@ pub fn select<S: 'static>(
                     .child(
                         text(*option)
                             .font(TextStyle::new(11.5, 460.0))
-                            .color(if active { p.ink } else { p.muted }),
+                            .color(if active { p.ink } else { p.muted })
+                            .truncate(),
                     ),
             );
         }
-        field = field.child(menu);
+        if popup_layer_active() {
+            // Out of flow and mounted above the window: the menu escapes the field's scroll
+            // viewport and paints over every later sibling control.
+            popup(
+                menu.anchored_fit(id, Side::Bottom, rune::Align::Start, 4.0)
+                    .min_w(180.0)
+                    .max_w(280.0),
+            );
+        } else {
+            // Isolated component (tests): keep the list in flow under its field.
+            field = field.child(menu.w_full().min_w(0.0));
+        }
     }
     field
 }
@@ -645,26 +705,25 @@ pub fn popover<S: 'static>(
         return None;
     }
     let p = palette();
-    Some(
-        col()
-            .key(format!("popover/{anchor}"))
-            .anchored_fit(anchor, Side::Bottom, rune::Align::Start, 6.0)
-            .min_w(160.0)
-            .padding(6.0)
-            .gap(2.0)
-            .radius(9.0)
-            .fill(p.overlay)
-            .border(1.0, p.line_strong)
-            .shadow(10.0, 28.0, p.scrim)
-            .transition(Transition::scale(0.97))
-            .transition_motion(
-                rune::Curve::tween(0.18, rune::Easing::EASE_OUT),
-                rune::Curve::tween(0.12, rune::Easing::EASE_IN),
-            )
-            .instant_changes()
-            .modal(true, on_close)
-            .child(content),
-    )
+    let surface = col()
+        .key(format!("popover/{anchor}"))
+        .anchored_fit(anchor, Side::Bottom, rune::Align::Start, 6.0)
+        .min_w(160.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(9.0)
+        .fill(p.overlay)
+        .border(1.0, p.line_strong)
+        .shadow(10.0, 28.0, p.scrim)
+        .transition(Transition::scale(0.97))
+        .transition_motion(
+            rune::Curve::tween(0.18, rune::Easing::EASE_OUT),
+            rune::Curve::tween(0.12, rune::Easing::EASE_IN),
+        )
+        .instant_changes()
+        .modal(true, on_close)
+        .child(content);
+    popup(surface)
 }
 
 /// A menu row for popovers and the command palette.
@@ -808,6 +867,65 @@ mod tests {
         rt.frame(0.05);
         assert_eq!(rt.state.chosen, 1, "the option is clickable");
         assert!(!rt.state.open, "picking closes the list");
+    }
+
+    fn layered_select_view(state: &SelectHarness, _: &mut Cx<SelectHarness>) -> El {
+        let (mut root, popups) = with_popup_layer(|| {
+            col().w_full().h(160.0).child(select(
+                "ui/select",
+                "One",
+                &["One", "Two"],
+                state.open,
+                |s: &mut SelectHarness| s.open = !s.open,
+                |s: &mut SelectHarness, index| s.chosen = index,
+                |s: &mut SelectHarness| s.open = false,
+            ))
+        });
+        for popup in popups {
+            root = root.child(popup);
+        }
+        root
+    }
+
+    #[test]
+    fn select_menu_is_clickable_when_mounted_in_the_popup_layer() {
+        let mut rt = Runtime::new(
+            SelectHarness {
+                open: true,
+                chosen: 0,
+            },
+            layered_select_view,
+            (240.0, 160.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("ui/select/menu").is_some(), "the listbox mounts");
+        let (x, y) = rt
+            .find("ui/select/option/1")
+            .expect("the second option is laid out");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.05);
+        assert_eq!(rt.state.chosen, 1, "the option is clickable");
+        assert!(!rt.state.open, "picking closes the list");
+    }
+
+    #[test]
+    fn popup_layer_collects_while_active_and_falls_back_inline() {
+        assert!(!popup_layer_active());
+        assert!(
+            popup(el().key("inline")).is_some(),
+            "without a layer the popup stays inline"
+        );
+        let ((), layer) = with_popup_layer(|| {
+            assert!(popup_layer_active());
+            assert!(
+                popup(el().key("layered")).is_none(),
+                "with a layer the popup is collected"
+            );
+        });
+        assert_eq!(layer.len(), 1);
+        assert!(!popup_layer_active(), "the layer is scoped to the build");
     }
 
     #[test]
