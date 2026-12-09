@@ -228,7 +228,12 @@ fn golden_project_exports_and_matches_ffprobe() {
     assert!(path.exists());
     let probe = ffprobe(&path);
     let stream = &probe["streams"][0];
-    assert_eq!(stream["codec_name"], "h264");
+    // PreferSoftware probes the LGPL software encoders in candidate order — H.264 via
+    // libopenh264 first, then the MP4/AV1 fallback on FFmpeg builds without it
+    // (e.g. distro builds shipping libx264 only). The probed plan is the authority;
+    // ffprobe must agree with whichever candidate was chosen.
+    assert_eq!(stream["codec_name"], result.codec.as_str());
+    assert!(matches!(result.codec.as_str(), "h264" | "hevc" | "av1"));
     assert_eq!(stream["width"], 320);
     assert_eq!(stream["height"], 180);
     assert_eq!(stream["nb_frames"], "10");

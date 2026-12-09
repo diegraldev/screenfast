@@ -805,7 +805,12 @@ pub fn options<S: Host>(state: &S, tab: LeftTab) -> El {
         .selected_clip()
         .and_then(|id| project.find_clip(&id))
         .cloned();
-    let mut body = col().w_full().gap(8.0);
+    // Keyed per tab: switching rail categories swaps whole card sets, and an unkeyed
+    // body makes Rune reuse sibling identity across categories (debug warning).
+    let mut body = col()
+        .key(format!("options-body/{}", tab.key()))
+        .w_full()
+        .gap(8.0);
     match tab {
         LeftTab::Media => {}
         LeftTab::Canvas => {
