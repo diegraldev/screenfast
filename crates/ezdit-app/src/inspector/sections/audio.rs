@@ -141,19 +141,6 @@ pub fn general<S: Host>(state: &S) -> El {
         .map(|clip| (clip.volume, clip.muted, Some(clip.id)))
         .unwrap_or((1.0, false, None));
 
-    let mute_video_id = video_id.clone();
-    let video_mute = crate::ui::toggle("Mute video", video_muted, move |s: &mut S, on| {
-        if let Some(id) = &mute_video_id {
-            s.edit_clip(
-                "Mute video",
-                id,
-                ClipPatch {
-                    muted: Some(on),
-                    ..Default::default()
-                },
-            );
-        }
-    });
     let volume_video_id = video_id;
     let video_volume = widgets::slider(
         state,
@@ -182,8 +169,7 @@ pub fn general<S: Host>(state: &S) -> El {
                 .w_full()
                 .gap(6.0)
                 .child(crate::ui::section_label("VIDEO"))
-                .child(video_volume)
-                .child(video_mute),
+                .child(video_volume),
         )
         .child(crate::ui::hairline())
         .child(
@@ -202,15 +188,18 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
     let mute_id = clip.id.clone();
     let volume_id = clip.id.clone();
 
-    let mute = crate::ui::toggle("Mute clip", muted, move |s: &mut S, on| {
-        s.edit_clip(
-            "Mute clip",
-            &mute_id,
-            ClipPatch {
-                muted: Some(on),
-                ..Default::default()
-            },
-        );
+    // Video clips keep only their gain control here; muting video is the timeline's job.
+    let mute = (!is_video_clip(clip)).then(|| {
+        crate::ui::toggle("Mute clip", muted, move |s: &mut S, on| {
+            s.edit_clip(
+                "Mute clip",
+                &mute_id,
+                ClipPatch {
+                    muted: Some(on),
+                    ..Default::default()
+                },
+            );
+        })
     });
     let volume = widgets::slider(
         state,
@@ -226,7 +215,8 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
         },
     );
 
-    widgets::section(state, Section::Audio, None, None, move || {
-        col().gap(8.0).child(mute).child(volume)
+    widgets::section(state, Section::Audio, None, None, move || match mute {
+        Some(mute) => col().gap(8.0).child(mute).child(volume),
+        None => col().gap(8.0).child(volume),
     })
 }

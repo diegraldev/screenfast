@@ -51,23 +51,98 @@ impl KeyModifiers {
         !self.ctrl && !self.shift && !self.alt && !self.meta
     }
 
-    /// Returns the display labels (`Ctrl`, `Shift`, …) in the canonical modifier order.
+    /// Returns the display labels (`Ctrl`, `Shift`, …) for the current OS in the canonical
+    /// modifier order.
     #[must_use]
     pub fn labels(&self) -> Vec<&'static str> {
+        self.labels_for(KeyLabelOs::current())
+    }
+
+    /// Returns the display labels for one OS in the canonical modifier order.
+    #[must_use]
+    pub fn labels_for(&self, os: KeyLabelOs) -> Vec<&'static str> {
         let mut labels = Vec::with_capacity(4);
         if self.ctrl {
-            labels.push("Ctrl");
+            labels.push(os.ctrl());
         }
         if self.shift {
-            labels.push("Shift");
+            labels.push(os.shift());
         }
         if self.alt {
-            labels.push("Alt");
+            labels.push(os.alt());
         }
         if self.meta {
-            labels.push("Meta");
+            labels.push(os.meta());
         }
         labels
+    }
+}
+
+/// Operating-system family that decides how modifier keys are spelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyLabelOs {
+    /// macOS: `⌘`, `⌥`, `⌃`, `⇧`.
+    MacOs,
+    /// Linux: `Super`, `Alt`, `Ctrl`, `Shift`.
+    Linux,
+    /// Windows: `Win`, `Alt`, `Ctrl`, `Shift`.
+    Windows,
+}
+
+impl KeyLabelOs {
+    /// The OS this build runs on.
+    #[must_use]
+    pub fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Self::Linux
+        }
+    }
+
+    /// Label for the Control modifier.
+    #[must_use]
+    pub fn ctrl(self) -> &'static str {
+        match self {
+            Self::MacOs => "⌃",
+            Self::Linux | Self::Windows => "Ctrl",
+        }
+    }
+
+    /// Label for the Shift modifier.
+    #[must_use]
+    pub fn shift(self) -> &'static str {
+        match self {
+            Self::MacOs => "⇧",
+            Self::Linux | Self::Windows => "Shift",
+        }
+    }
+
+    /// Label for the Alt / Option modifier.
+    #[must_use]
+    pub fn alt(self) -> &'static str {
+        match self {
+            Self::MacOs => "⌥",
+            Self::Linux | Self::Windows => "Alt",
+        }
+    }
+
+    /// Label for the Meta / Command / Super / Windows modifier.
+    #[must_use]
+    pub fn meta(self) -> &'static str {
+        match self {
+            Self::MacOs => "⌘",
+            Self::Linux => "Super",
+            Self::Windows => "Win",
+        }
     }
 }
 

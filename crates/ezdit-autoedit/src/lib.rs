@@ -43,7 +43,7 @@ pub use idle_speedup::{
 pub use keystrokes::{
     KeystrokeGenerateOptions, KeystrokeGenerateResult, KeystrokeOptions, MIN_KEYSTROKE_DURATION,
     apply_keystrokes_from_telemetry, build_keystroke_chips, clear_keystrokes_for_clip,
-    describe_modifiers, normalize_chip, plan_keystroke_blocks,
+    describe_modifiers, describe_modifiers_for, normalize_chip, plan_keystroke_blocks,
 };
 pub use reframe::{
     REFRAME_DAMPING, REFRAME_MASS, REFRAME_STIFFNESS, ReframeOptions, plan_reframe, reframe_rect,

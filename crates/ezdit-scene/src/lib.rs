@@ -33,9 +33,10 @@ pub use captions::{
 };
 pub use keystrokes::{
     DEFAULT_KEYSTROKE_OPACITY, DEFAULT_KEYSTROKE_THEME, KEYSTROKE_FONT_STACK,
-    KEYSTROKE_REFERENCE_WIDTH, KeystrokeChipLayout, KeystrokeLayoutOptions, KeystrokeMeasure,
-    KeystrokeTheme, ResolvedKeystrokeStyle, active_keystrokes, display_keystroke_text,
-    keystroke_font, keystrokes_opacity_at, layout_keystroke_chips, resolve_keystroke_style,
+    KEYSTROKE_REFERENCE_WIDTH, KeyLabelOs, KeystrokeChipLayout, KeystrokeLayoutOptions,
+    KeystrokeMeasure, KeystrokeTheme, ResolvedKeystrokeStyle, active_keystrokes,
+    display_keystroke_text, format_keystroke_text, keystroke_font, keystrokes_opacity_at,
+    layout_keystroke_chips, resolve_keystroke_style,
 };
 pub use layout::{
     CameraResolution, CrossfadeWindow, MaskResolution, UvRect, ZoomSpotlightSample,
@@ -451,6 +452,9 @@ impl SceneBuilder {
                     canvas_width,
                     canvas_height,
                     &mut self.mask_scratch,
+                    // The webcam bubble is pinned to canvas coordinates: screen zoom and pan
+                    // never move, scale or crop it.
+                    clip.kind != ezdit_model::ClipKind::Webcam,
                 );
                 layer.opacity = math::clamp(layer.opacity * alpha, 0.0, 1.0);
                 if layer.opacity <= 0.0 {

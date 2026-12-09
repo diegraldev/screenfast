@@ -961,6 +961,56 @@ fn selection_placement_matches_the_rendered_layer() {
 }
 
 #[test]
+fn webcam_stays_pinned_while_the_screen_zooms() {
+    let project = demo_project();
+    let plain = build_scene(&project, 3.0, &BuildSceneOptions::default());
+    let zoomed = build_scene(
+        &project,
+        3.0,
+        &BuildSceneOptions {
+            camera: Some(Camera {
+                scale: 2.0,
+                center_x: 640.0,
+                center_y: 360.0,
+                ..Camera::identity()
+            }),
+            ..BuildSceneOptions::default()
+        },
+    );
+
+    let screen_before = find_layer(&plain, "clip-screen").expect("screen layer");
+    let screen_after = find_layer(&zoomed, "clip-screen").expect("screen layer");
+    assert!(
+        (screen_after.width - screen_before.width * 2.0).abs() < 1e-6
+            && (screen_after.height - screen_before.height * 2.0).abs() < 1e-6,
+        "the screen layer scales with the zoom: {screen_before:?} -> {screen_after:?}"
+    );
+    assert_ne!(
+        (screen_after.x, screen_after.y),
+        (screen_before.x, screen_before.y),
+        "the screen layer pans with the zoom focus"
+    );
+
+    let webcam_before = find_layer(&plain, "clip-webcam").expect("webcam layer");
+    let webcam_after = find_layer(&zoomed, "clip-webcam").expect("webcam layer");
+    let rect = |layer: &ezdit_scene::SceneLayer| {
+        (layer.x, layer.y, layer.width, layer.height, layer.radius)
+    };
+    assert_eq!(
+        rect(webcam_before),
+        rect(webcam_after),
+        "the webcam bubble is 100% invariant under zoom"
+    );
+}
+
+fn find_layer<'a>(scene: &'a Scene, id: &str) -> Option<&'a ezdit_scene::SceneLayer> {
+    scene
+        .active_layers()
+        .iter()
+        .find(|layer| layer.id.as_str() == id)
+}
+
+#[test]
 fn motion_blur_written_matches_convenience() {
     let camera = camera_from_keyframes(Some(&camera_keys()), 0.5, 1920.0, 1080.0, Some(0.25));
     let mut sample = MotionBlurSample::default();

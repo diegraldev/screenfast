@@ -128,6 +128,9 @@ pub struct App {
     /// Whether the timeline height still auto-fits the window and lane stack (until the
     /// user manually drags the timeline splitter).
     pub timeline_h_auto: bool,
+    /// Last window height reported by the root layout, used to re-fit the timeline when the
+    /// document (and therefore the lane stack) changes between resizes.
+    window_height: f32,
     /// Inspector and export settings.
     pub settings: Settings,
     /// Frame timing.
@@ -279,6 +282,7 @@ impl App {
             inspector_w: metrics::INSPECTOR_W,
             timeline_h: metrics::TIMELINE_H,
             timeline_h_auto: true,
+            window_height: 0.0,
             settings: shell_settings,
             perf: Perf::default(),
             timeline: crate::timeline::TimelineState::new(),
@@ -445,12 +449,23 @@ impl App {
     /// user manually drags the timeline splitter; a manual height is then preserved,
     /// clamped to the panel bounds by the splitter itself.
     pub fn responsive_window(&mut self, window_width: f32, window_height: f32) {
+        self.window_height = window_height;
         self.responsive_panel_width(window_width);
-        if self.timeline_h_auto && !self.collapse.timeline {
-            let target = crate::timeline::auto_timeline_height(self, window_height);
-            if (target - self.timeline_h).abs() > 0.5 {
-                self.timeline_h = target;
-            }
+        self.refit_timeline_height();
+    }
+
+    /// Re-fits the timeline to the current lane stack and last known window height.
+    ///
+    /// Called on window resize and whenever the document changes (a finished recording adds
+    /// several tracks, effects and text lanes), so new lanes are never left behind the
+    /// vertical scrollbar while auto-fit is on.
+    pub fn refit_timeline_height(&mut self) {
+        if !self.timeline_h_auto || self.collapse.timeline {
+            return;
+        }
+        let target = crate::timeline::auto_timeline_height(self, self.window_height);
+        if (target - self.timeline_h).abs() > 0.5 {
+            self.timeline_h = target;
         }
     }
 
@@ -2807,6 +2822,9 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let arc = app.store.project_arc();
     if !Arc::ptr_eq(&arc, &app.last_project_arc) {
         app.last_project_arc = Arc::clone(&arc);
+        // The lane stack follows the document: re-fit before the next view so a fresh
+        // recording's tracks are visible without scrolling.
+        app.refit_timeline_height();
         if app.save_enabled
             && let Some(autosave) = &app.autosave
         {
@@ -3509,5 +3527,69 @@ mod tests {
         assert_eq!(app.recorder.phase, ezdit_capture::RecorderPhase::Cancelled);
         assert!(!countdown_bridge.lock().expect("lock").active);
         assert!(!hud_bridge.lock().expect("lock").active);
+    }
+
+    #[test]
+    fn timeline_grows_after_a_multitrack_recording_lands() {
+        use ezdit_editor::timeline_math::{RULER_HEIGHT, TIMELINE_TOOLBAR_HEIGHT};
+
+        let empty = ezdit_model::factory::create_empty_project_at("Empty", "2026-01-01T00:00:00Z");
+        let mut rt = Runtime::new(
+            App::with_project(empty),
+            view,
+            (1280.0, 900.0),
+            Env::new(true, 1.0),
+        );
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        assert!(rt.state.timeline_h_auto, "fresh project auto-fits");
+        let before = rt.state.timeline_h;
+
+        // A finished recording: two video lanes (screen + webcam), three audio lanes, plus the
+        // effects and text lanes the overlay/captions populate.
+        let mut recorded = demo_project();
+        for (index, name) in ["System audio", "SFX"].into_iter().enumerate() {
+            recorded.tracks.push(Track {
+                id: TrackId::from(format!("track-rec-{index}")),
+                kind: TrackKind::Audio,
+                name: name.to_string(),
+                muted: false,
+                locked: false,
+                clips: vec![demo_clip(
+                    &format!("clip-rec-{index}"),
+                    name,
+                    ClipKind::Audio,
+                    27.0,
+                )],
+                extra: Default::default(),
+            });
+        }
+        recorded.keystrokes = Some(vec![ezdit_editor::keys_lane::create_keystroke_block(
+            ezdit_model::KeystrokeId::from("key-rec"),
+            1.0,
+            "Ctrl+Shift+P",
+            ezdit_model::KeystrokeKind::Shortcut,
+        )]);
+        recorded.blurs = Some(vec![ezdit_scene::blur::create_blur_block(
+            &ezdit_scene::blur::BlurBlockInit {
+                id: Some("blur-rec".into()),
+                ..ezdit_scene::blur::BlurBlockInit::default()
+            },
+        )]);
+
+        rt.update(|app, _| app.store = Store::new(recorded));
+        rt.frame(0.05);
+
+        let after = rt.state.timeline_h;
+        assert!(
+            after > before + 20.0,
+            "the timeline grows when the recording's lanes land: {before} -> {after}"
+        );
+        let content = crate::timeline::content_height(&rt.state);
+        let viewport = f64::from(after) - TIMELINE_TOOLBAR_HEIGHT - RULER_HEIGHT;
+        assert!(
+            content <= viewport + 1.0,
+            "every recorded lane fits without scrolling: content {content} > viewport {viewport}"
+        );
     }
 }

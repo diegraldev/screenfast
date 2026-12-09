@@ -181,8 +181,6 @@ pub enum Section {
     Transform,
     /// Layer appearance.
     Appearance,
-    /// Per-clip crop.
-    Crop,
     /// Webcam mask and matte.
     Webcam,
     /// Synthetic cursor.
@@ -207,10 +205,9 @@ pub enum Section {
 
 impl Section {
     /// Every card, in display order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 12] = [
         Self::Transform,
         Self::Appearance,
-        Self::Crop,
         Self::Webcam,
         Self::Cursor,
         Self::Zoom,
@@ -229,7 +226,6 @@ impl Section {
         match self {
             Self::Transform => "transform",
             Self::Appearance => "appearance",
-            Self::Crop => "crop",
             Self::Webcam => "webcam",
             Self::Cursor => "cursor",
             Self::Zoom => "zoom",
@@ -249,7 +245,6 @@ impl Section {
         match self {
             Self::Transform => "TRANSFORM",
             Self::Appearance => "APPEARANCE",
-            Self::Crop => "CROP",
             Self::Webcam => "WEBCAM",
             Self::Cursor => "CURSOR",
             Self::Zoom => "ZOOM",
@@ -269,7 +264,6 @@ impl Section {
         match self {
             Self::Transform => &icons::Maximize,
             Self::Appearance => &icons::Wand,
-            Self::Crop => &icons::Scissors,
             Self::Webcam => &icons::Video,
             Self::Cursor => &icons::Pointer,
             Self::Zoom | Self::ZoomSegment => &icons::ZoomIn,
@@ -623,8 +617,7 @@ fn context_options<S: Host>(state: &S, context: &ContextPanel) -> El {
                 _ => {
                     body = body
                         .child(sections::transform::view(state, &clip))
-                        .child(sections::appearance::view(state, &clip, true))
-                        .child(sections::crop::view(state, &clip));
+                        .child(sections::appearance::view(state, &clip, true));
                     if matches!(clip.kind, ClipKind::Screen | ClipKind::Video) {
                         body = body.child(sections::cursor::view(state, &clip));
                     }

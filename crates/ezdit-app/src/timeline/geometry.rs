@@ -254,12 +254,15 @@ pub fn fade_drag_value(origin_fade: f64, dx: f32, pixels_per_second: f64, is_sta
 /// Breathing room below the last lane when the timeline auto-fits the window.
 pub const TIMELINE_BREATHING: f64 = 8.0;
 /// The auto-fitted timeline never exceeds this fraction of the window height.
-pub const TIMELINE_WINDOW_FRACTION: f64 = 0.48;
+pub const TIMELINE_WINDOW_FRACTION: f64 = 0.62;
+/// Vertical space the preview always keeps above the timeline.
+pub const TIMELINE_PREVIEW_RESERVE: f64 = 280.0;
 /// Floor for the auto-fitted timeline height.
 pub const TIMELINE_AUTO_MIN: f64 = 200.0;
 
 /// Height that shows every lane without vertical scrolling: toolbar + ruler + lane stack +
-/// breathing room, capped at [`TIMELINE_WINDOW_FRACTION`] of the window and clamped to
+/// breathing room, capped at the tighter of [`TIMELINE_WINDOW_FRACTION`] of the window and the
+/// window minus [`TIMELINE_PREVIEW_RESERVE`], then clamped to
 /// `[TIMELINE_AUTO_MIN, TIMELINE_MAX]`. A non-positive window height means "unknown", so the
 /// needed height wins.
 #[must_use]
@@ -267,7 +270,11 @@ pub fn auto_timeline_height(content_height: f64, window_height: f32) -> f32 {
     let needed =
         TIMELINE_TOOLBAR_HEIGHT + RULER_HEIGHT + content_height.max(0.0) + TIMELINE_BREATHING;
     let capped = if window_height.is_finite() && window_height > 0.0 {
-        needed.min(f64::from(window_height) * TIMELINE_WINDOW_FRACTION)
+        let window = f64::from(window_height);
+        let ceiling = (window - TIMELINE_PREVIEW_RESERVE)
+            .min(window * TIMELINE_WINDOW_FRACTION)
+            .max(TIMELINE_AUTO_MIN);
+        needed.min(ceiling)
     } else {
         needed
     };
@@ -452,9 +459,12 @@ mod tests {
             (fitted - 334.0).abs() < 0.01,
             "fits content exactly: {fitted}"
         );
-        // Small window: capped at 48% of the window height.
+        // Small window: capped so the preview keeps its reserve (500 - 280 = 220).
         let capped = auto_timeline_height(262.0, 500.0);
-        assert!((capped - 240.0).abs() < 0.01, "48% of 500: {capped}");
+        assert!((capped - 220.0).abs() < 0.01, "preview reserve: {capped}");
+        // Larger window: the fraction cap is the tighter bound (800 * 0.62 = 496).
+        let fraction = auto_timeline_height(10_000.0, 800.0);
+        assert!((fraction - 496.0).abs() < 0.01, "62% of 800: {fraction}");
         // Tiny window: the 200 pt floor wins over the cap.
         assert_eq!(auto_timeline_height(262.0, 300.0), TIMELINE_AUTO_MIN as f32);
         // Unknown window height: needed height wins, clamped to the panel maximum.

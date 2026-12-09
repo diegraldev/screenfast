@@ -2554,8 +2554,9 @@ mod tests {
             rt.state.timeline_h
         );
         assert!(
-            f64::from(rt.state.timeline_h) <= 800.0 * 0.48 + 1.0,
-            "auto height stays within 48% of the window: {}",
+            f64::from(rt.state.timeline_h)
+                <= (800.0_f64 - geometry::TIMELINE_PREVIEW_RESERVE).min(800.0 * 0.62) + 1.0,
+            "auto height leaves the preview its reserve: {}",
             rt.state.timeline_h
         );
 

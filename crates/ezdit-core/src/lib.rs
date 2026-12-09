@@ -19,8 +19,8 @@ pub use ids::{
     AssetId, BlurBlockId, CaptionId, ClipId, KeystrokeId, MediaAssetId, ProjectId, TrackId, ZoomId,
 };
 pub use telemetry::{
-    CursorShape, KeyModifiers, MouseButton, TelemetryEvent, TelemetryRect, TelemetrySource,
-    TelemetryTrack,
+    CursorShape, KeyLabelOs, KeyModifiers, MouseButton, TelemetryEvent, TelemetryRect,
+    TelemetrySource, TelemetryTrack,
 };
 pub use time::{
     DEFAULT_CANVAS_HEIGHT, DEFAULT_CANVAS_WIDTH, DEFAULT_FPS, MIN_DURATION, clamp_time,

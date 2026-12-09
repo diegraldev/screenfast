@@ -6,7 +6,7 @@
 //! The module also owns the pure project edit that maps a clip's telemetry onto the Keys lane:
 //! `(project, clip, telemetry) -> project` in one undo entry.
 
-use ezdit_core::{KeyModifiers, KeystrokeId, TelemetryEvent, TelemetryTrack};
+use ezdit_core::{KeyLabelOs, KeyModifiers, KeystrokeId, TelemetryEvent, TelemetryTrack};
 use ezdit_model::{Clip, KeystrokeChip, KeystrokeKind, Project};
 
 fn clamp(value: f64, min: f64, max: f64) -> f64 {
@@ -45,6 +45,8 @@ pub struct KeystrokeOptions {
     pub max_typing_length: usize,
     /// Label modifier keys as glyphs instead of words.
     pub modifier_glyphs: bool,
+    /// OS whose modifier names are shown.
+    pub label_os: KeyLabelOs,
 }
 
 impl Default for KeystrokeOptions {
@@ -58,6 +60,7 @@ impl Default for KeystrokeOptions {
             max_chips: 12,
             max_typing_length: 32,
             modifier_glyphs: false,
+            label_os: KeyLabelOs::current(),
         }
     }
 }
@@ -67,6 +70,8 @@ impl Default for KeystrokeOptions {
 pub struct KeystrokeGenerateOptions {
     /// Show modifier glyphs (`⌘ K`) instead of words (`Cmd+K`).
     pub glyphs: bool,
+    /// OS whose modifier names are shown.
+    pub label_os: KeyLabelOs,
     /// Drop plain typing chips and keep shortcuts/named keys only.
     pub hide_typing: bool,
     /// Cap on generated blocks.
@@ -79,6 +84,7 @@ impl Default for KeystrokeGenerateOptions {
     fn default() -> Self {
         Self {
             glyphs: true,
+            label_os: KeyLabelOs::current(),
             hide_typing: false,
             max_chips: 400,
             replace_existing: true,
@@ -185,24 +191,32 @@ fn key_label(key: &str, code: &str, upper: bool) -> String {
     }
 }
 
-fn modifier_labels(modifiers: &KeyModifiers, glyphs: bool) -> Vec<&'static str> {
+fn modifier_labels(modifiers: &KeyModifiers, glyphs: bool, os: KeyLabelOs) -> Vec<&'static str> {
     let mut labels = Vec::with_capacity(4);
     if modifiers.ctrl {
-        labels.push(if glyphs { "⌃" } else { "Ctrl" });
+        labels.push(if glyphs { os.ctrl() } else { "Ctrl" });
     }
     if modifiers.shift {
-        labels.push(if glyphs { "⇧" } else { "Shift" });
+        labels.push(if glyphs { os.shift() } else { "Shift" });
     }
     if modifiers.alt {
-        labels.push(if glyphs { "⌥" } else { "Alt" });
+        labels.push(if glyphs { os.alt() } else { "Alt" });
     }
     if modifiers.meta {
-        labels.push(if glyphs { "⌘" } else { "Cmd" });
+        labels.push(if glyphs {
+            os.meta()
+        } else {
+            match os {
+                KeyLabelOs::MacOs => "Cmd",
+                KeyLabelOs::Linux => "Super",
+                KeyLabelOs::Windows => "Win",
+            }
+        });
     }
     labels
 }
 
-fn shortcut_text(event: &TelemetryEvent, glyphs: bool) -> String {
+fn shortcut_text(event: &TelemetryEvent, glyphs: bool, os: KeyLabelOs) -> String {
     let TelemetryEvent::Key {
         key,
         code,
@@ -212,12 +226,16 @@ fn shortcut_text(event: &TelemetryEvent, glyphs: bool) -> String {
     else {
         return String::new();
     };
-    let mut labels: Vec<String> = modifier_labels(modifiers, glyphs)
+    let mut labels: Vec<String> = modifier_labels(modifiers, glyphs, os)
         .into_iter()
         .map(str::to_owned)
         .collect();
     labels.push(key_label(key, code, true));
-    labels.join(if glyphs { "" } else { "+" })
+    labels.join(if glyphs && os == KeyLabelOs::MacOs {
+        ""
+    } else {
+        "+"
+    })
 }
 
 fn collapse_whitespace(text: &str) -> String {
@@ -342,7 +360,7 @@ pub fn build_keystroke_chips(
                 id: KeystrokeId::from(format!("key-{}", chips.len())),
                 start: *t,
                 end: *t + shortcut_hold,
-                text: shortcut_text(event, options.modifier_glyphs),
+                text: shortcut_text(event, options.modifier_glyphs, options.label_os),
                 kind: KeystrokeKind::Shortcut,
                 keys: vec![key_label(key, code, true)],
                 modifiers: *modifiers,
@@ -391,14 +409,24 @@ pub fn build_keystroke_chips(
     limit_chips(chips, max_chips)
 }
 
-/// Human-readable modifier summary, shared by the inspector.
+/// Human-readable modifier summary for the current OS, shared by the inspector.
 #[must_use]
 pub fn describe_modifiers(modifiers: &KeyModifiers, glyphs: bool) -> String {
-    let labels = modifier_labels(modifiers, glyphs);
+    describe_modifiers_for(modifiers, glyphs, KeyLabelOs::current())
+}
+
+/// Human-readable modifier summary for one OS.
+#[must_use]
+pub fn describe_modifiers_for(modifiers: &KeyModifiers, glyphs: bool, os: KeyLabelOs) -> String {
+    let labels = modifier_labels(modifiers, glyphs, os);
     if labels.is_empty() {
         "None".to_owned()
     } else {
-        labels.join(if glyphs { "" } else { "+" })
+        labels.join(if glyphs && os == KeyLabelOs::MacOs {
+            ""
+        } else {
+            "+"
+        })
     }
 }
 
@@ -456,6 +484,7 @@ pub fn plan_keystroke_blocks(
         telemetry,
         &KeystrokeOptions {
             modifier_glyphs: options.glyphs,
+            label_os: options.label_os,
             hide_typing: options.hide_typing,
             max_chips: options.max_chips.max(1),
             ..KeystrokeOptions::default()
@@ -725,6 +754,7 @@ mod tests {
                 &shortcut,
                 &KeystrokeOptions {
                     modifier_glyphs: true,
+                    label_os: KeyLabelOs::MacOs,
                     ..KeystrokeOptions::default()
                 },
             )),
@@ -798,7 +828,7 @@ mod tests {
             expected["describe"].as_str().unwrap_or_default()
         );
         assert_eq!(
-            describe_modifiers(&modifiers, true),
+            describe_modifiers_for(&modifiers, true, KeyLabelOs::MacOs),
             expected["glyphs"].as_str().unwrap_or_default()
         );
 
@@ -872,7 +902,15 @@ mod tests {
             key_event(7.0, "x", "KeyX", KeyModifiers::default(), true),
             key_event(7.1, "y", "KeyY", KeyModifiers::default(), true),
         ]);
-        let blocks = plan_keystroke_blocks(&clip, &keys, &KeystrokeGenerateOptions::default());
+        let blocks = plan_keystroke_blocks(
+            &clip,
+            &keys,
+            &KeystrokeGenerateOptions {
+                // The fixture was captured with macOS glyphs.
+                label_os: KeyLabelOs::MacOs,
+                ..KeystrokeGenerateOptions::default()
+            },
+        );
         let actual = serde_json::to_value(&blocks).expect("serialises");
         assert_json_close(&actual, expected, "blocks");
 
@@ -894,7 +932,11 @@ mod tests {
             &project,
             "clip-screen",
             &keys,
-            &KeystrokeGenerateOptions::default(),
+            &KeystrokeGenerateOptions {
+                // The fixture was captured with macOS glyphs.
+                label_os: KeyLabelOs::MacOs,
+                ..KeystrokeGenerateOptions::default()
+            },
         );
         assert_eq!(applied.added, 4);
         assert_eq!(applied.removed, 0);

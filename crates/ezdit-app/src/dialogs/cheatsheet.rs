@@ -184,31 +184,21 @@ pub const GROUPS: &[Group] = &[
 
 /// Formats one key token for the current platform.
 pub fn key_label(token: &str) -> String {
-    let mac = cfg!(target_os = "macos");
+    let os = ezdit_scene::KeyLabelOs::current();
     match token {
         "Mod" => {
-            if mac {
+            if os == ezdit_scene::KeyLabelOs::MacOs {
                 String::from("⌘")
             } else {
                 String::from("Ctrl")
             }
         }
-        "Alt" => {
-            if mac {
-                String::from("⌥")
-            } else {
-                String::from("Alt")
-            }
-        }
-        "Shift" => {
-            if mac {
-                String::from("⇧")
-            } else {
-                String::from("Shift")
-            }
-        }
+        "Meta" | "Cmd" | "Super" | "Win" => os.meta().to_string(),
+        "Alt" | "Option" => os.alt().to_string(),
+        "Shift" => os.shift().to_string(),
+        "Ctrl" | "Control" => os.ctrl().to_string(),
         "Enter" => {
-            if mac {
+            if os == ezdit_scene::KeyLabelOs::MacOs {
                 String::from("↩")
             } else {
                 String::from("Enter")

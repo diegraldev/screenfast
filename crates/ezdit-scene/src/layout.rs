@@ -423,6 +423,10 @@ pub fn select_camera_clip(project: &Project, time: f64) -> Option<&Clip> {
             continue;
         }
         for clip in &track.clips {
+            // A webcam bubble's own keyframes move the bubble, never the screen camera.
+            if clip.kind == ClipKind::Webcam {
+                continue;
+            }
             let keys = &clip.keyframes;
             if keys.scale.is_none() && keys.x.is_none() && keys.y.is_none() {
                 continue;
@@ -471,6 +475,9 @@ pub(crate) fn write_background(scene: &mut Scene, project: &Project, time: f64) 
 /// Project-space placement for one clip: transform (with keyframes), composition padding, then
 /// the camera.
 ///
+/// `apply_camera` is `false` for overlays pinned to canvas coordinates (the webcam bubble): they
+/// keep their configured corner, size and position while the screen recording zooms and pans.
+///
 /// Returns the total scale applied to the clip (keyframe scale × padding × camera).
 #[allow(clippy::too_many_arguments)]
 pub fn write_placement(
@@ -482,6 +489,7 @@ pub fn write_placement(
     camera: &Camera,
     canvas_width: f64,
     canvas_height: f64,
+    apply_camera: bool,
 ) -> f64 {
     let transform = &clip.transform;
     let base_scale = if use_keyframes && clip.keyframes.scale.is_some() {
@@ -542,6 +550,10 @@ pub fn write_placement(
         out.radius *= pad;
     }
 
+    if !apply_camera {
+        return base_scale * pad;
+    }
+
     // Camera: zoom around the focus point, keeping the canvas centre fixed.
     let camera_scale = camera.scale;
     let layer_center_x = out.x + out.width / 2.0;
@@ -569,6 +581,7 @@ pub fn write_layer(
     canvas_width: f64,
     canvas_height: f64,
     mask_scratch: &mut MaskResolution,
+    apply_camera: bool,
 ) {
     let mut placement = ClipPlacement::default();
     let transform_scale = write_placement(
@@ -580,6 +593,7 @@ pub fn write_layer(
         camera,
         canvas_width,
         canvas_height,
+        apply_camera,
     );
     layer.x = placement.x;
     layer.y = placement.y;

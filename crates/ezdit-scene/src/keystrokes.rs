@@ -3,6 +3,7 @@
 //! No platform APIs: the compositor measures text through a callback, so preview and export
 //! rasterise exactly the same chips.
 
+pub use ezdit_core::KeyLabelOs;
 use ezdit_model::{KeystrokeChip, KeystrokeOverlayStyle, KeystrokePosition};
 use serde::Serialize;
 
@@ -114,6 +115,59 @@ pub fn display_keystroke_text(text: &str) -> String {
         previous = Some(character);
     }
     out
+}
+
+fn modifier_label(token: &str, os: KeyLabelOs) -> Option<&'static str> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" | "⌃" => Some(os.ctrl()),
+        "shift" | "⇧" => Some(os.shift()),
+        "alt" | "option" | "opt" | "⌥" => Some(os.alt()),
+        "meta" | "super" | "win" | "windows" | "cmd" | "command" | "⌘" => Some(os.meta()),
+        _ => None,
+    }
+}
+
+/// Rewrites a keystroke label for one OS: `Meta+Alt+Tab` becomes `⌘ ⌥ Tab` on macOS,
+/// `Super+Alt+Tab` on Linux and `Win+Alt+Tab` on Windows.
+///
+/// Recognises word aliases (`Meta`, `Super`, `Win`, `Cmd`, `Command`, `Control`, `Ctrl`,
+/// `Alt`, `Option`) and the macOS glyphs, so a chip recorded on one OS reads correctly on
+/// another. Non-modifier keys are kept verbatim.
+#[must_use]
+pub fn format_keystroke_text(text: &str, os: KeyLabelOs) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let chunks: Vec<&str> = if text.contains('+') {
+        text.split('+').collect()
+    } else {
+        vec![text]
+    };
+    let mut tokens: Vec<String> = Vec::new();
+    for chunk in chunks {
+        for word in chunk.split_whitespace() {
+            let mut buffer = String::new();
+            for character in word.chars() {
+                if matches!(character, '⌘' | '⌃' | '⌥' | '⇧') {
+                    if !buffer.is_empty() {
+                        tokens.push(std::mem::take(&mut buffer));
+                    }
+                    tokens.push(character.to_string());
+                } else {
+                    buffer.push(character);
+                }
+            }
+            if !buffer.is_empty() {
+                tokens.push(buffer);
+            }
+        }
+    }
+    let mapped: Vec<String> = tokens
+        .into_iter()
+        .map(|token| modifier_label(&token, os).map_or(token, str::to_owned))
+        .collect();
+    let separator = if os == KeyLabelOs::MacOs { " " } else { "+" };
+    mapped.join(separator)
 }
 
 /// Chips visible at `time` (`start <= t < end`).
@@ -309,4 +363,69 @@ pub fn layout_keystroke_chips<'a>(
         });
     }
     chips
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_labels_follow_the_os() {
+        for (os, ctrl, shift, alt, meta) in [
+            (KeyLabelOs::MacOs, "⌃", "⇧", "⌥", "⌘"),
+            (KeyLabelOs::Linux, "Ctrl", "Shift", "Alt", "Super"),
+            (KeyLabelOs::Windows, "Ctrl", "Shift", "Alt", "Win"),
+        ] {
+            let mac = os == KeyLabelOs::MacOs;
+            let combo = |first: &str, second: &str, key: &str| {
+                if mac {
+                    format!("{first} {second} {key}")
+                } else {
+                    format!("{first}+{second}+{key}")
+                }
+            };
+            assert_eq!(
+                format_keystroke_text("Ctrl+Shift+P", os),
+                combo(ctrl, shift, "P")
+            );
+            assert_eq!(
+                format_keystroke_text("Meta+Alt+Tab", os),
+                combo(meta, alt, "Tab")
+            );
+            assert_eq!(
+                format_keystroke_text("Alt+F4", os),
+                if mac {
+                    format!("{alt} F4")
+                } else {
+                    format!("{alt}+F4")
+                }
+            );
+            // Standalone modifier presses still get a readable label.
+            assert_eq!(format_keystroke_text("Meta", os), meta);
+            assert_eq!(format_keystroke_text("Alt", os), alt);
+            assert_eq!(format_keystroke_text("Control", os), ctrl);
+            assert_eq!(format_keystroke_text("Shift", os), shift);
+        }
+    }
+
+    #[test]
+    fn mac_glyph_input_is_remapped_on_other_oses() {
+        assert_eq!(format_keystroke_text("⌘⇧P", KeyLabelOs::MacOs), "⌘ ⇧ P");
+        assert_eq!(
+            format_keystroke_text("⌘⇧P", KeyLabelOs::Linux),
+            "Super+Shift+P"
+        );
+        assert_eq!(
+            format_keystroke_text("⌘⇧P", KeyLabelOs::Windows),
+            "Win+Shift+P"
+        );
+    }
+
+    #[test]
+    fn current_os_is_one_of_the_three() {
+        assert!(matches!(
+            KeyLabelOs::current(),
+            KeyLabelOs::MacOs | KeyLabelOs::Linux | KeyLabelOs::Windows
+        ));
+    }
 }

@@ -8,7 +8,6 @@ pub mod audio;
 pub mod background;
 pub mod blur;
 pub mod captions;
-pub mod crop;
 pub mod cursor;
 pub mod keys;
 pub mod project;
