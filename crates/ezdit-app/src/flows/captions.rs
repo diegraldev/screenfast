@@ -1,23 +1,23 @@
-//! Caption generation: mix the audible timeline, transcribe it and commit one caption track.
+//! Caption generation: mix the audible timeline, transcribe it with Hex and commit one track.
 //!
-//! Whisper needs 16 kHz mono audio, so the flow renders the audible span through the shared
-//! mixdown planner (the same levels preview and export use), transcribes it off the UI thread and
-//! shifts word timings back onto the timeline. The result is committed with
+//! The flow renders the audible span through the shared mixdown planner (the same levels preview
+//! and export use), hands 16 kHz mono audio to the external Hex app off the UI thread and shifts
+//! word timings back onto the timeline. The result is committed with
 //! [`ezdit_model::ops::set_project_captions`] inside one store edit: a whole generation is exactly
 //! one undo entry, and generating the same track again is a no-op.
 //!
-//! The transcriber is a trait so the shell can load the model lazily and tests can run without
-//! Whisper. [`CaptionOptions`] carries language and grouping overrides from the dialog.
+//! The transcriber is a trait so the shell can use Hex and tests can run without it.
+//! [`CaptionOptions`] carries language and grouping overrides from the dialog.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ezdit_audio::{AudioError, AudioSource, MixdownOptions, plan_mixdown, render_mixdown};
-use ezdit_ml::{CaptionLayoutOptions, MlError, Transcriber, Transcript, layout_captions};
+use ezdit_ml::{CaptionLayoutOptions, HexClient, HexError, MlError, Transcript, layout_captions};
 use ezdit_model::{Caption, CaptionWord, Store, ops};
 use thiserror::Error;
 
-/// Sample rate Whisper expects.
+/// Sample rate the caption mixdown uses.
 pub const CAPTION_SAMPLE_RATE: u32 = 16_000;
 
 /// One generation is one undo entry with this label.
@@ -30,7 +30,7 @@ pub enum CaptionsError {
     #[error("There is no audio on the timeline to transcribe.")]
     NoAudio,
 
-    /// Whisper heard silence.
+    /// Hex returned no usable words.
     #[error("No speech was detected, so no captions were added.")]
     NoSpeech,
 
@@ -52,7 +52,7 @@ pub enum CaptionsError {
 pub enum CaptionPhase {
     /// Rendering the audible span to 16 kHz mono.
     Mixing,
-    /// whisper.cpp is loading weights or running inference.
+    /// Hex is running inference.
     Transcribing,
     /// Grouping words into timeline captions.
     LayingOut,
@@ -91,7 +91,7 @@ pub struct CaptionOptions {
     pub layout: CaptionLayoutOptions,
 }
 
-/// The transcription seam; the shell passes a loaded [`Transcriber`].
+/// The transcription seam; the shell passes a detected [`HexClient`].
 pub trait CaptionTranscriber {
     /// Transcribes 16 kHz mono samples.
     ///
@@ -99,7 +99,7 @@ pub trait CaptionTranscriber {
     ///
     /// # Errors
     ///
-    /// Returns [`MlError`] when the model is missing, inference fails or the call is cancelled.
+    /// Returns [`MlError`] when Hex is missing, transcription fails or the call is cancelled.
     fn transcribe(
         &self,
         samples: &[f32],
@@ -108,14 +108,21 @@ pub trait CaptionTranscriber {
     ) -> Result<Transcript, MlError>;
 }
 
-impl CaptionTranscriber for Transcriber {
+impl CaptionTranscriber for HexClient {
     fn transcribe(
         &self,
         samples: &[f32],
         language: Option<&str>,
         cancel: &Arc<AtomicBool>,
     ) -> Result<Transcript, MlError> {
-        Transcriber::transcribe(self, samples, language, cancel, |_| {})
+        let duration = samples.len() as f64 / f64::from(CAPTION_SAMPLE_RATE);
+        match self.transcribe_samples(samples, CAPTION_SAMPLE_RATE, language, Some(cancel)) {
+            Ok(transcript) => Ok(transcript.into_transcript(duration)),
+            Err(HexError::Cancelled) => Err(MlError::Cancelled),
+            Err(error) => Err(MlError::Inference {
+                message: error.to_string(),
+            }),
+        }
     }
 }
 

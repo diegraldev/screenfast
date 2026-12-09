@@ -1,12 +1,15 @@
-//! Whisper captions, webcam matte, VAD and model management.
+//! Hex and Whisper captions, webcam matte, VAD and model management.
 //!
 //! ML runs on worker threads and is lazily initialised. Nothing here touches the preview path.
+//! Caption generation talks to the external Hex app through [`hex`]; Whisper remains available
+//! for offline model use.
 
 #![forbid(unsafe_code)]
 
 pub mod audio;
 pub mod caption_edit;
 pub mod caption_layout;
+pub mod hex;
 pub mod mask_smoother;
 pub mod matte;
 pub mod matte_cache;
@@ -22,6 +25,10 @@ use thiserror::Error;
 pub use caption_edit::{edit_caption_text, merge_captions, split_caption};
 pub use caption_layout::{
     CaptionLayout, CaptionLayoutOptions, group_caption_words, layout_captions, layout_lines,
+};
+pub use hex::{
+    HEX_ENV, HEX_STOPPED_EXIT_CODE, HexClient, HexError, HexModel, HexSegment, HexStatus,
+    HexTranscript, align_words_to_speech, detect_hex, hex_status, transcribe_file,
 };
 pub use mask_smoother::{
     DEFAULT_MASK_SMOOTHING, MaskFrame, MaskSmoother, clamp01, feather_mask, mask_to_u8,

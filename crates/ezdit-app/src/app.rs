@@ -228,7 +228,7 @@ impl App {
     /// constructor's `cfg(test)` branch (see [`App::demo`]).
     ///
     /// Workers (project library, recorder, audio device, pickers, export,
-    /// Whisper) start lazily on first use; construction only wires cheap,
+    /// Hex) start lazily on first use; construction only wires cheap,
     /// in-memory state and the debounced autosave thread.
     #[must_use]
     pub fn new() -> Self {
@@ -537,11 +537,11 @@ impl App {
         self.cheatsheet_open = true;
     }
 
-    /// Opens the captions dialog with a fresh audio/model summary.
+    /// Opens the captions dialog with a fresh audio summary and Hex probe.
     pub fn open_captions_dialog(&mut self) {
         self.refresh_captions_summary();
         self.captions_state.open();
-        work::spawn_captions_model_status(self.events_tx.clone(), self.models_root());
+        work::spawn_captions_hex_status(self.events_tx.clone());
     }
 
     /// Opens the voiceover dialog.
@@ -553,10 +553,6 @@ impl App {
     pub fn open_settings_dialog(&mut self) {
         self.sync_settings_state_from_app();
         self.settings_state.open();
-    }
-
-    fn models_root(&self) -> PathBuf {
-        self.app_data.join("models")
     }
 
     fn refresh_captions_summary(&mut self) {
@@ -1123,7 +1119,6 @@ impl App {
 
     /// Applies one worker event. Called only from `poll`.
     fn handle_worker_event(&mut self, event: WorkerEvent) {
-        use dialogs::captions::Failure as CaptionsFailure;
         match event {
             WorkerEvent::Imported {
                 imported,
@@ -1284,34 +1279,8 @@ impl App {
                 self.export_state.output_dir = dir.display().to_string();
             }
             WorkerEvent::ExportDirChosen(None) => {}
-            WorkerEvent::CaptionsModelStatus(status) => {
+            WorkerEvent::CaptionsHexStatus(status) => {
                 self.captions_state.status = Some(status);
-            }
-            WorkerEvent::CaptionsInstallProgress {
-                generation,
-                progress,
-            } => {
-                if generation == self.captions_generation {
-                    let ratio = progress.ratio;
-                    let message = progress.message.clone();
-                    self.captions_state.tick_install(progress);
-                    if self.captions_state.phase == dialogs::captions::Phase::Working {
-                        self.captions_state.tick(ratio, message);
-                    }
-                }
-            }
-            WorkerEvent::CaptionsInstalled { generation, bytes } => {
-                if generation == self.captions_generation {
-                    self.captions_state.installed(bytes);
-                    if self.captions_state.phase == dialogs::captions::Phase::Installing {
-                        self.captions_state.reset();
-                    }
-                    self.toasts.success(
-                        "Caption model ready",
-                        Some("Whisper works offline from now on.".to_owned()),
-                        self.last_clock,
-                    );
-                }
             }
             WorkerEvent::CaptionsProgress {
                 generation,
@@ -1360,24 +1329,12 @@ impl App {
             WorkerEvent::CaptionsFailed {
                 generation,
                 message,
-                at_install,
             } => {
                 if generation == self.captions_generation {
-                    let failure = if at_install {
-                        CaptionsFailure::Install
-                    } else {
-                        CaptionsFailure::Generate
-                    };
-                    self.captions_state.fail(message.clone(), failure);
-                    self.captions_state.status =
-                        Some(dialogs::model_status::ModelStatus::missing(147_951_465));
-                    if !at_install {
-                        // Keep the ready cache state if the model was fine.
-                        work::spawn_captions_model_status(
-                            self.events_tx.clone(),
-                            self.models_root(),
-                        );
-                    }
+                    self.captions_state.fail(message.clone());
+                    // Re-probe Hex so the card reflects a missing binary or model.
+                    self.captions_state.status = None;
+                    work::spawn_captions_hex_status(self.events_tx.clone());
                     self.toasts
                         .error("Captions failed", Some(message), self.last_clock);
                 }
@@ -2080,17 +2037,9 @@ fn on_export_msg(app: &mut App, msg: dialogs::export::Msg) {
 fn on_captions_msg(app: &mut App, msg: dialogs::captions::Msg) {
     use dialogs::captions::Msg;
     match msg {
-        Msg::Install => {
+        Msg::Refresh => {
             app.captions_state.apply(msg);
-            app.captions_generation = app.captions_generation.wrapping_add(1);
-            let generation = app.captions_generation;
-            app.captions_cancel = Arc::new(AtomicBool::new(false));
-            work::spawn_captions_install(
-                app.events_tx.clone(),
-                generation,
-                app.models_root(),
-                Arc::clone(&app.captions_cancel),
-            );
+            work::spawn_captions_hex_status(app.events_tx.clone());
         }
         Msg::Generate | Msg::Retry => {
             app.captions_state.apply(msg);
@@ -2102,7 +2051,6 @@ fn on_captions_msg(app: &mut App, msg: dialogs::captions::Msg) {
             work::spawn_captions_generate(
                 app.events_tx.clone(),
                 generation,
-                app.models_root(),
                 Arc::clone(&app.media_engine),
                 app.store.project().clone(),
                 language,
@@ -2114,10 +2062,6 @@ fn on_captions_msg(app: &mut App, msg: dialogs::captions::Msg) {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             app.captions_generation = app.captions_generation.wrapping_add(1);
             app.captions_state.apply(msg);
-        }
-        Msg::ClearModel => {
-            app.captions_state.apply(msg);
-            work::spawn_captions_clear(app.models_root());
         }
         other => app.captions_state.apply(other),
     }

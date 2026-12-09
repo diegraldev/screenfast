@@ -1,10 +1,11 @@
-//! Caption generation: audio summary, model acquisition, language, progress and result.
+//! Caption generation: audio summary, Hex status, language, progress and result.
 //!
-//! Transcription runs outside the UI thread. The app answers [`Msg::Install`], [`Msg::Generate`]
-//! and [`Msg::ClearModel`] and drives [`CaptionsState::installing`], [`CaptionsState::working`],
-//! [`CaptionsState::complete`] and [`CaptionsState::fail`]; those helpers are what the tests move
-//! through so the visual states match the worker's real transitions.
+//! Transcription runs outside the UI thread. The app answers [`Msg::Refresh`] and
+//! [`Msg::Generate`] and drives [`CaptionsState::working`], [`CaptionsState::complete`] and
+//! [`CaptionsState::fail`]; those helpers are what the tests move through so the visual states
+//! match the worker's real transitions.
 
+use ezdit_ml::{HexError, HexStatus};
 use rune::tok::TextStyle;
 use rune::{El, col, el, row, text};
 
@@ -13,9 +14,8 @@ use crate::ui::{self, Size, Variant};
 
 use super::common;
 use super::common::keyed;
-use super::model_status::{self, InstallProgress, ModelState, ModelStatus};
 
-/// Languages offered in the picker. `auto` lets Whisper decide.
+/// Languages offered in the picker. `auto` lets Hex decide.
 pub const LANGUAGES: &[(&str, &str)] = &[
     ("auto", "Auto detect"),
     ("en", "English"),
@@ -41,11 +41,9 @@ pub struct AudioSummary {
 /// Which stage the card is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Phase {
-    /// Configure and (optionally) install the model.
+    /// Configure the language and generate.
     #[default]
     Setup,
-    /// Weights are downloading.
-    Installing,
     /// Audio is being mixed and transcribed.
     Working,
     /// Captions were added to the timeline.
@@ -54,14 +52,8 @@ pub enum Phase {
     Error,
 }
 
-/// The stage that failed, so the title can say which.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Failure {
-    /// The model download failed.
-    Install,
-    /// Transcription failed.
-    Generate,
-}
+/// The result of probing Hex for the captions dialog.
+pub type HexProbe = std::result::Result<HexStatus, HexError>;
 
 /// A finished transcription.
 #[derive(Clone, Debug, PartialEq)]
@@ -88,18 +80,10 @@ pub struct CaptionsState {
     pub language: usize,
     /// Whether the language listbox is open.
     pub language_open: bool,
-    /// Model cache snapshot; `None` while checking.
-    pub status: Option<ModelStatus>,
-    /// Runtime variant description shown under the model card.
-    pub variant: String,
-    /// Download progress while installing.
-    pub install: Option<InstallProgress>,
-    /// Last install error.
-    pub install_error: Option<String>,
+    /// Hex connection snapshot; `None` while checking.
+    pub status: Option<HexProbe>,
     /// Last transcription error.
     pub error: Option<String>,
-    /// Which stage failed.
-    pub failed_at: Option<Failure>,
     /// Audible clips on the timeline; `None` when there is nothing to transcribe.
     pub summary: Option<AudioSummary>,
     /// Existing captions on the project.
@@ -114,22 +98,14 @@ pub struct CaptionsState {
 
 impl CaptionsState {
     /// A card for `summary`, with `existing` captions already on the project.
-    pub fn new(
-        summary: Option<AudioSummary>,
-        existing: usize,
-        status: Option<ModelStatus>,
-    ) -> Self {
+    pub fn new(summary: Option<AudioSummary>, existing: usize, status: Option<HexProbe>) -> Self {
         Self {
             open: false,
             phase: Phase::Setup,
             language: 0,
             language_open: false,
             status,
-            variant: String::from("Whisper base · native CPU"),
-            install: None,
-            install_error: None,
             error: None,
-            failed_at: None,
             summary,
             existing,
             progress: 0.0,
@@ -138,29 +114,29 @@ impl CaptionsState {
         }
     }
 
-    /// Opens the card on a clean setup form.
+    /// Opens the card on a clean setup form and asks for a fresh Hex probe.
     pub fn open(&mut self) {
         self.open = true;
+        self.status = None;
         self.reset();
     }
 
     /// Returns to setup.
     pub fn reset(&mut self) {
         self.phase = Phase::Setup;
-        self.install = None;
-        self.install_error = None;
         self.error = None;
-        self.failed_at = None;
         self.progress = 0.0;
         self.message = String::from("Mixing timeline audio");
         self.result = None;
         self.language_open = false;
     }
 
-    /// Whether the weights are installed.
+    /// Whether Hex can accept a transcription request right now.
     pub fn ready(&self) -> bool {
-        self.status
-            .is_some_and(|status| status.state == ModelState::Ready)
+        match &self.status {
+            Some(Ok(status)) => status.can_transcribe(),
+            _ => false,
+        }
     }
 
     /// The selected language code (`auto` for detection).
@@ -177,33 +153,13 @@ impl CaptionsState {
             .map_or("Auto detect", |language| language.1)
     }
 
-    /// Enters the download stage with a starting progress row.
-    pub fn installing(&mut self) {
-        self.phase = Phase::Installing;
-        self.error = None;
-        self.install_error = None;
-        self.failed_at = None;
-        self.install = Some(InstallProgress {
-            ratio: 0.0,
-            loaded: 0,
-            total: 0,
-            message: String::from("Starting model download…"),
-        });
-    }
-
     /// Enters the transcription stage.
     pub fn working(&mut self) {
         self.phase = Phase::Working;
         self.progress = 0.0;
         self.message = String::from("Mixing timeline audio");
         self.error = None;
-        self.failed_at = None;
         self.result = None;
-    }
-
-    /// Records install progress.
-    pub fn tick_install(&mut self, progress: InstallProgress) {
-        self.install = Some(progress);
     }
 
     /// Records transcription progress.
@@ -215,12 +171,6 @@ impl CaptionsState {
         }
     }
 
-    /// Marks the model ready.
-    pub fn installed(&mut self, bytes: u64) {
-        self.install = None;
-        self.status = Some(ModelStatus::ready(bytes));
-    }
-
     /// Finishes with captions added to the project.
     pub fn complete(&mut self, result: Result) {
         self.phase = Phase::Done;
@@ -229,18 +179,12 @@ impl CaptionsState {
     }
 
     /// Fails the current stage.
-    pub fn fail(&mut self, message: impl Into<String>, at: Failure) {
-        let message = message.into();
-        if at == Failure::Install {
-            self.install_error = Some(message.clone());
-            self.install = None;
-        }
-        self.error = Some(message);
-        self.failed_at = Some(at);
+    pub fn fail(&mut self, message: impl Into<String>) {
+        self.error = Some(message.into());
         self.phase = Phase::Error;
     }
 
-    /// Applies local UI messages. The app handles install/generate/clear itself.
+    /// Applies local UI messages. The app handles probing and generation itself.
     pub fn apply(&mut self, msg: Msg) {
         match msg {
             Msg::ToggleLanguage => self.language_open = !self.language_open,
@@ -252,41 +196,27 @@ impl CaptionsState {
                 self.language_open = false;
             }
             Msg::GenerateAgain | Msg::Cancel => self.reset(),
-            Msg::Install => self.installing(),
+            Msg::Refresh => self.status = None,
             Msg::Generate | Msg::Retry => self.working(),
-            Msg::ClearModel => {
-                self.status = Some(ModelStatus::missing(
-                    self.status.map_or(0, |status| status.total_bytes),
-                ));
-                self.install_error = None;
-                self.error = None;
-            }
         }
     }
 
     fn title(&self) -> &'static str {
         match self.phase {
             Phase::Setup => "Generate captions",
-            Phase::Installing => "Downloading the caption model",
             Phase::Working => "Generating captions",
             Phase::Done => "Captions ready",
-            Phase::Error => match self.failed_at {
-                Some(Failure::Install) => "The caption model could not be downloaded",
-                _ => "Captions could not be generated",
-            },
+            Phase::Error => "Captions could not be generated",
         }
     }
 
     fn description(&self) -> Option<&'static str> {
         match self.phase {
             Phase::Setup => Some(
-                "Whisper listens to the timeline on this device and lays word-level captions onto \
-                 the track. Nothing is uploaded.",
+                "Hex listens to the timeline on this device and lays word-level captions onto the \
+                 track. Nothing is uploaded.",
             ),
-            Phase::Installing => Some(
-                "The weights are downloaded once and kept locally, so later runs work offline.",
-            ),
-            Phase::Working => Some("Mixing the audible clips, then transcribing speech."),
+            Phase::Working => Some("Mixing the audible clips, then asking Hex to transcribe them."),
             Phase::Done | Phase::Error => None,
         }
     }
@@ -301,9 +231,9 @@ pub enum Msg {
     CloseLanguage,
     /// Pick a language by index.
     SelectLanguage(usize),
-    /// Download (or verify) the model without transcribing.
-    Install,
-    /// Download if needed, then transcribe.
+    /// Probe Hex again after it was installed or configure it.
+    Refresh,
+    /// Transcribe the timeline with Hex.
     Generate,
     /// Abort the running stage.
     Cancel,
@@ -311,15 +241,11 @@ pub enum Msg {
     GenerateAgain,
     /// Retry the failed stage.
     Retry,
-    /// Delete the cached weights.
-    ClearModel,
 }
 
 /// Primary action label for the setup footer.
 fn generate_label(state: &CaptionsState) -> &'static str {
-    if !state.ready() {
-        "Download & generate"
-    } else if state.existing > 0 {
+    if state.existing > 0 {
         "Replace captions"
     } else {
         "Generate captions"
@@ -340,10 +266,9 @@ pub fn view<S: 'static>(
     }
     let body = match state.phase {
         Phase::Setup => setup_body(state, close_language, &on),
-        Phase::Installing => installing_body(state, &on),
         Phase::Working => working_body(state),
         Phase::Done => done_body(state),
-        Phase::Error => error_body(state, &on),
+        Phase::Error => error_body(state),
     };
     let mut content = col().w_full().gap(10.0);
     if let Some(description) = state.description() {
@@ -425,6 +350,92 @@ fn summary_card(state: &CaptionsState) -> El {
     card
 }
 
+fn hex_status_card(state: &CaptionsState) -> El {
+    let p = palette();
+    let (badge, tone, title, detail) = match &state.status {
+        None => (
+            "Checking",
+            p.faint,
+            String::from("Hex"),
+            String::from("Looking for the Hex app on PATH…"),
+        ),
+        Some(Err(HexError::NotFound)) => (
+            "Not found",
+            p.danger,
+            String::from("Hex"),
+            HexError::NotFound.to_string(),
+        ),
+        Some(Err(error)) => (
+            "Unavailable",
+            p.warning,
+            String::from("Hex"),
+            error.to_string(),
+        ),
+        Some(Ok(status)) => {
+            let badge = if !status.running {
+                "Installed"
+            } else if status.can_transcribe() {
+                "Connected"
+            } else {
+                "Model missing"
+            };
+            let tone = if !status.can_transcribe() {
+                p.warning
+            } else if status.running {
+                p.success
+            } else {
+                p.info
+            };
+            (badge, tone, status.summary(), status.detail())
+        }
+    };
+
+    row()
+        .key("hex/status")
+        .role("group")
+        .label("Hex status")
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .padding(10.0)
+        .radius(6.0)
+        .fill(p.surface)
+        .border(1.0, p.line)
+        .child(
+            el().size(34.0, 34.0)
+                .radius(6.0)
+                .fill(p.panel)
+                .border(1.0, p.line_strong)
+                .items_center()
+                .justify_center()
+                .child(rune::icon(&crate::icons::Sparkles, 15.0).color(p.muted)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            text(title)
+                                .font(TextStyle::new(11.5, 520.0))
+                                .color(p.ink)
+                                .truncate(),
+                        )
+                        .child(ui::badge(badge, tone)),
+                )
+                .child(
+                    text(detail)
+                        .font(TextStyle::new(10.0, 430.0))
+                        .color(p.faint)
+                        .wrap(),
+                ),
+        )
+}
+
 fn setup_body<S: 'static>(
     state: &CaptionsState,
     close_language: fn(&mut S),
@@ -441,20 +452,31 @@ fn setup_body<S: 'static>(
         ));
     }
 
-    let install = on.clone();
-    let cancel = on.clone();
-    let clear = on.clone();
-    body = body.child(model_status::model_status_card(
-        "Whisper base",
-        &state.variant,
-        state.status,
-        None,
-        state.install_error.as_deref(),
-        false,
-        move |s| install(s, Msg::Install),
-        move |s| cancel(s, Msg::Cancel),
-        move |s| clear(s, Msg::ClearModel),
-    ));
+    body = body.child(hex_status_card(state));
+
+    match &state.status {
+        Some(Err(HexError::NotFound)) => {
+            body = body.child(common::alert(
+                "Hex isn't installed. Install Hex 3.7 or later, open it once to install a \
+                 transcription model, then press Check again.",
+                p.warning,
+            ));
+        }
+        Some(Ok(status)) if !status.can_transcribe() => {
+            body = body.child(common::alert(
+                "Hex is installed but its transcription model is missing. Open Hex → Settings → \
+                 Model, install a model, then press Check again.",
+                p.warning,
+            ));
+        }
+        Some(Err(_)) => {
+            body = body.child(common::alert(
+                "Hex is installed but did not answer. Make sure it runs, then press Check again.",
+                p.warning,
+            ));
+        }
+        None | Some(Ok(_)) => {}
+    }
 
     let options: Vec<&'static str> = LANGUAGES.iter().map(|language| language.1).collect();
     let toggle = on.clone();
@@ -494,33 +516,6 @@ fn setup_body<S: 'static>(
     }
 
     body
-}
-
-fn installing_body<S: 'static>(
-    state: &CaptionsState,
-    on: &(impl Fn(&mut S, Msg) + Clone + 'static),
-) -> El {
-    let install = on.clone();
-    let cancel = on.clone();
-    let clear = on.clone();
-    col()
-        .w_full()
-        .gap(10.0)
-        .child(model_status::model_status_card(
-            "Whisper base",
-            &state.variant,
-            state.status,
-            state.install.as_ref(),
-            state.install_error.as_deref(),
-            true,
-            move |s| install(s, Msg::Install),
-            move |s| cancel(s, Msg::Cancel),
-            move |s| clear(s, Msg::ClearModel),
-        ))
-        .child(common::note(
-            "The model is stored locally. If the download stops, retry — cached files are kept and \
-             only the missing ones are fetched again.",
-        ))
 }
 
 fn working_body(state: &CaptionsState) -> El {
@@ -564,8 +559,8 @@ fn working_body(state: &CaptionsState) -> El {
                 ),
         )
         .child(common::note(
-            "Speech recognition runs on this device. The weights are cached, so later runs work \
-             offline.",
+            "Hex runs the selected speech model on this device. The audio is removed when the \
+             transcription finishes.",
         ))
 }
 
@@ -621,14 +616,8 @@ fn done_body(state: &CaptionsState) -> El {
     body
 }
 
-fn error_body<S: 'static>(
-    state: &CaptionsState,
-    on: &(impl Fn(&mut S, Msg) + Clone + 'static),
-) -> El {
+fn error_body(state: &CaptionsState) -> El {
     let p = palette();
-    let install = on.clone();
-    let cancel = on.clone();
-    let clear = on.clone();
     let mut body = col().w_full().gap(10.0).child(common::alert(
         state
             .error
@@ -636,22 +625,12 @@ fn error_body<S: 'static>(
             .unwrap_or_else(|| String::from("The captions could not be generated.")),
         p.danger,
     ));
-    if let Some(status) = state.status {
-        body = body.child(model_status::model_status_card(
-            "Whisper base",
-            &state.variant,
-            Some(status),
-            None,
-            state.install_error.as_deref(),
-            false,
-            move |s| install(s, Msg::Install),
-            move |s| cancel(s, Msg::Cancel),
-            move |s| clear(s, Msg::ClearModel),
-        ));
+    if state.status.is_some() {
+        body = body.child(hex_status_card(state));
     }
     body.child(common::note(
-        "Weights come from huggingface.co; the recognition runtime loads its kernel on first use. \
-         Both need network access. If this machine blocks them, self-host the model files.",
+        "Hex 3.7 or later must be installed with a transcription model. Open Hex once to finish \
+         setup, then try again.",
     ))
 }
 
@@ -661,7 +640,7 @@ fn footer<S: 'static>(
     on: &(impl Fn(&mut S, Msg) + Clone + 'static),
 ) -> El {
     let p = palette();
-    let install = on.clone();
+    let refresh = on.clone();
     let generate = on.clone();
     let cancel = on.clone();
     let again = on.clone();
@@ -679,40 +658,32 @@ fn footer<S: 'static>(
                 close,
             ));
             if state.summary.is_some() {
-                if !state.ready() {
+                if state.ready() {
+                    row_el = row_el.child(el().grow(1.0));
+                } else {
                     row_el = row_el.child(el().grow(1.0)).child(keyed(
-                        "captions/install",
-                        ui::button("Download only", Variant::Ghost, Size::Sm, move |s| {
-                            install(s, Msg::Install)
+                        "captions/hex-refresh",
+                        ui::button("Check again", Variant::Ghost, Size::Sm, move |s| {
+                            refresh(s, Msg::Refresh)
                         }),
                     ));
-                } else {
-                    row_el = row_el.child(el().grow(1.0));
                 }
-                let label = generate_label(state);
-                row_el = row_el.child(keyed(
-                    "captions/generate",
-                    ui::button_with_icon(
-                        &crate::icons::Sparkles,
-                        label,
-                        Variant::Primary,
-                        Size::Sm,
-                        move |s| generate(s, Msg::Generate),
-                    ),
-                ));
+                if state.ready() {
+                    let label = generate_label(state);
+                    row_el = row_el.child(keyed(
+                        "captions/generate",
+                        ui::button_with_icon(
+                            &crate::icons::Sparkles,
+                            label,
+                            Variant::Primary,
+                            Size::Sm,
+                            move |s| generate(s, Msg::Generate),
+                        ),
+                    ));
+                }
             }
             row_el
         }
-        Phase::Installing => row()
-            .w_full()
-            .items_center()
-            .gap(8.0)
-            .child(common::dot(p.steel))
-            .child(
-                text("One-time download · cached files are kept if you retry")
-                    .font(TextStyle::new(10.0, 430.0))
-                    .color(p.faint),
-            ),
         Phase::Working => row()
             .w_full()
             .items_center()
@@ -804,9 +775,26 @@ mod tests {
         root
     }
 
-    fn runtime(summary: Option<AudioSummary>, status: Option<ModelStatus>) -> Runtime<Harness> {
-        let mut captions = CaptionsState::new(summary, 0, status);
+    fn hex_status() -> HexStatus {
+        HexStatus {
+            binary: std::path::PathBuf::from("/usr/bin/hex"),
+            app_version: Some(String::from("3.7.0")),
+            running: true,
+            model: Some(ezdit_ml::HexModel {
+                id: String::from("fluid_speech_pro"),
+                name: String::from("Fluid Speech Pro"),
+                language: Some(String::from("auto")),
+                installed: true,
+                backend: Some(String::from("vulkan")),
+                device: Some(String::from("NVIDIA GeForce RTX 3070 Laptop GPU")),
+            }),
+        }
+    }
+
+    fn runtime(summary: Option<AudioSummary>, status: Option<HexProbe>) -> Runtime<Harness> {
+        let mut captions = CaptionsState::new(summary, 0, None);
         captions.open();
+        captions.status = status;
         let mut rt = Runtime::new(
             Harness { captions },
             view,
@@ -825,18 +813,17 @@ mod tests {
     }
 
     #[test]
-    fn setup_shows_summary_model_and_language() {
+    fn setup_shows_summary_hex_and_language() {
         let rt = runtime(
             Some(AudioSummary {
                 clips: 3,
                 duration: 62.0,
             }),
-            Some(ModelStatus::ready(140_000_000)),
+            Some(Ok(hex_status())),
         );
         for key in [
             "dialog/Generate captions",
-            "model/status",
-            "model/install",
+            "hex/status",
             "captions/language",
             "captions/generate",
         ] {
@@ -846,8 +833,23 @@ mod tests {
 
     #[test]
     fn silent_timeline_offers_no_generate_action() {
-        let rt = runtime(None, Some(ModelStatus::missing(140_000_000)));
+        let rt = runtime(None, Some(Ok(hex_status())));
         assert!(rt.find("dialog/Generate captions").is_some());
+        assert!(rt.find("captions/generate").is_none());
+    }
+
+    #[test]
+    fn missing_hex_shows_an_install_notice_without_generate() {
+        let rt = runtime(
+            Some(AudioSummary {
+                clips: 1,
+                duration: 8.0,
+            }),
+            Some(Err(HexError::NotFound)),
+        );
+        assert!(rt.find("dialog/Generate captions").is_some());
+        assert!(rt.find("hex/status").is_some());
+        assert!(rt.find("captions/hex-refresh").is_some());
         assert!(rt.find("captions/generate").is_none());
     }
 
@@ -858,7 +860,7 @@ mod tests {
                 clips: 1,
                 duration: 12.0,
             }),
-            Some(ModelStatus::ready(140_000_000)),
+            Some(Ok(hex_status())),
         );
         tap(&mut rt, "captions/generate");
         assert_eq!(rt.state.captions.phase, Phase::Working);
@@ -870,26 +872,36 @@ mod tests {
     }
 
     #[test]
-    fn install_and_error_states_keep_the_model_card() {
+    fn error_state_keeps_the_hex_card() {
         let mut rt = runtime(
             Some(AudioSummary {
                 clips: 2,
                 duration: 30.0,
             }),
-            Some(ModelStatus::missing(140_000_000)),
+            Some(Ok(hex_status())),
         );
-        tap(&mut rt, "captions/install");
-        assert_eq!(rt.state.captions.phase, Phase::Installing);
-        assert!(rt.find("model/progress").is_some());
-
         rt.update(|s, _| {
-            s.captions
-                .fail("The download was interrupted.", Failure::Install);
+            s.captions.fail("Hex could not transcribe this audio.");
         });
         rt.frame(0.3);
         assert_eq!(rt.state.captions.phase, Phase::Error);
-        assert!(rt.find("model/status").is_some());
+        assert!(rt.find("hex/status").is_some());
         assert!(rt.find("captions/retry").is_some());
+    }
+
+    #[test]
+    fn refresh_returns_to_the_checking_state() {
+        let mut rt = runtime(
+            Some(AudioSummary {
+                clips: 1,
+                duration: 8.0,
+            }),
+            Some(Err(HexError::NotFound)),
+        );
+        tap(&mut rt, "captions/hex-refresh");
+        assert!(rt.state.captions.status.is_none());
+        assert!(!rt.state.captions.ready());
+        assert!(rt.find("captions/hex-refresh").is_some());
     }
 
     #[test]
@@ -899,7 +911,7 @@ mod tests {
                 clips: 1,
                 duration: 8.0,
             }),
-            Some(ModelStatus::ready(140_000_000)),
+            Some(Ok(hex_status())),
         );
         rt.update(|s, _| {
             s.captions.complete(Result {
@@ -923,7 +935,7 @@ mod tests {
                 clips: 1,
                 duration: 8.0,
             }),
-            Some(ModelStatus::ready(1)),
+            Some(Ok(hex_status())),
         );
         tap(&mut rt, "captions/language");
         assert!(rt.state.captions.language_open);

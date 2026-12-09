@@ -18,11 +18,10 @@ use ezdit_export::{
     ExportTarget, probe_capabilities,
 };
 use ezdit_media::MediaEngine;
-use ezdit_ml::ModelManager;
+use ezdit_ml::hex::{HexClient, HexError, HexStatus};
 use ezdit_model::{AssetMetadata, Project, ProjectAsset};
 
 use crate::dialogs::export::{Capabilities as DialogCapabilities, Codec, Summary as ExportSummary};
-use crate::dialogs::model_status::{InstallProgress, ModelState, ModelStatus as DialogModelStatus};
 use crate::engines::{EngineAudioSource, EngineExportMedia};
 use crate::flows::captions::{CaptionOptions, GeneratedCaptions};
 use crate::media::library::BinAsset;
@@ -117,22 +116,8 @@ pub enum WorkerEvent {
     },
     /// The user picked an export folder.
     ExportDirChosen(Option<PathBuf>),
-    /// Caption model cache status.
-    CaptionsModelStatus(DialogModelStatus),
-    /// Model download progress.
-    CaptionsInstallProgress {
-        /// Caption run it belongs to.
-        generation: u64,
-        /// Download progress for the model card.
-        progress: InstallProgress,
-    },
-    /// Model download finished.
-    CaptionsInstalled {
-        /// Caption run it belongs to.
-        generation: u64,
-        /// Installed bytes.
-        bytes: u64,
-    },
+    /// Hex detection result for the captions dialog.
+    CaptionsHexStatus(Result<HexStatus, HexError>),
     /// Transcription progress.
     CaptionsProgress {
         /// Caption run it belongs to.
@@ -149,14 +134,12 @@ pub enum WorkerEvent {
         /// Generated captions (thread-safe snapshot, applied by the UI).
         generated: Box<GeneratedCaptions>,
     },
-    /// Model install or transcription failed.
+    /// Hex detection or transcription failed.
     CaptionsFailed {
         /// Caption run it belongs to.
         generation: u64,
         /// User-readable message.
         message: String,
-        /// Whether the install stage failed.
-        at_install: bool,
     },
     /// The microphone opened and the take is rolling.
     VoiceoverStarted,
@@ -543,134 +526,32 @@ pub fn spawn_reveal(path: PathBuf) {
 }
 
 // ---------------------------------------------------------------------------
-// Captions (Whisper)
+// Captions (Hex)
 
-const CAPTION_MODEL: &str = "whisper-base";
-
-fn dialog_model_status(root: &Path) -> DialogModelStatus {
-    let manager = ModelManager::new(root);
-    let total = ezdit_ml::MODELS
-        .iter()
-        .find(|spec| spec.id == CAPTION_MODEL)
-        .map_or(147_951_465, |spec| {
-            spec.files.iter().map(|file| file.bytes).sum()
-        });
-    match manager.status(CAPTION_MODEL) {
-        ezdit_ml::ModelStatus::Ready => DialogModelStatus::ready(total),
-        ezdit_ml::ModelStatus::Partial => DialogModelStatus {
-            state: ModelState::Partial,
-            cached_bytes: total / 2,
-            total_bytes: total,
-            files_cached: 0,
-            files_total: 1,
-        },
-        ezdit_ml::ModelStatus::Missing => DialogModelStatus::missing(total),
-    }
-}
-
-/// Reads the caption-model cache status on a worker.
-pub fn spawn_captions_model_status(events: Sender<WorkerEvent>, root: PathBuf) {
-    spawn_thread("ezdit-captions-status", move || {
-        let _ = events.send(WorkerEvent::CaptionsModelStatus(dialog_model_status(&root)));
+/// Detects Hex and reads its model/backend status on a worker.
+pub fn spawn_captions_hex_status(events: Sender<WorkerEvent>) {
+    spawn_thread("ezdit-captions-hex-status", move || {
+        let _ = events.send(WorkerEvent::CaptionsHexStatus(ezdit_ml::hex_status()));
     });
 }
 
-/// Downloads the caption model on a worker with live progress.
-pub fn spawn_captions_install(
-    events: Sender<WorkerEvent>,
-    generation: u64,
-    root: PathBuf,
-    cancel: Arc<AtomicBool>,
-) {
-    spawn_thread("ezdit-captions-install", move || {
-        let manager = ModelManager::new(&root);
-        let progress_events = events.clone();
-        let result = manager.download(CAPTION_MODEL, &cancel, move |progress| {
-            let _ = progress_events.send(WorkerEvent::CaptionsInstallProgress {
-                generation,
-                progress: InstallProgress {
-                    ratio: progress.progress,
-                    loaded: progress.loaded,
-                    total: progress.total,
-                    message: format!("Downloading {}", progress.file),
-                },
-            });
-        });
-        match result {
-            Ok(downloaded) => {
-                let _ = events.send(WorkerEvent::CaptionsInstalled {
-                    generation,
-                    bytes: downloaded.bytes,
-                });
-            }
-            Err(error) => {
-                let _ = events.send(WorkerEvent::CaptionsFailed {
-                    generation,
-                    message: error.to_string(),
-                    at_install: true,
-                });
-            }
-        }
-    });
-}
-
-/// Deletes the cached caption model off-thread.
-pub fn spawn_captions_clear(root: PathBuf) {
-    spawn_thread("ezdit-captions-clear", move || {
-        if let Some(spec) = ezdit_ml::MODELS
-            .iter()
-            .find(|spec| spec.id == CAPTION_MODEL)
-        {
-            for file in spec.files {
-                let _ = std::fs::remove_file(root.join(file.path));
-                let _ = std::fs::remove_file(root.join(format!("{}.part", file.path)));
-            }
-        }
-    });
-}
-
-/// Mixes, transcribes and lays out captions on a worker. The UI commits the
-/// returned captions as one undo entry when the done event lands.
-#[allow(clippy::too_many_arguments)]
+/// Mixes, transcribes with Hex and lays out captions on a worker. The UI commits
+/// the returned captions as one undo entry when the done event lands.
 pub fn spawn_captions_generate(
     events: Sender<WorkerEvent>,
     generation: u64,
-    root: PathBuf,
     engine: Arc<MediaEngine>,
     project: Project,
     language: Option<String>,
     cancel: Arc<AtomicBool>,
 ) {
     spawn_thread("ezdit-captions-generate", move || {
-        let manager = ModelManager::new(&root);
-        if manager.status(CAPTION_MODEL) != ezdit_ml::ModelStatus::Ready {
-            let progress_events = events.clone();
-            if let Err(error) = manager.download(CAPTION_MODEL, &cancel, move |progress| {
-                let _ = progress_events.send(WorkerEvent::CaptionsInstallProgress {
-                    generation,
-                    progress: InstallProgress {
-                        ratio: progress.progress,
-                        loaded: progress.loaded,
-                        total: progress.total,
-                        message: format!("Downloading {}", progress.file),
-                    },
-                });
-            }) {
-                let _ = events.send(WorkerEvent::CaptionsFailed {
-                    generation,
-                    message: error.to_string(),
-                    at_install: true,
-                });
-                return;
-            }
-        }
-        let transcriber = match ezdit_ml::Transcriber::from_manager(&manager, CAPTION_MODEL) {
-            Ok(transcriber) => transcriber,
+        let client = match HexClient::detect() {
+            Ok(client) => client,
             Err(error) => {
                 let _ = events.send(WorkerEvent::CaptionsFailed {
                     generation,
                     message: error.to_string(),
-                    at_install: false,
                 });
                 return;
             }
@@ -684,7 +565,7 @@ pub fn spawn_captions_generate(
         let result = crate::flows::captions::generate(
             &project,
             &audio,
-            &transcriber,
+            &client,
             &options,
             &cancel,
             move |progress| {
@@ -706,7 +587,6 @@ pub fn spawn_captions_generate(
                 let _ = events.send(WorkerEvent::CaptionsFailed {
                     generation,
                     message: error.to_string(),
-                    at_install: false,
                 });
             }
         }

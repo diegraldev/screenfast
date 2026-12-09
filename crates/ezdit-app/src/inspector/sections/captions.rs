@@ -214,8 +214,8 @@ pub fn general<S: Host>(state: &S) -> El {
                 .child(style_controls(state, active));
         } else {
             body = body.child(widgets::note(
-                "No captions yet. Add one at the playhead or generate word-level captions from \
-                 the timeline audio.",
+                "No captions yet. Add one at the playhead, or generate word-level captions from \
+                 the timeline audio with Hex.",
             ));
         }
         body
