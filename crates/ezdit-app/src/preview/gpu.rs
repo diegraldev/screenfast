@@ -22,7 +22,7 @@ use ezdit_core::{AssetId, ClipId, TelemetryTrack, Viewport};
 use ezdit_media::MediaEngine;
 use ezdit_model::{Clip, ClipKind, CursorStyle, Project, timeline_to_source};
 use ezdit_render::{
-    CaptionTheme, Compositor, OffscreenTarget, Overlays, RenderOptions, RenderTarget,
+    CaptionTheme, Compositor, FrameSource, OffscreenTarget, Overlays, RenderOptions, RenderTarget,
 };
 use ezdit_scene::{BuildSceneOptions, Camera, RenderCursor, SceneBuilder, ZoomSpotlightSample};
 use ezdit_storage::{BundlePaths, load_telemetry, parse_telemetry};
@@ -37,14 +37,49 @@ use crate::preview::viewport::cap_for_playback;
 /// `El::effect` tag of the preview stage's canvas slot.
 pub const PREVIEW_MARK: u32 = 0xE2D1_0001;
 
-/// One frame's inputs, compared to skip a redundant scene build while paused.
+/// One frame's visual inputs, compared to skip redundant GPU passes.
+///
+/// Keyed on the project revision, presentation time quantized to milliseconds, the actual
+/// render size and viewport, the decoded frame keys of every visible layer (so a late exact
+/// frame re-renders while an unchanged frame does not), and quantized camera / spotlight /
+/// cursor / caption state. A 120/144 Hz repaint or paused frame whose inputs all match simply
+/// blits the cached composite target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FrameSignature {
     project: usize,
-    time_bits: u64,
+    time_ms: i64,
     width: u32,
     height: u32,
     viewport: Option<[u64; 3]>,
+    frames: u64,
+    camera: [i64; 6],
+    spotlight: [i64; 5],
+    motion_blur: i64,
+    blackout: i64,
+    cursor: u64,
+    captions: u64,
+}
+
+fn mix(mut hash: u64, value: u64) -> u64 {
+    hash ^= value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    hash = hash.rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 29;
+    hash
+}
+
+fn quantize(value: f64, factor: f64) -> i64 {
+    if value.is_finite() {
+        (value * factor).round() as i64
+    } else {
+        0
+    }
+}
+
+fn hash_asset_id(asset: &AssetId) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    asset.hash(&mut hasher);
+    hasher.finish()
 }
 
 struct CachedCursorOverlay {
@@ -238,6 +273,12 @@ pub struct PreviewCompositor {
     playing: bool,
     pending_frames: bool,
     drew: bool,
+    /// Whether the last `render_scene` actually ran the GPU passes (vs. blitting the cache).
+    performed_render: bool,
+    /// Adaptive playback resolution scale, stepped by `next_render_scale` on slow frames.
+    render_scale: f64,
+    scale_ema_ms: f64,
+    frames_since_scale: u32,
 }
 
 impl PreviewCompositor {
@@ -267,6 +308,10 @@ impl PreviewCompositor {
             playing: false,
             pending_frames: false,
             drew: false,
+            performed_render: false,
+            render_scale: 1.0,
+            scale_ema_ms: 0.0,
+            frames_since_scale: 0,
         }
     }
 
@@ -423,6 +468,25 @@ impl PreviewCompositor {
             .ok_or_else(|| "The preview scene builder is not ready.".to_string())?
             .build(project, time, &build_options);
         self.source.prepare_scene(scene);
+        self.pending_frames = self.source.has_pending_frames();
+        self.performed_render = false;
+
+        // Full visual-input signature: skip the GPU passes entirely when nothing that
+        // affects pixels changed (paused repaints, high-refresh duplicates, unchanged
+        // decoded frames), blitting the cached composite instead.
+        let signature = Self::frame_signature(
+            &self.source,
+            project,
+            scene,
+            time,
+            width,
+            height,
+            viewport,
+            &render_cursor,
+        );
+        if self.signature == Some(signature) && self.target.is_some() {
+            return Ok(());
+        }
 
         let compositor = self
             .compositor
@@ -435,7 +499,116 @@ impl PreviewCompositor {
         let render_target: RenderTarget<'_> = target.render_target();
         compositor
             .render(scene, &self.source, &options, &render_target)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.performed_render = true;
+        self.signature = Some(signature);
+        Ok(())
+    }
+
+    /// Builds the composite-cache signature from the just-prepared scene inputs.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_signature(
+        source: &CombinedSource,
+        project: &Project,
+        scene: &ezdit_scene::Scene,
+        time: f64,
+        width: u32,
+        height: u32,
+        viewport: Viewport,
+        cursor: &Option<RenderCursor>,
+    ) -> FrameSignature {
+        // Order-independent combine of decoded frame identities.
+        let mut frames = 0u64;
+        if let Some(asset) = scene.background.asset_id.as_ref()
+            && let Some(key) = source.frame_key(asset, scene.background.source_time)
+        {
+            frames = frames.wrapping_add(mix(hash_asset_id(asset), key));
+        }
+        for layer in scene.active_layers() {
+            if let Some(key) = source.frame_key(&layer.asset_id, layer.source_time) {
+                frames = frames.wrapping_add(mix(hash_asset_id(&layer.asset_id), key));
+            }
+        }
+
+        let mut cursor_hash = 0u64;
+        if let Some(cursor) = cursor {
+            cursor_hash = mix(cursor_hash, quantize(cursor.x, 4.0) as u64);
+            cursor_hash = mix(cursor_hash, quantize(cursor.y, 4.0) as u64);
+            cursor_hash = mix(cursor_hash, cursor.visible as u64);
+            cursor_hash = mix(cursor_hash, quantize(cursor.opacity, 1024.0) as u64);
+            cursor_hash = mix(cursor_hash, quantize(cursor.size, 256.0) as u64);
+            cursor_hash = mix(cursor_hash, quantize(cursor.ripple_progress, 256.0) as u64);
+            cursor_hash = mix(cursor_hash, quantize(cursor.blur_angle, 256.0) as u64);
+        }
+
+        // Active caption word/fade state and keystroke-chip visibility at this time.
+        let mut captions_hash = 0u64;
+        for caption in &project.captions {
+            if time >= caption.start && time < caption.end {
+                let word = ezdit_scene::active_word_index(caption, time);
+                let fade = quantize(ezdit_scene::caption_fade_alpha(caption, time, 0.12), 32.0);
+                captions_hash = mix(captions_hash, (word + 1) as u64);
+                captions_hash = mix(captions_hash, fade as u64);
+            }
+        }
+        if let Some(chips) = project.keystrokes.as_deref() {
+            for chip in chips {
+                if time >= chip.start && time < chip.end {
+                    captions_hash =
+                        mix(captions_hash, quantize(chip.start, 1000.0) as u64 ^ 0x4b49);
+                }
+            }
+        }
+
+        FrameSignature {
+            project: std::ptr::from_ref(project) as usize,
+            time_ms: quantize(time, 1000.0),
+            width,
+            height,
+            viewport: Some([
+                viewport.offset_x.to_bits(),
+                viewport.offset_y.to_bits(),
+                viewport.scale.to_bits(),
+            ]),
+            frames,
+            camera: [
+                quantize(scene.camera.scale, 4096.0),
+                quantize(scene.camera.center_x, 64.0),
+                quantize(scene.camera.center_y, 64.0),
+                quantize(scene.camera.velocity_x, 64.0),
+                quantize(scene.camera.velocity_y, 64.0),
+                quantize(scene.camera.velocity_scale, 4096.0),
+            ],
+            spotlight: [
+                i64::from(scene.spotlight.enabled),
+                quantize(scene.spotlight.center_x, 64.0),
+                quantize(scene.spotlight.center_y, 64.0),
+                quantize(scene.spotlight.radius, 64.0),
+                quantize(scene.spotlight.dim, 1024.0),
+            ],
+            motion_blur: quantize(scene.motion_blur, 1024.0),
+            blackout: quantize(scene.blackout, 1024.0),
+            cursor: cursor_hash,
+            captions: captions_hash,
+        }
+    }
+
+    /// Tracks compositor submit cost and steps the adaptive playback scale every 30 frames.
+    fn update_render_scale(&mut self, ms: f64) {
+        if !self.performed_render || !ms.is_finite() {
+            return;
+        }
+        self.scale_ema_ms = if self.scale_ema_ms > 0.0 {
+            self.scale_ema_ms * 0.9 + ms * 0.1
+        } else {
+            ms
+        };
+        self.frames_since_scale += 1;
+        if self.frames_since_scale >= 30 {
+            self.frames_since_scale = 0;
+            self.render_scale =
+                ezdit_render::next_render_scale(self.render_scale, self.scale_ema_ms);
+        }
     }
 }
 
@@ -466,15 +639,24 @@ impl RuneCompositor<App> for PreviewCompositor {
         let (project, time, playing, render_pixels, viewport, engine) = {
             let app = &f.rt.state;
             let playing = app.transport.is_playing();
-            let time = app.transport.time();
+            let time = app.presentation_time();
             let requested = [
                 rect[2].round().max(16.0) as u32,
                 rect[3].round().max(16.0) as u32,
             ];
-            let render_pixels = if playing {
+            let capped = if playing {
                 cap_for_playback(requested)
             } else {
                 requested
+            };
+            // Adaptive playback resolution: step down when compositor work runs long.
+            let render_pixels = if playing && self.render_scale < 1.0 {
+                [
+                    (f64::from(capped[0]) * self.render_scale).round().max(16.0) as u32,
+                    (f64::from(capped[1]) * self.render_scale).round().max(16.0) as u32,
+                ]
+            } else {
+                capped
             };
             let viewport = app.preview.pixel_viewport(render_pixels);
             (
@@ -487,22 +669,33 @@ impl RuneCompositor<App> for PreviewCompositor {
             )
         };
         self.playing = playing;
+        if !playing {
+            // Paused previews render at full quality again.
+            self.render_scale = 1.0;
+            self.frames_since_scale = 0;
+        }
 
-        let signature = FrameSignature {
-            project: Arc::as_ptr(&project) as usize,
-            time_bits: time.to_bits(),
-            width: rect[2].round().max(16.0) as u32,
-            height: rect[3].round().max(16.0) as u32,
-            viewport: viewport.map(|v| {
-                [
-                    v.offset_x.to_bits(),
-                    v.offset_y.to_bits(),
-                    v.scale.to_bits(),
-                ]
-            }),
-        };
-
-        if self.signature != Some(signature) || self.target.is_none() || self.pending_frames {
+        // Quick gate: the same project revision, presentation time (ms), render size and
+        // viewport with no decoded frame pending repaints the cached composite target
+        // directly. Anything else rebuilds the scene, where the full visual signature in
+        // `render_scene` decides whether the GPU passes must run at all.
+        let time_ms = quantize(time, 1000.0);
+        let quick_match = self.signature.is_some_and(|stored| {
+            stored.project == Arc::as_ptr(&project) as usize
+                && stored.time_ms == time_ms
+                && stored.width == render_pixels[0]
+                && stored.height == render_pixels[1]
+                && stored.viewport
+                    == viewport.map(|v| {
+                        [
+                            v.offset_x.to_bits(),
+                            v.offset_y.to_bits(),
+                            v.scale.to_bits(),
+                        ]
+                    })
+        });
+        if !quick_match || self.target.is_none() || self.pending_frames {
+            let started = std::time::Instant::now();
             if let Err(error) =
                 self.render_scene(f.device, &project, time, render_pixels, viewport, engine)
             {
@@ -513,12 +706,7 @@ impl RuneCompositor<App> for PreviewCompositor {
                 f.draw_ui();
                 return;
             }
-            self.pending_frames = self.source.has_pending_frames();
-            self.signature = if self.pending_frames {
-                None
-            } else {
-                Some(signature)
-            };
+            self.update_render_scale(started.elapsed().as_secs_f64() * 1000.0);
         }
         if f.rt.state.preview.status.is_some() {
             f.rt.state.preview.status = None;
@@ -718,6 +906,16 @@ impl Blit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_quantization_is_stable_within_one_quantum() {
+        // Sub-millisecond jitter must not bust the composite cache; a full millisecond must.
+        assert_eq!(quantize(1.0004, 1000.0), quantize(1.0001, 1000.0));
+        assert_ne!(quantize(1.0012, 1000.0), quantize(1.0001, 1000.0));
+        assert_eq!(quantize(f64::NAN, 1000.0), 0);
+        assert_ne!(mix(0, 1), mix(0, 2));
+        assert_eq!(mix(0, 1), mix(0, 1));
+    }
 
     #[test]
     fn blit_pipelines_build_for_the_frame_and_layer_formats() {

@@ -308,20 +308,20 @@ impl FrameLease {
 /// Options for the media engine's caches.
 #[derive(Clone, Copy, Debug)]
 pub struct MediaEngineOptions {
-    /// Byte budget for decoded frames. Defaults to 256 MiB.
+    /// Byte budget for decoded frames. Defaults to [`DEFAULT_FRAME_CACHE_BYTES`].
     pub max_frame_bytes: usize,
-    /// Hard cap on cached frames. Defaults to 180.
+    /// Hard cap on cached frames. Defaults to [`DEFAULT_FRAME_CACHE_ENTRIES`].
     pub max_frame_entries: usize,
-    /// Frames decoded ahead during playback. Defaults to 20.
+    /// Frames decoded ahead during playback. Defaults to [`DEFAULT_LOOK_AHEAD_FRAMES`].
     pub look_ahead_frames: usize,
 }
 
 impl Default for MediaEngineOptions {
     fn default() -> Self {
         Self {
-            max_frame_bytes: 256 * 1024 * 1024,
-            max_frame_entries: 180,
-            look_ahead_frames: 20,
+            max_frame_bytes: DEFAULT_FRAME_CACHE_BYTES,
+            max_frame_entries: DEFAULT_FRAME_CACHE_ENTRIES,
+            look_ahead_frames: DEFAULT_LOOK_AHEAD_FRAMES,
         }
     }
 }
@@ -492,6 +492,15 @@ pub struct MediaFingerprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_engine_defaults_match_the_default_constants() {
+        let options = MediaEngineOptions::default();
+        assert_eq!(options.max_frame_bytes, DEFAULT_FRAME_CACHE_BYTES);
+        assert_eq!(options.max_frame_entries, DEFAULT_FRAME_CACHE_ENTRIES);
+        assert_eq!(options.look_ahead_frames, DEFAULT_LOOK_AHEAD_FRAMES);
+        assert_eq!(DEFAULT_LOOK_AHEAD_FRAMES, 48);
+    }
 
     #[test]
     fn audio_buffer_duration_uses_channels() {

@@ -614,6 +614,26 @@ impl App {
         self.preview.set_fit(self.settings.fit);
     }
 
+    /// Returns the continuous presentation time for the next preview frame.
+    ///
+    /// While the audio clock runs this reads the clock (interpolated between audio callbacks,
+    /// monotonic, clamped to the duration); otherwise it is the transport time. The preview
+    /// samples this instead of the transport so playback glides at display rate rather than
+    /// freezing between coarse drift corrections.
+    #[must_use]
+    pub fn presentation_time(&self) -> f64 {
+        match &self.audio_engine {
+            Some(engine) if self.transport.is_playing() && engine.clock().is_running() => {
+                ezdit_audio::presentation_time(
+                    engine.clock(),
+                    &self.transport,
+                    self.last_transport_time,
+                )
+            }
+            _ => self.transport.time(),
+        }
+    }
+
     /// Plays or pauses, starting the audio engine on first play.
     pub fn toggle_play(&mut self) {
         self.transport.toggle();
@@ -2703,47 +2723,77 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     if let Some(autosave) = &app.autosave {
-        let label = match autosave.status() {
-            SaveStatus::Idle | SaveStatus::Saved => "Saved locally".to_string(),
-            SaveStatus::Saving => "Saving…".to_string(),
-            SaveStatus::Error(message) => {
-                let mut text = message;
-                if text.chars().count() > 48 {
-                    text = text.chars().take(47).collect::<String>() + "…";
+        // Compare before allocating: in steady state poll runs every frame and the label is
+        // unchanged, so no fresh String is built.
+        match autosave.status() {
+            SaveStatus::Idle | SaveStatus::Saved => {
+                if app.save_label != "Saved locally" {
+                    app.save_label = "Saved locally".to_string();
+                    changed = true;
                 }
-                text
             }
-        };
-        if label != app.save_label {
-            app.save_label = label;
-            changed = true;
+            SaveStatus::Saving => {
+                if app.save_label != "Saving…" {
+                    app.save_label = "Saving…".to_string();
+                    changed = true;
+                }
+            }
+            SaveStatus::Error(message) => {
+                let text = if message.chars().count() > 48 {
+                    message.chars().take(47).collect::<String>() + "…"
+                } else {
+                    message
+                };
+                if app.save_label != text {
+                    app.save_label = text;
+                    changed = true;
+                }
+            }
         }
     }
 
     let playing = app.transport.is_playing();
+    let mut now = app.transport.time();
     if playing {
         let duration = app.project_duration();
-        app.transport.set_duration(duration);
-        // The audio clock owns the transport while the engine runs; before
-        // it starts (or if no output device exists) the poll advances it.
-        if app.audio_engine.is_none() {
-            app.transport.advance(dt);
+        if (app.transport.duration() - duration).abs() > 1e-9 {
+            app.transport.set_duration(duration);
         }
-        app.timeline.follow_playhead(app.transport.time());
+        let clock_running = app
+            .audio_engine
+            .as_ref()
+            .is_some_and(|engine| engine.clock().is_running());
+        if clock_running {
+            // The audio clock owns presentation. A transport position far from the last
+            // presented time is an external scrub: mirror it into the engine instead of
+            // overwriting it. Otherwise follow the clock silently (one atomic store, no
+            // listener emit) so the playhead and preview glide at display rate.
+            if (now - app.last_transport_time).abs() > dt + 0.5 {
+                if let Some(engine) = &app.audio_engine {
+                    engine.seek(now);
+                }
+            } else {
+                now = app.presentation_time();
+                app.transport.set_time(now);
+            }
+        } else {
+            // No audio clock yet (engine starting, or no output device): the poll advances.
+            app.transport.advance(dt);
+            now = app.transport.time();
+        }
+        app.timeline.follow_playhead(now);
         // The playhead is a Live binding, so playback needs frame polls but no view rebuild.
         tx.request_poll();
-    }
-    // Seek sync: timeline scrubs move the transport directly; mirror jumps.
-    if let Some(engine) = &app.audio_engine {
-        let now = app.transport.time();
+    } else if let Some(engine) = &app.audio_engine {
+        // Paused seek sync: timeline scrubs move the transport directly; mirror jumps.
         if (now - app.last_transport_time).abs() > dt + 0.5 {
             engine.seek(now);
         }
     }
-    app.last_transport_time = app.transport.time();
+    app.last_transport_time = now;
 
     let duration = app.project_duration();
-    if app.timeline.poll(app.transport.time(), dt, duration) {
+    if app.timeline.poll(now, dt, duration) {
         changed = true;
     }
     if app.toasts.tick(clock) {
@@ -2753,7 +2803,7 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     let dpr = f64::from(tx.scale());
-    let time = app.transport.time();
+    let time = now;
     if app.preview.tick(time, &app.store, &app.surface, dpr) {
         changed = true;
     }

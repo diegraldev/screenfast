@@ -12,7 +12,7 @@ use ezdit_scene::{
     CaptionLayoutOptions, active_word_index, caption_fade_alpha, layout_caption_blocks,
 };
 
-/// Caption text is rasterised at project resolution, capped like a 1080p master.
+/// Caption text is rasterised at the displayed (target) resolution, capped like a 1080p master.
 pub(crate) const MAX_TEXTURE_WIDTH: f64 = 1920.0;
 
 /// Graphite & Bone palette used by burned-in captions.
@@ -84,11 +84,16 @@ impl CaptionPass {
         })
     }
 
-    fn texture_size(canvas_width: f64, canvas_height: f64) -> (u32, u32) {
-        let project_width = canvas_width.max(1.0);
-        let project_height = canvas_height.max(1.0);
-        let width = project_width.min(MAX_TEXTURE_WIDTH).round().max(1.0);
-        let height = (width * project_height / project_width).round().max(1.0);
+    /// Texture size for the rect the captions are actually drawn into.
+    ///
+    /// A 720p preview of a 1080p canvas rasterises at 1280×720 instead of 1920×1080: half the
+    /// CPU raster and upload work, and the layout resolves style sizes against this width so
+    /// captions keep their size relative to the frame.
+    fn texture_size(display_width: f64, display_height: f64) -> (u32, u32) {
+        let width_basis = display_width.max(1.0);
+        let height_basis = display_height.max(1.0);
+        let width = width_basis.min(MAX_TEXTURE_WIDTH).round().max(1.0);
+        let height = (width * height_basis / width_basis).round().max(1.0);
         (width as u32, height as u32)
     }
 
@@ -121,6 +126,7 @@ impl CaptionPass {
         theme: &CaptionTheme,
         canvas_width: f64,
         canvas_height: f64,
+        rect: [f32; 4],
     ) -> f64 {
         self.active_words.clear();
         self.fingerprints.clear();
@@ -138,7 +144,15 @@ impl CaptionPass {
             return 0.0;
         }
 
-        let (width, height) = Self::texture_size(canvas_width, canvas_height);
+        // Rasterise at the size the canvas occupies on screen (the draw rect), falling back
+        // to the canvas size for a degenerate rect. `changed` keys on these dimensions, so a
+        // resize re-rasterises once and unchanged captions never re-upload.
+        let (display_width, display_height) = if rect[2] >= 1.0 && rect[3] >= 1.0 {
+            (f64::from(rect[2]), f64::from(rect[3]))
+        } else {
+            (canvas_width, canvas_height)
+        };
+        let (width, height) = Self::texture_size(display_width, display_height);
         if self.changed(width, height, scale, theme) {
             self.active.clear();
             for caption in captions {
@@ -237,6 +251,7 @@ impl CaptionPass {
             theme,
             canvas_width,
             canvas_height,
+            rect,
         );
         if opacity <= 0.002 {
             return;

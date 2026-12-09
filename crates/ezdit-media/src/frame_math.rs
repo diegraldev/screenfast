@@ -7,7 +7,7 @@ pub const DEFAULT_FRAME_CACHE_BYTES: usize = 192 * 1024 * 1024;
 /// Default hard cap on cached frames.
 pub const DEFAULT_FRAME_CACHE_ENTRIES: usize = 120;
 /// Default number of frames decoded ahead during playback.
-pub const DEFAULT_LOOK_AHEAD_FRAMES: usize = 24;
+pub const DEFAULT_LOOK_AHEAD_FRAMES: usize = 48;
 
 const EPSILON: f64 = 1e-4;
 

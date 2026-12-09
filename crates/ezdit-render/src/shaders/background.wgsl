@@ -9,11 +9,27 @@ struct BackgroundUniform {
     params: vec4<f32>,
     // x, y, width, height of the cover region in the source texture.
     uv_rect: vec4<f32>,
+    // x = 1 when the media texture is NV12 (bindings 3/4) instead of RGBA.
+    yuv: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: BackgroundUniform;
 @group(0) @binding(1) var u_sampler: sampler;
 @group(0) @binding(2) var u_texture: texture_2d<f32>;
+@group(0) @binding(3) var u_y_plane: texture_2d<f32>;
+@group(0) @binding(4) var u_uv_plane: texture_2d<f32>;
+
+// BT.709 limited-range NV12 -> straight RGBA, identical to the former convert pass.
+fn nv12_sample(uv: vec2<f32>) -> vec4<f32> {
+    let y = (textureSample(u_y_plane, u_sampler, uv).r - 16.0 / 255.0) * (255.0 / 219.0);
+    let uvv = textureSample(u_uv_plane, u_sampler, uv).rg;
+    let cb = (uvv.r - 128.0 / 255.0) * (255.0 / 224.0);
+    let cr = (uvv.g - 128.0 / 255.0) * (255.0 / 224.0);
+    let r = y + 1.5748 * cr;
+    let g = y - 0.187324 * cb - 0.468124 * cr;
+    let b = y + 1.8556 * cb;
+    return vec4<f32>(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -146,7 +162,10 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let end = u.to_color.rgb;
 
     let media_uv = u.uv_rect.xy + clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * u.uv_rect.zw;
-    let media = textureSample(u_texture, u_sampler, media_uv);
+    var media = textureSample(u_texture, u_sampler, media_uv);
+    if (u.yuv.x > 0.5) {
+        media = nv12_sample(media_uv);
+    }
 
     if (kind == 2) {
         return vec4<f32>(media.rgb, 1.0);

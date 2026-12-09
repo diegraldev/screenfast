@@ -2,9 +2,11 @@
 //!
 //! The audio callback is the clock master while a stream is running. It publishes the number of
 //! frames it has rendered with a single atomic add and never touches [`ezdit_core::Transport`],
-//! because transport listeners allocate and may call back into the UI. A non-realtime thread
-//! ([`sync_transport`]) reads the clock and corrects the transport when it drifts, which is the
-//! only place a seek is emitted.
+//! because transport listeners allocate and may call back into the UI. Non-realtime threads read
+//! the clock through [`presentation_time`] (the jitter-free time the preview/poster samples) and
+//! keep the transport glued to it with [`sync_transport_smooth`], which writes the time silently
+//! via [`Transport::set_time`] — no seek, no emit, no allocation. [`sync_transport`] remains the
+//! coarse drift correction (a real seek) for pause/end/seek boundaries only.
 //!
 //! Ported from the anchor bookkeeping in `src/engine/audio/playback.ts`.
 
@@ -148,6 +150,41 @@ impl AudioClock {
     }
 }
 
+/// Returns the continuous presentation time for one display frame.
+///
+/// While the audio clock runs this is the clock's own interpolated time, never allowed to move
+/// backwards from `last` (the previously presented time) or past the transport duration, so a
+/// 60 fps (or 120/144 Hz) sampler sees the playhead glide one display step at a time instead of
+/// freezing while drift builds and then jumping. When the clock is stopped it falls back to the
+/// transport time (paused/scrubbing, or playback without an audio device).
+#[must_use]
+pub fn presentation_time(clock: &AudioClock, transport: &Transport, last: f64) -> f64 {
+    if clock.is_running() {
+        let floor = if last.is_finite() && last > 0.0 {
+            last
+        } else {
+            0.0
+        };
+        clock.time().max(floor).min(transport.duration())
+    } else {
+        transport.time()
+    }
+}
+
+/// Glues a playing transport to the running audio clock, silently.
+///
+/// Writes [`Transport::set_time`] (one atomic store, no listener emit, no allocation) so the
+/// transport advances in small worker-tick steps rather than one coarse seek after the drift
+/// tolerance is exceeded. Returns `true` when the transport was updated. Call from a worker or
+/// UI thread, never from the audio callback.
+pub fn sync_transport_smooth(clock: &AudioClock, transport: &Transport) -> bool {
+    if !transport.is_playing() || !clock.is_running() {
+        return false;
+    }
+    transport.set_time(clock.time());
+    true
+}
+
 /// Brings a playing transport back in line with the audio clock.
 ///
 /// Returns `true` when the transport was corrected. This is the only transport seek the audio
@@ -225,6 +262,49 @@ mod tests {
         clock.advance(1_000); // 0.1375 s ahead
         assert!(sync_transport(&clock, &transport, 0.05));
         assert!((transport.time() - 0.1375).abs() < 1e-12);
+    }
+
+    #[test]
+    fn presentation_time_glides_at_display_rate_without_freeze_or_jump() {
+        // 48 kHz clock sampled once per 60 fps display frame for 3 s: the presented time must
+        // advance monotonically in single-frame steps (≈16.7 ms), never freezing for the old
+        // 150 ms drift window and then jumping nine frames at once.
+        let clock = AudioClock::new(48_000);
+        let transport = Transport::new(10.0);
+        transport.play();
+        clock.start(0.0);
+        let frame = 1.0 / 60.0;
+        let mut last = presentation_time(&clock, &transport, 0.0);
+        assert_eq!(last, 0.0);
+        for _ in 0..180 {
+            clock.advance(800); // 800 samples @48kHz = exactly one 60 fps frame
+            assert!(sync_transport_smooth(&clock, &transport));
+            let now = presentation_time(&clock, &transport, last);
+            let step = now - last;
+            assert!(step > 0.0, "presentation time froze at {now}");
+            assert!(
+                step <= frame * 1.5,
+                "presentation time jumped {step}s in one display frame"
+            );
+            assert!(
+                (step - frame).abs() < 1e-9,
+                "step {step} != one frame {frame}"
+            );
+            last = now;
+        }
+        assert!((last - 3.0).abs() < 1e-9);
+        assert_eq!(transport.time(), last);
+    }
+
+    #[test]
+    fn presentation_time_falls_back_to_the_transport_when_stopped() {
+        let clock = AudioClock::new(48_000);
+        let transport = Transport::new(10.0);
+        transport.seek(2.5);
+        clock.start(2.5);
+        clock.advance(48_000);
+        clock.stop();
+        assert_eq!(presentation_time(&clock, &transport, 0.0), 2.5);
     }
 
     #[test]

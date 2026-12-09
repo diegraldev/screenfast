@@ -4,7 +4,7 @@ use crate::audio as audio_decode;
 use crate::cache::{CachedFrame, FrameCache};
 use crate::decode::{DecodeWorker, DecodedFrame, MAX_SEQUENTIAL_GAP, SeekMode};
 use crate::filmstrip_math;
-use crate::frame_math::{clamp_time, frame_covers};
+use crate::frame_math::{DEFAULT_LOOK_AHEAD_FRAMES, clamp_time, frame_covers};
 use crate::{
     AssetMetadata, AssetMetadata as Metadata, AudioBuffer, AudioDecodeOptions, Filmstrip,
     FilmstripOptions, FrameLease, MediaEngineOptions, MediaError, MediaKind, MediaProvider,
@@ -82,7 +82,7 @@ impl PreviewPump {
         look_ahead: usize,
     ) -> Arc<Self> {
         let frame_step = 1.0 / fps.max(1.0);
-        let lead_secs = frame_step * look_ahead.max(24) as f64;
+        let lead_secs = frame_step * look_ahead.max(DEFAULT_LOOK_AHEAD_FRAMES) as f64;
         let pump = Arc::new(Self {
             horizon: Mutex::new(None),
             pending: Mutex::new(false),

@@ -428,15 +428,47 @@ impl Compositor {
             viewport.offset_y,
             viewport.scale,
         );
-        profiling::scope!("ezdit.post");
-        self.post.draw(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &targets.scene.view,
-            &targets.overlay.view,
-            &self.post_params,
-        );
+        // Post/present diet: the post pass is an identity copy when neither motion blur nor
+        // the spotlight is active, and the final present is a copy when the destination
+        // format already matches the internal Rgba8Unorm overlay format. Pick the composite
+        // destination so overlays land directly in the final target (or on the scene when no
+        // copy is needed at all) and skip every copy that would only re-read what we wrote.
+        let post_active = self.post_params.spotlight_enabled
+            || (self.post_params.velocity_u * self.post_params.velocity_u
+                + self.post_params.velocity_v * self.post_params.velocity_v)
+                > 1e-12;
+        let has_blur_blocks = options
+            .overlays
+            .is_some_and(|overlays| !overlays.blurs.is_empty());
+        let format_matches = target.format == wgpu::TextureFormat::Rgba8Unorm;
+        let mut present_at_end = true;
+        let dest_view: &wgpu::TextureView = if post_active || has_blur_blocks {
+            profiling::scope!("ezdit.post");
+            if format_matches {
+                self.post.draw(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &targets.scene.view,
+                    target.view,
+                    &self.post_params,
+                );
+                present_at_end = false;
+                target.view
+            } else {
+                self.post.draw(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &targets.scene.view,
+                    &targets.overlay.view,
+                    &self.post_params,
+                );
+                &targets.overlay.view
+            }
+        } else {
+            &targets.scene.view
+        };
 
         // The cursor sits above the post pass but below captions and redactions.
         profiling::scope!("ezdit.cursor");
@@ -448,7 +480,7 @@ impl Compositor {
                     &self.queue,
                     &mut encoder,
                     &self.cursor_input,
-                    &targets.overlay.view,
+                    dest_view,
                     wgpu::LoadOp::Load,
                 );
             }
@@ -487,7 +519,7 @@ impl Compositor {
                         rect,
                         resolution,
                         scene.blackout,
-                        &targets.overlay.view,
+                        dest_view,
                         wgpu::LoadOp::Load,
                     );
                 }
@@ -514,7 +546,7 @@ impl Compositor {
                         rect,
                         resolution,
                         scene.blackout,
-                        &targets.overlay.view,
+                        dest_view,
                         wgpu::LoadOp::Load,
                     );
                 }
@@ -555,7 +587,7 @@ impl Compositor {
                         &self.queue,
                         &mut encoder,
                         &targets.scene.view,
-                        &targets.overlay.view,
+                        dest_view,
                         target.width,
                         target.height,
                         wgpu::LoadOp::Load,
@@ -564,15 +596,18 @@ impl Compositor {
             }
         }
 
-        // One final present pass converts the overlay target into the requested format.
+        // The final present converts the composite into the requested format. It is skipped
+        // when the composite destination already is the target (format-matched fast path).
         profiling::scope!("ezdit.present");
-        self.present.present(
-            &self.device,
-            &mut encoder,
-            &targets.overlay.view,
-            target.view,
-            target.format,
-        );
+        if present_at_end {
+            self.present.present(
+                &self.device,
+                &mut encoder,
+                dest_view,
+                target.view,
+                target.format,
+            );
+        }
 
         self.queue.submit(Some(encoder.finish()));
         profiling::finish_frame!();

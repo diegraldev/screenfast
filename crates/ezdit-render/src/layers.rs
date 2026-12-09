@@ -21,6 +21,8 @@ struct LayerUniform {
     mask_b: [f32; 4],
     border_color: [f32; 4],
     matte: [f32; 4],
+    /// x = 1 when the frame is NV12 and must be converted in-shader from the plane bindings.
+    yuv: [f32; 4],
 }
 
 impl LayerUniform {
@@ -37,6 +39,7 @@ impl LayerUniform {
             mask_b: [0.0; 4],
             border_color: [0.0; 4],
             matte: [0.0; 4],
+            yuv: [0.0; 4],
         }
     }
 }
@@ -53,6 +56,8 @@ pub(crate) struct LayerPass {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     blank_matte: wgpu::TextureView,
+    blank_rgba: wgpu::TextureView,
+    blank_uv: wgpu::TextureView,
     uniforms: Vec<wgpu::Buffer>,
     bind_groups: Vec<Option<CachedBind>>,
     visible: Vec<usize>,
@@ -71,6 +76,8 @@ impl LayerPass {
                 sampler_entry(1),
                 texture_entry(2),
                 texture_entry(3),
+                texture_entry(4),
+                texture_entry(5),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -129,11 +136,33 @@ impl LayerPass {
             view_formats: &[],
         });
         let blank_matte = blank_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let make_blank = |label: &'static str, format: wgpu::TextureFormat| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let blank_rgba = make_blank("ezdit-layer-blank-rgba", wgpu::TextureFormat::Rgba8Unorm);
+        let blank_uv = make_blank("ezdit-layer-blank-uv", wgpu::TextureFormat::Rg8Unorm);
         Self {
             pipeline,
             layout,
             sampler,
             blank_matte,
+            blank_rgba,
+            blank_uv,
             uniforms: Vec::new(),
             bind_groups: Vec::new(),
             visible: Vec::new(),
@@ -239,6 +268,12 @@ impl LayerPass {
                     layer_width as f32,
                     layer_height as f32,
                 ],
+                yuv: [
+                    if texture.nv12.is_some() { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
             };
 
             while self.uniforms.len() <= index {
@@ -257,6 +292,10 @@ impl LayerPass {
             queue.write_buffer(buffer, 0, bytemuck::bytes_of(&uniform));
 
             let matte_view = matte.map_or(&self.blank_matte, |entry| &entry.view);
+            let (color_view, y_view, uv_view) = match texture.nv12.as_ref() {
+                Some(planes) => (&self.blank_rgba, &planes.y, &planes.uv),
+                None => (&texture.view, &self.blank_matte, &self.blank_uv),
+            };
             let texture_key = texture.id;
             let matte_key = matte.map_or(0, |entry| entry.id);
             let needs_rebuild = match self.bind_groups.get(index) {
@@ -278,11 +317,19 @@ impl LayerPass {
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&texture.view),
+                            resource: wgpu::BindingResource::TextureView(color_view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
                             resource: wgpu::BindingResource::TextureView(matte_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(y_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(uv_view),
                         },
                     ],
                 });

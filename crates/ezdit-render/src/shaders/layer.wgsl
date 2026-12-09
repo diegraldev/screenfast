@@ -24,12 +24,28 @@ struct LayerUniform {
     border_color: vec4<f32>,
     // matte enabled, matte softness, content width, content height.
     matte: vec4<f32>,
+    // x = 1 when sampling NV12 planes (bindings 4/5) instead of the RGBA texture.
+    yuv: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: LayerUniform;
 @group(0) @binding(1) var u_sampler: sampler;
 @group(0) @binding(2) var u_texture: texture_2d<f32>;
 @group(0) @binding(3) var u_matte: texture_2d<f32>;
+@group(0) @binding(4) var u_y_plane: texture_2d<f32>;
+@group(0) @binding(5) var u_uv_plane: texture_2d<f32>;
+
+// BT.709 limited-range NV12 -> straight RGBA, identical to the former convert pass.
+fn nv12_sample(uv: vec2<f32>) -> vec4<f32> {
+    let y = (textureSample(u_y_plane, u_sampler, uv).r - 16.0 / 255.0) * (255.0 / 219.0);
+    let uvv = textureSample(u_uv_plane, u_sampler, uv).rg;
+    let cb = (uvv.r - 128.0 / 255.0) * (255.0 / 224.0);
+    let cr = (uvv.g - 128.0 / 255.0) * (255.0 / 224.0);
+    let r = y + 1.5748 * cr;
+    let g = y - 0.187324 * cb - 0.468124 * cr;
+    let b = y + 1.8556 * cb;
+    return vec4<f32>(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -113,7 +129,10 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
 
     let content_uv = clamp(p / max(size, vec2<f32>(1.0)) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
     let uv = u.uv_rect.xy + content_uv * u.uv_rect.zw;
-    let texel = textureSample(u_texture, u_sampler, uv);
+    var texel = textureSample(u_texture, u_sampler, uv);
+    if (u.yuv.x > 0.5) {
+        texel = nv12_sample(uv);
+    }
     let matte_sample = textureSample(u_matte, u_sampler, uv).r;
 
     var content_alpha = texel.a * mask * opacity;

@@ -17,7 +17,7 @@ use ezdit_core::Transport;
 use ezdit_model::Project;
 use tracing::{debug, warn};
 
-use crate::clock::{AudioClock, sync_transport};
+use crate::clock::{AudioClock, sync_transport_smooth};
 use crate::device::{self, OutputDevice, OutputFormat};
 use crate::mixdown::{self, MixdownOptions};
 use crate::mixer::{MAX_BUFFER_SLOTS, MasterGain, Mixer, MixerCommand, MixerSegment, segment_id};
@@ -31,8 +31,6 @@ use crate::{AudioBuffer, AudioError, AudioSource};
 pub const DEFAULT_CHUNK_SECONDS: f64 = 10.0;
 /// Default decode-ahead distance in seconds.
 pub const DEFAULT_PRELOAD_SECONDS: f64 = 2.5;
-/// Transport drift tolerated before the clock corrects it, in seconds.
-const DRIFT_TOLERANCE: f64 = 0.15;
 /// Control-thread wake-up interval.
 const WORKER_TICK: Duration = Duration::from_millis(20);
 /// Chunks decoded per wake-up, so a seek cannot stall the worker for long.
@@ -496,7 +494,9 @@ impl Worker {
         let _ = self.commands.push(MixerCommand::RetireBefore(now));
 
         if let Some(transport) = &self.transport {
-            sync_transport(&self.clock, transport, DRIFT_TOLERANCE);
+            // Silent per-tick follow: the transport glides with the clock in ~20 ms steps
+            // instead of freezing for a 150 ms drift window and then seeking nine frames.
+            sync_transport_smooth(&self.clock, transport);
         }
     }
 

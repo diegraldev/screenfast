@@ -4,16 +4,25 @@
 //! mirrors `src/engine/render/texture.ts`: scrubbing and 60 fps playback never re-upload an
 //! unchanged frame, and the last good frame stays resident while the next one decodes.
 
-use crate::yuv::{YuvConverter, i420_to_rgba, nv12_to_rgba};
+use crate::yuv::{i420_to_rgba, nv12_to_rgba};
 use crate::{FrameData, FrameRef, FrameSource};
 use ezdit_core::{AssetId, ClipId};
 use ezdit_scene::MatteFrame;
 use std::collections::HashMap;
 
+/// NV12 plane views sampled directly by the layer/background shaders.
+#[derive(Clone)]
+pub struct Nv12Planes {
+    /// Luma plane view (`view` of the handle aliases this plane).
+    pub y: wgpu::TextureView,
+    /// Interleaved chroma plane view at half resolution.
+    pub uv: wgpu::TextureView,
+}
+
 /// A cached frame texture ready to sample.
 #[derive(Clone)]
 pub struct TextureHandle {
-    /// Texture view.
+    /// Texture view. For NV12 frames this aliases the luma plane; shaders branch on `nv12`.
     pub view: wgpu::TextureView,
     /// Width in pixels.
     pub width: u32,
@@ -21,6 +30,8 @@ pub struct TextureHandle {
     pub height: u32,
     /// Monotonic identity of this view, used by bind-group caches.
     pub id: u64,
+    /// NV12 planes when the source frame is planar; `None` for RGBA/view frames.
+    pub nv12: Option<Nv12Planes>,
 }
 
 /// A cached webcam alpha mask ready to sample.
@@ -48,7 +59,8 @@ struct Entry {
 struct YuvPlanes {
     y: wgpu::Texture,
     uv: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
+    y_view: wgpu::TextureView,
+    uv_view: wgpu::TextureView,
 }
 
 /// Per-asset frame texture cache.
@@ -57,8 +69,6 @@ pub(crate) struct TextureCache {
     /// Scratch buffer reused by YUV conversion so steady-state frames do not allocate twice.
     rgba_scratch: Vec<u8>,
     next_id: std::cell::Cell<u64>,
-    /// Lazily built GPU BT.709 converter for NV12 planes.
-    yuv: Option<YuvConverter>,
 }
 
 impl TextureCache {
@@ -67,7 +77,6 @@ impl TextureCache {
             entries: HashMap::new(),
             rgba_scratch: Vec::new(),
             next_id: std::cell::Cell::new(1),
-            yuv: None,
         }
     }
 
@@ -115,6 +124,7 @@ impl TextureCache {
                 width: frame.width,
                 height: frame.height,
                 id,
+                nv12: None,
             };
             self.entries.insert(
                 asset.clone(),
@@ -161,6 +171,7 @@ impl TextureCache {
                         width: frame.width,
                         height: frame.height,
                         id,
+                        nv12: None,
                     },
                     identity,
                     texture: Some(texture),
@@ -184,6 +195,7 @@ impl TextureCache {
                 width: frame.width,
                 height: frame.height,
                 id,
+                nv12: None,
             };
         }
 
@@ -214,10 +226,11 @@ impl TextureCache {
         Some(handle)
     }
 
-    /// Uploads NV12 planes and converts them to RGBA on the GPU.
+    /// Uploads NV12 planes for direct sampling by the layer/background shaders.
     ///
-    /// Two plane textures feed the BT.709 converter into the entry's `Rgba8Unorm` output, which
-    /// the layer pass then samples exactly like a CPU-uploaded frame.
+    /// The planes are exposed on the returned handle (`handle.nv12`) and converted in the
+    /// sampling shader, eliminating the separate fullscreen YUV→RGBA pass, its intermediate
+    /// 1080p RGBA texture traffic and its extra queue submit.
     #[allow(clippy::too_many_arguments)]
     fn ensure_nv12(
         &mut self,
@@ -238,63 +251,52 @@ impl TextureCache {
         }
         let uv_width = width.div_ceil(2).max(1);
         let uv_height = height.div_ceil(2).max(1);
+        let id = self.allocate_id();
 
-        if !self.entries.contains_key(asset) {
-            let id = self.allocate_id();
-            let (texture, view) = create_rgba_texture(device, width, height);
-            self.entries.insert(
-                asset.clone(),
-                Entry {
-                    handle: TextureHandle {
-                        view,
-                        width,
-                        height,
-                        id,
-                    },
-                    identity,
-                    texture: Some(texture),
-                    planes: None,
-                },
-            );
-        }
-        let entry = self.entries.get_mut(asset)?;
-
-        let size_matches = entry.handle.width == width && entry.handle.height == height;
-        if !size_matches || entry.texture.is_none() {
-            let (texture, view) = create_rgba_texture(device, width, height);
-            entry.texture = Some(texture);
-            entry.handle = TextureHandle {
-                view,
-                width,
-                height,
-                id: self.next_id.get(),
-            };
-            entry.planes = None;
-        }
-
-        let converter = self.yuv.get_or_insert_with(|| YuvConverter::new(device));
-        let planes_match = entry
-            .planes
-            .as_ref()
-            .is_some_and(|planes| planes.y.width() == width && planes.y.height() == height);
-        if !planes_match {
+        let ready = self.entries.get(asset).is_some_and(|entry| {
+            entry.handle.width == width
+                && entry.handle.height == height
+                && entry
+                    .planes
+                    .as_ref()
+                    .is_some_and(|planes| planes.y.width() == width && planes.y.height() == height)
+        });
+        if !ready {
             let y_tex = create_plane_texture(device, width, height, wgpu::TextureFormat::R8Unorm);
             let uv_tex =
                 create_plane_texture(device, uv_width, uv_height, wgpu::TextureFormat::Rg8Unorm);
-            let bind_group = converter.create_bind_group(device, &y_tex, &uv_tex);
-            entry.planes = Some(YuvPlanes {
+            let planes = YuvPlanes {
+                y_view: y_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+                uv_view: uv_tex.create_view(&wgpu::TextureViewDescriptor::default()),
                 y: y_tex,
                 uv: uv_tex,
-                bind_group,
-            });
+            };
+            let handle = TextureHandle {
+                view: planes.y_view.clone(),
+                width,
+                height,
+                id,
+                nv12: Some(Nv12Planes {
+                    y: planes.y_view.clone(),
+                    uv: planes.uv_view.clone(),
+                }),
+            };
+            self.entries.insert(
+                asset.clone(),
+                Entry {
+                    handle,
+                    identity: 0,
+                    texture: None,
+                    planes: Some(planes),
+                },
+            );
         }
 
-        let planes = entry.planes.as_ref()?;
-        let id = self.next_id.get();
-        self.next_id.set(id.wrapping_add(1));
-        upload_plane(queue, &planes.y, y, width, height, 1);
-        upload_plane(queue, &planes.uv, uv, uv_width, uv_height, 2);
-        converter.convert_with_bind_group(device, queue, &planes.bind_group, &entry.handle.view);
+        let entry = self.entries.get_mut(asset)?;
+        if let Some(planes) = entry.planes.as_ref() {
+            upload_plane(queue, &planes.y, y, width, height, 1);
+            upload_plane(queue, &planes.uv, uv, uv_width, uv_height, 2);
+        }
         entry.identity = identity;
         entry.handle.id = id;
         Some(entry.handle.clone())
@@ -599,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn nv12_planes_convert_on_the_gpu() {
+    fn nv12_planes_are_exposed_for_direct_sampling() {
         struct Planes;
         impl FrameSource for Planes {
             fn frame<'a>(&'a self, _asset: &AssetId, _time: f64) -> Option<FrameRef<'a>> {
@@ -619,7 +621,10 @@ mod tests {
             )
             .expect("the GPU converter produced a texture");
         assert_eq!((handle.width, handle.height), (2, 2));
-        assert!(cache.yuv.is_some(), "the NV12 GPU pass is built lazily");
+        assert!(
+            handle.nv12.is_some(),
+            "NV12 frames expose planes for direct shader sampling"
+        );
     }
 
     #[test]

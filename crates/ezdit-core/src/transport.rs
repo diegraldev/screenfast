@@ -104,6 +104,20 @@ impl Transport {
         self.emit();
     }
 
+    /// Moves the playhead silently, clamped to the transport duration.
+    ///
+    /// Unlike [`Transport::seek`] this never emits to listeners (which allocate), so the audio
+    /// worker and UI poll can follow the audio clock every frame without allocation or spurious
+    /// listener churn. Listeners that need the position read [`Transport::time`] directly.
+    pub fn set_time(&self, time: f64) {
+        let time = if time.is_finite() {
+            time.clamp(0.0, self.duration())
+        } else {
+            0.0
+        };
+        self.0.time_bits.store(time.to_bits(), Ordering::Release);
+    }
+
     /// Replaces the duration and clamps the playhead.
     pub fn set_duration(&self, duration: f64) {
         let duration = if duration.is_finite() {
@@ -238,6 +252,22 @@ impl Transport {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn set_time_moves_silently_without_emitting() {
+        use std::sync::atomic::AtomicUsize;
+        let transport = Transport::new(4.0);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&ticks);
+        let _subscription = transport.subscribe(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        transport.set_time(1.25);
+        assert_eq!(transport.time(), 1.25);
+        transport.set_time(99.0);
+        assert_eq!(transport.time(), 4.0, "set_time clamps to the duration");
+        assert_eq!(ticks.load(Ordering::Relaxed), 0, "set_time never emits");
+    }
 
     #[test]
     fn seek_clamps_to_duration() {

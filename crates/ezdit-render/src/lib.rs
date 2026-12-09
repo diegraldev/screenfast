@@ -49,7 +49,7 @@ pub use caption_pass::CaptionTheme;
 pub use compositor::{Compositor, RENDER_SCALES, next_render_scale};
 pub use device::GpuContext;
 pub use targets::{OffscreenTarget, TargetReader};
-pub use texture::{MatteHandle, TextureHandle};
+pub use texture::{MatteHandle, Nv12Planes, TextureHandle};
 
 /// Renderer errors.
 #[derive(Debug, Error)]

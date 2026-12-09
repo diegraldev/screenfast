@@ -55,6 +55,8 @@ struct BackgroundUniform {
     to: [f32; 4],
     params: [f32; 4],
     uv_rect: [f32; 4],
+    /// x = 1 when the media texture is NV12 and must be converted in-shader.
+    yuv: [f32; 4],
 }
 
 /// The background pipeline and its cached bind groups.
@@ -76,7 +78,13 @@ impl BackgroundPass {
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ezdit-background-layout"),
-            entries: &[uniform_entry(0), sampler_entry(1), texture_entry(2)],
+            entries: &[
+                uniform_entry(0),
+                sampler_entry(1),
+                texture_entry(2),
+                texture_entry(3),
+                texture_entry(4),
+            ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ezdit-background-pipeline-layout"),
@@ -118,6 +126,7 @@ impl BackgroundPass {
                 to: [0.0; 4],
                 params: [0.0; 4],
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
+                yuv: [0.0; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -210,10 +219,27 @@ impl BackgroundPass {
                 if background.radial { 1.0 } else { 0.0 },
             ],
             uv_rect: [uv.x as f32, uv.y as f32, uv.width as f32, uv.height as f32],
+            yuv: [
+                if media.is_some_and(|entry| entry.nv12.is_some()) {
+                    1.0
+                } else {
+                    0.0
+                },
+                0.0,
+                0.0,
+                0.0,
+            ],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
 
-        let view = media.map_or(&self.blank, |entry| &entry.view);
+        let (view, y_view, uv_view) = match media.and_then(|entry| entry.nv12.as_ref()) {
+            Some(planes) => (&self.blank, &planes.y, &planes.uv),
+            None => (
+                media.map_or(&self.blank, |entry| &entry.view),
+                &self.blank,
+                &self.blank,
+            ),
+        };
         let key = media.map_or(0, |entry| entry.id);
         let rebuild = self
             .cached
@@ -235,6 +261,14 @@ impl BackgroundPass {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(y_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(uv_view),
                     },
                 ],
             });
