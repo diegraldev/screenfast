@@ -7,8 +7,10 @@
 //!
 //! Not every compositor emits the metadata it advertises: niri is one that asks for
 //! [`CursorMetadataMode::Metadata`] and then sends buffers without the meta. In that case
-//! [`CursorTelemetry::needs_vision_fallback`] reports `true` and the editor reconstructs the
-//! pointer from pixels (cursor vision) rather than inventing a position.
+//! [`CursorTelemetry::needs_vision_fallback`] reports `true`, the capture thread runs the
+//! cursor-vision detector on the captured pixels itself (see `pipewire_capture`), and the
+//! resulting [`CursorTelemetry::vision_samples`] re-anchor the relative evdev track exactly
+//! like SPA samples do. Vision hand-off stops as soon as real SPA samples arrive.
 
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -63,7 +65,9 @@ pub struct CursorSample {
 struct CursorState {
     mode: CursorMetadataMode,
     samples: Vec<CursorSample>,
+    vision: Vec<CursorSample>,
     last: Option<(f64, f64, bool)>,
+    last_vision: Option<(f64, f64)>,
 }
 
 /// A cloneable handle to the cursor samples collected during a take.
@@ -82,12 +86,14 @@ impl CursorTelemetry {
         Self::default()
     }
 
-    /// Clears samples, the dedupe key and the mode so the next take starts empty.
+    /// Clears samples, the dedupe keys and the mode so the next take starts empty.
     pub(crate) fn reset(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.mode = CursorMetadataMode::Unknown;
             state.samples.clear();
+            state.vision.clear();
             state.last = None;
+            state.last_vision = None;
         }
     }
 
@@ -95,7 +101,9 @@ impl CursorTelemetry {
     pub(crate) fn begin_take(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.samples.clear();
+            state.vision.clear();
             state.last = None;
+            state.last_vision = None;
         }
     }
 
@@ -116,6 +124,37 @@ impl CursorTelemetry {
             state.last = Some(key);
             state.samples.push(sample);
         }
+    }
+
+    /// Appends one cursor-vision detection, skipping repeats of the previous position.
+    pub(crate) fn push_vision(&self, sample: CursorSample) {
+        if let Ok(mut state) = self.state.lock() {
+            let key = (sample.x, sample.y);
+            if state.last_vision == Some(key) {
+                return;
+            }
+            state.last_vision = Some(key);
+            state.vision.push(sample);
+        }
+    }
+
+    /// Copies the cursor-vision detections collected so far without clearing them.
+    #[must_use]
+    pub fn vision_samples(&self) -> Vec<CursorSample> {
+        self.state
+            .lock()
+            .map_or_else(|_| Vec::new(), |state| state.vision.clone())
+    }
+
+    /// Returns `true` once at least one SPA metadata sample has arrived.
+    ///
+    /// The vision hand-off in the capture thread keys off this: vision runs only while the
+    /// compositor has sent no metadata at all.
+    #[must_use]
+    pub fn has_samples(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| !state.samples.is_empty())
     }
 
     /// Returns the negotiated cursor mode.
@@ -229,6 +268,25 @@ mod tests {
         assert!(telemetry.needs_vision_fallback());
         telemetry.push(sample(0.1, 0.5, 0.5, true));
         assert!(!telemetry.needs_vision_fallback());
+    }
+
+    #[test]
+    fn vision_samples_are_stored_separately_and_deduped() {
+        let telemetry = CursorTelemetry::new();
+        telemetry.set_mode(CursorMetadataMode::Metadata);
+        assert!(!telemetry.has_samples());
+        telemetry.push_vision(sample(0.1, 0.25, 0.5, true));
+        telemetry.push_vision(sample(0.2, 0.25, 0.5, true));
+        telemetry.push_vision(sample(0.3, 0.75, 0.5, true));
+        assert_eq!(telemetry.vision_samples().len(), 2);
+        assert!(telemetry.samples().is_empty());
+        assert!(!telemetry.has_samples());
+        // A fresh take clears vision detections but keeps the negotiated mode.
+        telemetry.begin_take();
+        assert!(telemetry.vision_samples().is_empty());
+        assert_eq!(telemetry.mode(), CursorMetadataMode::Metadata);
+        telemetry.push(sample(0.1, 0.5, 0.5, true));
+        assert!(telemetry.has_samples());
     }
 
     #[test]

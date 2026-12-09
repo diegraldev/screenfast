@@ -78,6 +78,9 @@ windows = { workspace = true, features = [
 # system PipeWire headers. Licences: ashpd/pipewire/tokio MIT, libc MIT OR Apache-2.0.
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { workspace = true, features = ["screencast"] }
+# Cursor-vision fallback for compositors that advertise SPA_META_Cursor but never send it
+# (niri): the detector runs on the capture thread's frames. Pure logic, core-only deps.
+ezdit-telemetry.workspace = true
 libc = "0.2.191"
 pipewire.workspace = true
 tokio = { version = "1.49.0", features = ["rt-multi-thread", "time"] }

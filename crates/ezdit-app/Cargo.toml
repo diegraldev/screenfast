@@ -30,6 +30,7 @@ ezdit-model.workspace = true
 ezdit-render.workspace = true
 ezdit-scene.workspace = true
 ezdit-storage.workspace = true
+ezdit-telemetry.workspace = true
 ezdit-capture.workspace = true
 ezdit-export.workspace = true
 ezdit-input.workspace = true

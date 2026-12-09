@@ -232,7 +232,12 @@ pub fn pip_rects_from_samples(rects: &[HudRect]) -> Vec<PipRectSample> {
 struct InputCollector {
     width: f64,
     height: f64,
+    /// Backend timestamp of the first accepted event; every event is measured from it.
     baseline: Option<f64>,
+    /// Seconds spent paused before the current event. Backend timestamps keep running while
+    /// collection is paused, but the recorded video timeline excludes paused spans, so they are
+    /// subtracted here to keep input and frames on the same clock.
+    paused_total: f64,
     last: (f64, f64),
     events: Vec<TelemetryEvent>,
 }
@@ -243,21 +248,20 @@ impl InputCollector {
             width: f64::from(width.max(1)),
             height: f64::from(height.max(1)),
             baseline: None,
+            paused_total: 0.0,
             last: (0.5, 0.5),
             events: Vec::new(),
         }
     }
 
     fn rebase(&mut self, t: f64) -> f64 {
-        match self.baseline {
-            // A backend on an unrelated monotonic origin is detected and rebased at its first
-            // event instead of producing a take-long offset.
-            Some(baseline) if (t - baseline).abs() <= 86_400.0 => (t - baseline).max(0.0),
-            _ => {
-                self.baseline = Some(t);
-                0.0
-            }
-        }
+        // Backend events are stamped in seconds since the backend started (its own
+        // `Instant` origin), never in recording-clock units, so the only sound epoch is the
+        // first event itself. Seeding the baseline from the recording clock instead shifts the
+        // whole take by however long the picker and countdown took, clamping early events to
+        // `t = 0`.
+        let baseline = *self.baseline.get_or_insert(t);
+        (t - baseline - self.paused_total).max(0.0)
     }
 
     fn push(&mut self, event: InputEvent) {
@@ -338,6 +342,8 @@ pub struct InputTelemetryProvider {
     width: u32,
     height: u32,
     started: bool,
+    /// Recording-clock reading when collection was paused, for pause-span accounting.
+    paused_at: Option<f64>,
 }
 
 impl InputTelemetryProvider {
@@ -352,6 +358,7 @@ impl InputTelemetryProvider {
             width: 1,
             height: 1,
             started: false,
+            paused_at: None,
         }
     }
 
@@ -373,8 +380,11 @@ impl TelemetryProvider for InputTelemetryProvider {
             message: "the input recorder could not be prepared. Restart ezdit and try again."
                 .to_owned(),
         })?;
+        // No baseline seed: the collector rebases at the backend's first event (see
+        // `InputCollector::rebase`). The recording clock only measures pause spans, whose
+        // *differences* are unit-compatible with backend timestamps.
         *collector = InputCollector::new(context.width, context.height);
-        collector.baseline = Some(self.clock.now());
+        self.paused_at = None;
         drop(collector);
 
         self.active.store(true, Ordering::SeqCst);
@@ -401,7 +411,16 @@ impl TelemetryProvider for InputTelemetryProvider {
     }
 
     fn set_active(&mut self, active: bool) {
-        self.active.store(active, Ordering::SeqCst);
+        let was_active = self.active.swap(active, Ordering::SeqCst);
+        if was_active && !active {
+            self.paused_at = Some(self.clock.now());
+        } else if active
+            && !was_active
+            && let Some(paused_at) = self.paused_at.take()
+            && let Ok(mut collector) = self.collector.lock()
+        {
+            collector.paused_total += (self.clock.now() - paused_at).max(0.0);
+        }
     }
 
     fn stop(&mut self) -> Result<Option<TelemetryTrack>, CaptureError> {
@@ -733,8 +752,13 @@ mod tests {
         assert_eq!(track.source, TelemetrySource::Companion);
         assert_eq!(track.events.len(), 4);
         let times: Vec<f64> = track.events.iter().map(TelemetryEvent::time).collect();
-        for (actual, expected) in times.iter().zip([0.5, 0.6, 0.7, 1.0]) {
-            assert!((actual - expected).abs() < 1e-9);
+        // Backend timestamps are relative to the backend's own start, so the take starts at the
+        // first event (0.0), not at the recording-clock reading when the provider started.
+        for (actual, expected) in times.iter().zip([0.0, 0.1, 0.2, 0.5]) {
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "time {actual} != {expected}"
+            );
         }
         let first = track.events.first().expect("first event");
         assert!(matches!(first, TelemetryEvent::Move { .. }));
@@ -749,6 +773,152 @@ mod tests {
             assert!((y - 1.0).abs() < 1e-9);
         }
         assert!(backend.lock().expect("backend lock").stopped);
+    }
+
+    /// A backend sink shared with the test: emits whatever the test pushes, stamps included.
+    /// `stopped` records that the provider stopped the backend.
+    struct TestBackend {
+        sink: Option<InputSink>,
+        stopped: bool,
+    }
+
+    impl InputBackend for TestBackend {
+        fn start_at(
+            &mut self,
+            _origin: std::time::Instant,
+            sink: InputSink,
+        ) -> Result<(), InputError> {
+            self.sink = Some(sink);
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), InputError> {
+            self.stopped = true;
+            self.sink = None;
+            Ok(())
+        }
+        fn permissions(&self) -> Vec<(PermissionKind, PermissionStatus)> {
+            Vec::new()
+        }
+        fn origin(&self) -> Option<std::time::Instant> {
+            None
+        }
+    }
+
+    fn started_provider(
+        clock: Arc<dyn Clock>,
+    ) -> (InputTelemetryProvider, Arc<Mutex<TestBackend>>) {
+        let backend = Arc::new(Mutex::new(TestBackend {
+            sink: None,
+            stopped: false,
+        }));
+        struct Shared(Arc<Mutex<TestBackend>>);
+        impl InputBackend for Shared {
+            fn start_at(
+                &mut self,
+                origin: std::time::Instant,
+                sink: InputSink,
+            ) -> Result<(), InputError> {
+                self.0.lock().expect("backend lock").start_at(origin, sink)
+            }
+            fn stop(&mut self) -> Result<(), InputError> {
+                self.0.lock().expect("backend lock").stop()
+            }
+            fn permissions(&self) -> Vec<(PermissionKind, PermissionStatus)> {
+                Vec::new()
+            }
+            fn origin(&self) -> Option<std::time::Instant> {
+                None
+            }
+        }
+        let mut provider =
+            InputTelemetryProvider::new(Box::new(Shared(Arc::clone(&backend))), clock);
+        provider
+            .start(&TelemetryProviderContext {
+                surface: CaptureSurface::Monitor,
+                started_at: 0,
+                width: 1920,
+                height: 1080,
+            })
+            .expect("provider starts");
+        (provider, backend)
+    }
+
+    fn emit(backend: &Arc<Mutex<TestBackend>>, event: InputEvent) {
+        let mut guard = backend.lock().expect("backend lock");
+        if let Some(sink) = guard.sink.as_mut() {
+            sink(event);
+        }
+    }
+
+    #[test]
+    fn provider_rebases_at_first_backend_event_not_the_recording_clock() {
+        // The recording clock reads an hour into its life (picker + countdown already spent)
+        // while the backend stamps events from its own start. Seeding the baseline from the
+        // recording clock used to shift every event by that hour — clamped to t=0 for any take
+        // shorter than the shift, so the cursor teleported at the origin and stayed frozen.
+        let clock = Arc::new(ManualClock::new(3600.0));
+        let (mut provider, backend) = started_provider(clock as Arc<dyn Clock>);
+        emit(
+            &backend,
+            InputEvent::MoveAbs {
+                t: 0.25,
+                x: 960.0,
+                y: 540.0,
+            },
+        );
+        emit(
+            &backend,
+            InputEvent::MoveRel {
+                t: 1.25,
+                dx: 192.0,
+                dy: 0.0,
+            },
+        );
+        let track = provider.stop().expect("stop").expect("track");
+        let times: Vec<f64> = track.events.iter().map(TelemetryEvent::time).collect();
+        assert_eq!(times.len(), 2);
+        assert!((times[0] - 0.0).abs() < 1e-9, "first event at {}", times[0]);
+        assert!(
+            (times[1] - 1.0).abs() < 1e-9,
+            "second event at {}",
+            times[1]
+        );
+        assert!(backend.lock().expect("backend lock").stopped);
+    }
+
+    #[test]
+    fn provider_excludes_paused_spans_from_event_times() {
+        let clock = Arc::new(ManualClock::new(100.0));
+        let (mut provider, backend) = started_provider(Arc::clone(&clock) as Arc<dyn Clock>);
+        emit(
+            &backend,
+            InputEvent::MoveAbs {
+                t: 0.0,
+                x: 0.0,
+                y: 0.0,
+            },
+        );
+        provider.set_active(false);
+        clock.advance(30.0);
+        provider.set_active(true);
+        emit(
+            &backend,
+            InputEvent::MoveAbs {
+                t: 31.0,
+                x: 192.0,
+                y: 0.0,
+            },
+        );
+        let track = provider.stop().expect("stop").expect("track");
+        let times: Vec<f64> = track.events.iter().map(TelemetryEvent::time).collect();
+        assert_eq!(times.len(), 2);
+        // 31 s of backend time minus the 30 s pause lands 1 s into the recorded timeline,
+        // matching the video, which also excludes the pause.
+        assert!(
+            (times[1] - 1.0).abs() < 1e-9,
+            "post-pause event at {}",
+            times[1]
+        );
     }
 
     #[test]

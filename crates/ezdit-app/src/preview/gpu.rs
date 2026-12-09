@@ -250,8 +250,54 @@ fn load_telemetry_near_media(media_path: &Path, asset_id: &AssetId) -> Option<Te
         {
             return Some(track);
         }
+        // Takes whose sidecar lives next to the media as `<session>-telemetry.json`
+        // (the capture session's own naming) never matched the canonical paths above.
+        for candidate in telemetry_sibling_candidates(media_path, asset_id) {
+            if candidate.is_file()
+                && let Ok(bytes) = std::fs::read(&candidate)
+                && let Ok(track) = parse_telemetry(&bytes)
+            {
+                return Some(track);
+            }
+        }
     }
     None
+}
+
+/// Sidecar filenames next to a media file, most specific first.
+///
+/// The screen asset of a take is `<session>-screen` while its telemetry file is
+/// `<session>-telemetry.json`, so the asset suffix is stripped before appending.
+fn telemetry_sibling_candidates(media_path: &Path, asset_id: &AssetId) -> Vec<PathBuf> {
+    let Some(media_dir) = media_path.parent() else {
+        return Vec::new();
+    };
+    let strip_kind = |name: &str| -> String {
+        for suffix in ["-screen", "-webcam"] {
+            if let Some(base) = name.strip_suffix(suffix) {
+                return base.to_owned();
+            }
+        }
+        name.to_owned()
+    };
+    let file_stem = media_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push = |base: String| {
+        if !base.is_empty() {
+            let path = media_dir.join(format!("{base}-telemetry.json"));
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    };
+    push(strip_kind(&file_stem));
+    push(strip_kind(asset_id.as_str()));
+    push(file_stem);
+    push(asset_id.as_str().to_owned());
+    candidates
 }
 
 /// Rune compositor that draws the editor preview with `ezdit-render`.
@@ -924,6 +970,41 @@ mod tests {
         blit.ensure_pipeline(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
         blit.ensure_pipeline(&gpu.device, wgpu::TextureFormat::Rgba16Float);
         assert_eq!(blit.pipelines.len(), 2);
+    }
+
+    #[test]
+    fn telemetry_sibling_candidates_find_the_take_sidecar() {
+        // A real take: media `rec-1-screen.mp4`, asset `rec-1-screen`, sidecar written by the
+        // capture session as `rec-1-telemetry.json` in the same folder.
+        let media = Path::new("/tmp/Project.ezdit/media/rec-1-screen.mp4");
+        let candidates = telemetry_sibling_candidates(media, &AssetId::from("rec-1-screen"));
+        assert_eq!(
+            candidates.first(),
+            Some(&PathBuf::from(
+                "/tmp/Project.ezdit/media/rec-1-telemetry.json"
+            ))
+        );
+
+        // And a take-level load actually finds it via the sibling candidates.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let media_dir = dir.path().join("media");
+        std::fs::create_dir_all(&media_dir).expect("media dir");
+        let media_file = media_dir.join("rec-9-screen.mp4");
+        std::fs::write(&media_file, b"").expect("placeholder media");
+        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 640, 360);
+        track.events.push(ezdit_core::TelemetryEvent::Move {
+            t: 0.0,
+            x: 0.25,
+            y: 0.5,
+        });
+        std::fs::write(
+            media_dir.join("rec-9-telemetry.json"),
+            serde_json::to_vec(&track).expect("track json"),
+        )
+        .expect("sidecar");
+        let loaded = load_telemetry_near_media(&media_file, &AssetId::from("rec-9-screen"))
+            .expect("sidecar telemetry loads");
+        assert_eq!(loaded.events.len(), 1);
     }
 
     #[test]

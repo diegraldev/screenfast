@@ -82,8 +82,8 @@ impl LinuxCaptureBackend {
     /// Returns the cursor samples collected by the screen stream.
     ///
     /// Keep a handle before boxing the backend: the session owns the trait object and the recorder
-    /// UI reads the samples after `stop` to build input telemetry. When
-    /// [`CursorTelemetry::needs_vision_fallback`] is `true`, run cursor vision on the pixels.
+    /// worker reads the samples after `stop` to re-anchor the input telemetry. Cursor vision
+    /// already ran on the capture thread if no SPA samples ever arrived.
     #[must_use]
     pub fn cursor_telemetry(&self) -> CursorTelemetry {
         self.cursor.clone()

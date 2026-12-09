@@ -21,8 +21,8 @@ pub use cursor_vision::{
     detect_cursor, to_gray,
 };
 pub use fuse::{
-    CompanionEvent, FusionOptions, FusionResult, FusionStats, VisionSample, absolute_point,
-    fuse_track,
+    AbsoluteSample, CompanionEvent, FusionOptions, FusionResult, FusionStats, VisionSample,
+    absolute_point, fuse_track, reanchor_track,
 };
 pub use screen_map::{
     CENTER, CapturedSurface, CompanionDisplay, MonitorGeometry, NormalizedPoint, normalize_point,

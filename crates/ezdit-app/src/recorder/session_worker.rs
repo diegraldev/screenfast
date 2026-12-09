@@ -62,6 +62,13 @@ pub enum RecorderEvent {
 }
 
 /// Sends one event and wakes the editor so `poll` drains it promptly.
+/// Handle to the Linux backend's cursor telemetry (SPA metadata + vision detections), kept
+/// across a take so absolute cursor samples can re-anchor the relative evdev track at stop.
+#[cfg(target_os = "linux")]
+type CursorHandle = Option<ezdit_capture::CursorTelemetry>;
+#[cfg(not(target_os = "linux"))]
+type CursorHandle = Option<()>;
+
 fn send(events: &Sender<RecorderEvent>, wake: Option<&Waker>, event: RecorderEvent) {
     let _ = events.send(event);
     if let Some(wake) = wake {
@@ -76,6 +83,8 @@ pub fn run(
     wake: Option<Waker>,
 ) {
     let mut session: Option<RecordingSession> = None;
+    let mut cursor_handle: CursorHandle = None;
+    let mut current_media_dir: Option<PathBuf> = None;
     let mut hud_mask_enabled = false;
     let mut last_key = String::new();
 
@@ -151,8 +160,10 @@ pub fn run(
                 last_key.clear();
                 let next_hud_mask = options.floating_panel == Some(true)
                     && options.hud_capture_excluded == Some(false);
+                current_media_dir = Some(media_dir.clone());
                 match start_session(*options, media_dir, events.clone(), wake.clone()) {
-                    Ok(mut fresh) => {
+                    Ok((mut fresh, handle)) => {
+                        cursor_handle = handle;
                         hud_mask_enabled = next_hud_mask;
                         record_hud_if_needed(&mut fresh, hud_mask_enabled);
                         emit(&fresh, &mut last_key, &events, wake.as_ref());
@@ -179,7 +190,21 @@ pub fn run(
             Ok(RecorderCommand::Stop) => {
                 if let Some(mut active) = session.take() {
                     match active.stop() {
-                        Ok(Some(result)) => {
+                        Ok(Some(mut result)) => {
+                            // The session already wrote its telemetry sidecars from the raw
+                            // track. Re-anchor onto absolute cursor measurements (PipeWire
+                            // SPA_META_Cursor, or cursor vision where the compositor sends no
+                            // metadata) and rewrite the sidecars so preview/export load the
+                            // corrected track, not the dead-reckoned one.
+                            #[cfg(target_os = "linux")]
+                            if let Some(cursor) = cursor_handle.take() {
+                                apply_cursor_samples(&mut result.telemetry, &cursor);
+                                if let Some(media_dir) = current_media_dir.as_ref() {
+                                    rewrite_telemetry_sidecars(media_dir, &result);
+                                }
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            let _ = &cursor_handle;
                             send(
                                 &events,
                                 wake.as_ref(),
@@ -205,6 +230,8 @@ pub fn run(
                     }
                     last_key.clear();
                     hud_mask_enabled = false;
+                    cursor_handle = None;
+                    current_media_dir = None;
                 }
             }
             Ok(RecorderCommand::Cancel) => {
@@ -212,6 +239,8 @@ pub fn run(
                     let _ = active.cancel();
                     last_key.clear();
                     hud_mask_enabled = false;
+                    cursor_handle = None;
+                    current_media_dir = None;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -261,7 +290,7 @@ fn start_session(
     media_dir: PathBuf,
     events: Sender<RecorderEvent>,
     wake: Option<Waker>,
-) -> Result<RecordingSession, CaptureError> {
+) -> Result<(RecordingSession, CursorHandle), CaptureError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
     let mut config = SessionConfig::new(media_dir)
         .with_encoder(Arc::new(FfmpegEncoderFactory))
@@ -277,7 +306,7 @@ fn start_session(
             clock.clone(),
         )));
     }
-    let backend = platform_backend_for(
+    let (backend, cursor_handle) = platform_backend_for(
         Arc::clone(&clock),
         options.cam_device_id.clone(),
         options.system_audio_device_id.clone(),
@@ -301,7 +330,7 @@ fn start_session(
     let started = session.start(&options);
     listening.store(false, std::sync::atomic::Ordering::Relaxed);
     started?;
-    Ok(session)
+    Ok((session, cursor_handle))
 }
 
 /// The platform capture backend, wired to the session's clock and device choices.
@@ -313,19 +342,166 @@ fn platform_backend_for(
     clock: Arc<dyn Clock>,
     camera: Option<String>,
     system_audio: Option<String>,
-) -> Box<dyn CaptureBackend> {
+) -> (Box<dyn CaptureBackend>, CursorHandle) {
     #[cfg(target_os = "linux")]
     {
-        Box::new(
-            ezdit_capture::LinuxCaptureBackend::with_clock(clock)
-                .with_webcam_device(camera)
-                .with_system_audio_device(system_audio),
-        )
+        let backend = ezdit_capture::LinuxCaptureBackend::with_clock(clock)
+            .with_webcam_device(camera)
+            .with_system_audio_device(system_audio);
+        // Keep a clone of the cursor-telemetry handle before boxing: the trait object hides
+        // `cursor_telemetry()`, and the samples must survive until the take stops.
+        let handle = Some(backend.cursor_telemetry());
+        (Box::new(backend), handle)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (clock, camera, system_audio);
-        platform_backend()
+        (platform_backend(), None)
+    }
+}
+
+/// Keeps only vision detections whose *movement* agrees with the evdev deltas in the track.
+///
+/// Vision runs only when the compositor sent no SPA metadata — which includes compositors
+/// that hide the cursor from the pixels entirely (niri in metadata mode). There the detector
+/// can only false-positive on static artwork, and a static false anchor while the user is
+/// clearly moving the mouse is exactly the signature filtered out here: a kept sample must
+/// move in the same direction as the dead-reckoned track (within a generous acceleration
+/// ratio), or both must be still. Returns at most the consistent prefix chain; the caller
+/// additionally requires a minimum count before applying anything.
+#[cfg(target_os = "linux")]
+fn consistent_vision_samples(
+    track: &ezdit_core::TelemetryTrack,
+    samples: &[ezdit_capture::CursorSample],
+) -> Vec<ezdit_telemetry::AbsoluteSample> {
+    use ezdit_core::TelemetryEvent;
+
+    let mut pointer: Vec<(f64, f64, f64)> = Vec::new();
+    for event in &track.events {
+        match event {
+            TelemetryEvent::Move { t, x, y }
+            | TelemetryEvent::Down { t, x, y, .. }
+            | TelemetryEvent::Up { t, x, y, .. }
+            | TelemetryEvent::Wheel { t, x, y, .. } => pointer.push((*t, *x, *y)),
+            TelemetryEvent::Key { .. } | TelemetryEvent::Cursor { .. } => {}
+        }
+    }
+    if pointer.is_empty() || samples.is_empty() {
+        return Vec::new();
+    }
+    pointer.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let dead_at = |t: f64| -> (f64, f64) {
+        match pointer.binary_search_by(|probe| probe.0.total_cmp(&t)) {
+            Ok(index) => (pointer[index].1, pointer[index].2),
+            Err(0) => (pointer[0].1, pointer[0].2),
+            Err(index) => (pointer[index - 1].1, pointer[index - 1].2),
+        }
+    };
+
+    let to_absolute = |sample: &ezdit_capture::CursorSample| ezdit_telemetry::AbsoluteSample {
+        t: sample.t,
+        x: sample.x,
+        y: sample.y,
+        confidence: 0.8,
+    };
+
+    let mut accepted: Vec<ezdit_telemetry::AbsoluteSample> = Vec::new();
+    for sample in samples {
+        let Some(last) = accepted.last() else {
+            accepted.push(to_absolute(sample));
+            continue;
+        };
+        let (dead_from_x, dead_from_y) = dead_at(last.t);
+        let (dead_to_x, dead_to_y) = dead_at(sample.t);
+        let dead_delta = (dead_to_x - dead_from_x, dead_to_y - dead_from_y);
+        let sample_delta = (sample.x - last.x, sample.y - last.y);
+        let dead_mag = dead_delta.0.hypot(dead_delta.1);
+        let sample_mag = sample_delta.0.hypot(sample_delta.1);
+        let agrees = if dead_mag < 0.01 {
+            sample_mag < 0.02
+        } else if sample_mag < 0.005 {
+            false
+        } else {
+            let dot = (dead_delta.0 * sample_delta.0 + dead_delta.1 * sample_delta.1)
+                / (dead_mag * sample_mag);
+            let ratio = sample_mag / dead_mag;
+            dot > 0.5 && (0.2..=5.0).contains(&ratio)
+        };
+        if agrees {
+            accepted.push(to_absolute(sample));
+        }
+    }
+    accepted
+}
+
+/// Re-anchors the finished track onto the absolute cursor measurements collected during the
+/// take: PipeWire `SPA_META_Cursor` samples when the compositor sent them, otherwise the
+/// cursor-vision detections recovered from the captured pixels.
+#[cfg(target_os = "linux")]
+fn apply_cursor_samples(
+    track: &mut ezdit_core::TelemetryTrack,
+    cursor: &ezdit_capture::CursorTelemetry,
+) {
+    let spa = cursor.samples();
+    if spa.is_empty() {
+        // Vision only: detections must first agree with the evdev movement (see
+        // `consistent_vision_samples`) and there must be enough of them to trust.
+        let absolute = consistent_vision_samples(track, &cursor.vision_samples());
+        if absolute.len() < 3 {
+            tracing::info!(
+                mode = ?cursor.mode(),
+                consistent = absolute.len(),
+                "no trusted absolute cursor measurements; keeping the relative track"
+            );
+            return;
+        }
+        tracing::info!(
+            mode = ?cursor.mode(),
+            samples = absolute.len(),
+            "re-anchoring telemetry onto cursor-vision measurements"
+        );
+        *track = ezdit_telemetry::reanchor_track(track, &absolute);
+        return;
+    }
+    let absolute: Vec<ezdit_telemetry::AbsoluteSample> = spa
+        .iter()
+        .map(|sample| ezdit_telemetry::AbsoluteSample {
+            t: sample.t,
+            x: sample.x,
+            y: sample.y,
+            // SPA samples with a valid cursor bitmap are exact; position-only samples (no new
+            // bitmap) still carry the compositor position but get less trust.
+            confidence: if sample.visible { 1.0 } else { 0.65 },
+        })
+        .collect();
+    tracing::info!(
+        mode = ?cursor.mode(),
+        samples = absolute.len(),
+        "re-anchoring telemetry onto SPA cursor metadata"
+    );
+    *track = ezdit_telemetry::reanchor_track(track, &absolute);
+}
+
+/// Rewrites the telemetry sidecars a finished take wrote, with the re-anchored track.
+///
+/// The capture session writes `<media>/<session>-telemetry.json` during `stop`, before this
+/// worker can merge absolute cursor samples; the preview loader reads that file (and the
+/// canonical `<bundle>/telemetry/<screen asset>.json`), so both are rewritten in place.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn rewrite_telemetry_sidecars(media_dir: &std::path::Path, result: &RecordingResult) {
+    let Ok(bytes) = serde_json::to_vec(&result.telemetry) else {
+        return;
+    };
+    if let Some(file_name) = result.telemetry_file.as_ref() {
+        let _ = std::fs::write(media_dir.join(file_name), &bytes);
+    }
+    if media_dir.file_name().is_some_and(|name| name == "media")
+        && let Some(bundle_root) = media_dir.parent()
+    {
+        let dir = bundle_root.join("telemetry");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::write(dir.join(format!("{}.json", result.screen.id)), &bytes);
+        }
     }
 }
 
@@ -372,5 +548,142 @@ impl CaptureBackend for UnsupportedBackend {
 
     fn stop(&mut self) -> Result<(), CaptureError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ezdit_capture::{AssetKind, CaptureSurface, PanelMode, RecordedAsset};
+    use ezdit_core::{TelemetryEvent, TelemetrySource, TelemetryTrack};
+
+    fn result() -> RecordingResult {
+        let mut telemetry = TelemetryTrack::new(TelemetrySource::Companion, 1920, 1080);
+        telemetry.events.push(TelemetryEvent::Move {
+            t: 0.0,
+            x: 0.25,
+            y: 0.75,
+        });
+        RecordingResult {
+            id: "rec-1".to_owned(),
+            started_at: 0,
+            duration: 2.0,
+            surface: CaptureSurface::Monitor,
+            panel_mode: PanelMode::None,
+            screen: RecordedAsset {
+                id: "rec-1-screen".to_owned(),
+                kind: AssetKind::Screen,
+                mime_type: "video/mp4".to_owned(),
+                file_name: "rec-1-screen.mp4".to_owned(),
+                bytes: 10,
+                duration: 2.0,
+                width: Some(1920),
+                height: Some(1080),
+            },
+            webcam: None,
+            mic: None,
+            system_audio: None,
+            telemetry,
+            telemetry_file: Some("rec-1-telemetry.json".to_owned()),
+            pip_rects: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cursor_sample(t: f64, x: f64, y: f64) -> ezdit_capture::CursorSample {
+        ezdit_capture::CursorSample {
+            t,
+            x,
+            y,
+            screen_x: x * 1920.0,
+            screen_y: y * 1080.0,
+            visible: true,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn static_vision_false_positives_are_rejected_while_the_mouse_moves() {
+        // The evdev track sweeps right; a detector locked onto static artwork reports a
+        // frozen position. Only the provisional first sample may pass.
+        let mut track = TelemetryTrack::new(TelemetrySource::Companion, 1920, 1080);
+        track.events = vec![
+            TelemetryEvent::Move {
+                t: 0.0,
+                x: 0.5,
+                y: 0.5,
+            },
+            TelemetryEvent::Move {
+                t: 1.0,
+                x: 0.7,
+                y: 0.5,
+            },
+            TelemetryEvent::Move {
+                t: 2.0,
+                x: 0.9,
+                y: 0.5,
+            },
+        ];
+        let samples = vec![
+            cursor_sample(0.0, 0.225, 0.778),
+            cursor_sample(1.0, 0.225, 0.778),
+            cursor_sample(2.0, 0.225, 0.778),
+        ];
+        let kept = consistent_vision_samples(&track, &samples);
+        assert_eq!(
+            kept.len(),
+            1,
+            "static detections while moving must not anchor"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vision_samples_moving_with_the_mouse_are_kept() {
+        let mut track = TelemetryTrack::new(TelemetrySource::Companion, 1920, 1080);
+        track.events = vec![
+            TelemetryEvent::Move {
+                t: 0.0,
+                x: 0.5,
+                y: 0.5,
+            },
+            TelemetryEvent::Move {
+                t: 1.0,
+                x: 0.6,
+                y: 0.5,
+            },
+            TelemetryEvent::Move {
+                t: 2.0,
+                x: 0.7,
+                y: 0.45,
+            },
+        ];
+        // Real cursor: offset by (-0.4, -0.3), accelerated ~2x on the first leg.
+        let samples = vec![
+            cursor_sample(0.0, 0.1, 0.2),
+            cursor_sample(1.0, 0.3, 0.2),
+            cursor_sample(2.0, 0.45, 0.17),
+        ];
+        let kept = consistent_vision_samples(&track, &samples);
+        assert_eq!(kept.len(), 3);
+        assert!((kept[1].x - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sidecar_rewrite_updates_media_and_canonical_telemetry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let media_dir = dir.path().join("media");
+        std::fs::create_dir_all(&media_dir).expect("media dir");
+        std::fs::write(media_dir.join("rec-1-telemetry.json"), b"stale").expect("stale sidecar");
+
+        rewrite_telemetry_sidecars(&media_dir, &result());
+
+        let media_bytes = std::fs::read(media_dir.join("rec-1-telemetry.json")).expect("media");
+        let canonical =
+            std::fs::read(dir.path().join("telemetry").join("rec-1-screen.json")).expect("canon");
+        assert_eq!(media_bytes, canonical);
+        let text = String::from_utf8(media_bytes).expect("utf8");
+        assert!(text.contains("\"x\":0.25"), "rewritten track: {text}");
     }
 }

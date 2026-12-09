@@ -255,6 +255,23 @@ pub struct RecordingSession {
 
 type SnapshotListener = Box<dyn FnMut(&RecordingSnapshot) + Send>;
 
+/// The canonical bundle sidecar for a take's telemetry: `<bundle>/telemetry/<assetId>.json`.
+///
+/// Only derivable when the media folder really is the bundle's `media/` directory (the layout
+/// `SessionConfig::media_dir` documents); ad-hoc folders (tests) return `None` rather than
+/// guessing a sibling layout.
+fn canonical_telemetry_path(media_dir: &std::path::Path, screen_asset_id: &str) -> Option<PathBuf> {
+    if media_dir.file_name()?.to_str()? != "media" {
+        return None;
+    }
+    Some(
+        media_dir
+            .parent()?
+            .join("telemetry")
+            .join(format!("{screen_asset_id}.json")),
+    )
+}
+
 impl RecordingSession {
     /// Creates an idle session around a platform backend.
     #[must_use]
@@ -538,7 +555,7 @@ impl RecordingSession {
             Vec::new()
         };
         let telemetry = self.finish_telemetry();
-        let telemetry_file = self.write_telemetry(&telemetry);
+        let telemetry_file = self.write_telemetry(&telemetry, &screen.id);
 
         let mut result = RecordingResult {
             id: self.session_id.clone(),
@@ -827,12 +844,33 @@ impl RecordingSession {
         telemetry.finish()
     }
 
-    fn write_telemetry(&self, track: &crate::TelemetryTrack) -> Option<String> {
+    fn write_telemetry(
+        &self,
+        track: &crate::TelemetryTrack,
+        screen_asset_id: &str,
+    ) -> Option<String> {
         let file_name = format!("{}-telemetry.json", self.session_id);
         let path = self.config.media_dir.join(&file_name);
         match serde_json::to_vec(track) {
-            Ok(bytes) => match std::fs::write(&path, bytes) {
-                Ok(()) => Some(file_name),
+            Ok(bytes) => match std::fs::write(&path, &bytes) {
+                Ok(()) => {
+                    // Also write the canonical bundle sidecar (`telemetry/<assetId>.json`)
+                    // that storage and the preview loader look for. The media-folder copy
+                    // above is kept for take-level consumers; without the canonical copy a
+                    // recorded cursor was invisible to preview and export after reload.
+                    if let Some(canonical) =
+                        canonical_telemetry_path(&self.config.media_dir, screen_asset_id)
+                    {
+                        if let Some(parent) = canonical.parent()
+                            && let Err(error) = std::fs::create_dir_all(parent)
+                        {
+                            tracing::warn!(%error, "could not create the telemetry directory");
+                        } else if let Err(error) = std::fs::write(&canonical, &bytes) {
+                            tracing::warn!(%error, "could not save the canonical telemetry sidecar");
+                        }
+                    }
+                    Some(file_name)
+                }
                 Err(error) => {
                     self.warn(format!(
                         "The telemetry file could not be saved: {error}. Input data stays with the take in memory."
@@ -1712,6 +1750,23 @@ mod tests {
         );
         assert!(env.dir.join("rec-test-telemetry.json").exists());
         let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn canonical_telemetry_path_requires_the_bundle_media_layout() {
+        let bundle = PathBuf::from("/tmp/Project.ezdit");
+        assert_eq!(
+            canonical_telemetry_path(&bundle.join("media"), "rec-1-screen"),
+            Some(bundle.join("telemetry").join("rec-1-screen.json"))
+        );
+        assert_eq!(
+            canonical_telemetry_path(&bundle.join("elsewhere"), "rec-1-screen"),
+            None
+        );
+        assert_eq!(
+            canonical_telemetry_path(PathBuf::from("media").as_path(), "x"),
+            Some(PathBuf::from("telemetry").join("x.json"))
+        );
     }
 
     #[test]

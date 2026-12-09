@@ -9,8 +9,8 @@
 //!   with a log rather than turned into garbage).
 //! - **Cursor telemetry** — `SPA_META_Cursor` samples are normalized to the captured surface and
 //!   kept in a [`CursorTelemetry`] handle. Compositors that advertise metadata but never send it
-//!   (niri today) are reported through [`CursorTelemetry::needs_vision_fallback`] so the editor
-//!   falls back to cursor vision.
+//!   (niri today) are reported through [`CursorTelemetry::needs_vision_fallback`]; while no SPA
+//!   sample arrives the capture thread runs cursor vision on the frames into the same handle.
 //! - **System audio** — the default sink's monitor read directly through `parec`/`pw-record`,
 //!   which follow PipeWire and PulseAudio's `@DEFAULT_MONITOR@` on every sink (Bluetooth, HDMI,
 //!   USB). cpal remains a last-resort loopback fallback.

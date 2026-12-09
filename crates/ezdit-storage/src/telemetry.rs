@@ -43,12 +43,30 @@ pub fn parse_telemetry(bytes: &[u8]) -> Result<TelemetryTrack, StorageError> {
     Ok(track)
 }
 
+/// The take-level sidecar the recorder writes next to the media:
+/// `media/<session>-telemetry.json` for the screen asset `<session>-screen`.
+///
+/// Recordings made before the canonical `telemetry/<assetId>.json` copy existed only have this
+/// file; loaders accept it so those takes keep their cursor, clicks and keystrokes.
+fn media_telemetry_path(paths: &BundlePaths, asset: &AssetId) -> PathBuf {
+    let id = asset.as_str();
+    let base = id.strip_suffix("-screen").unwrap_or(id);
+    paths.media_dir().join(format!("{base}-telemetry.json"))
+}
+
 /// Loads the telemetry track for an asset.
 pub fn load_telemetry(
     paths: &BundlePaths,
     asset: &AssetId,
 ) -> Result<TelemetryTrack, StorageError> {
     let path = telemetry_path(paths, asset);
+    if !path.is_file() {
+        let fallback = media_telemetry_path(paths, asset);
+        if fallback.is_file() {
+            let bytes = read_file(&fallback)?;
+            return parse_telemetry(&bytes);
+        }
+    }
     let bytes = read_file(&path)?;
     parse_telemetry(&bytes)
 }
@@ -84,18 +102,14 @@ pub fn telemetry_for_clip(
         return None;
     }
     let asset = clip.media_id.as_ref()?;
-    let path = telemetry_path(paths, asset);
-    if !path.is_file() {
-        return None;
-    }
-    let bytes = read_file(&path).ok()?;
-    parse_telemetry(&bytes).ok()
+    load_telemetry(paths, asset).ok()
 }
 
 /// Returns `true` when a telemetry sidecar exists on disk for an asset.
 #[must_use]
 pub fn has_telemetry(paths: &BundlePaths, asset: &AssetId) -> bool {
     Path::new(&telemetry_path(paths, asset)).is_file()
+        || media_telemetry_path(paths, asset).is_file()
 }
 
 #[cfg(test)]
@@ -140,6 +154,21 @@ mod tests {
         assert_eq!(loaded.width, 1920);
         assert_eq!(loaded.events.len(), 2);
         assert!(loaded.events[0].time() <= loaded.events[1].time());
+        assert!(has_telemetry(&paths, &asset));
+    }
+
+    #[test]
+    fn media_folder_sidecar_is_found_for_screen_assets() {
+        // Takes recorded before the canonical sidecar existed only wrote
+        // `media/<session>-telemetry.json`; the loader must still find the cursor track.
+        let (_dir, paths) = fixture();
+        let asset = AssetId::from("rec-42-screen");
+        let bytes = serde_json::to_vec(&track()).expect("json");
+        std::fs::write(paths.media_dir().join("rec-42-telemetry.json"), bytes)
+            .expect("write media sidecar");
+
+        let loaded = load_telemetry(&paths, &asset).expect("media sidecar loads");
+        assert_eq!(loaded.events.len(), 2);
         assert!(has_telemetry(&paths, &asset));
     }
 

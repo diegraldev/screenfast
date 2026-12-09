@@ -8,6 +8,12 @@
 //!
 //! Cursor metadata (`SPA_META_Cursor`) is read on the same pass and pushed into
 //! [`CursorTelemetry`]. Presses never come from here: the portal describes position only.
+//!
+//! Compositors that negotiate metadata mode but never send the meta (niri) leave the cursor
+//! burned into the pixels, so converted frames are also handed to a cursor-vision thread
+//! (latest-frame mailbox, ~10 Hz) whose detections land in the same telemetry handle. Hand-off
+//! stops permanently once a real SPA sample arrives, so compositors that do emit metadata pay
+//! nothing beyond one emptiness check per frame.
 
 use crate::platform::linux::cursor::{CursorSample, CursorTelemetry, normalize};
 use crate::platform::linux::dmabuf::DmaBufMap;
@@ -17,7 +23,7 @@ use crate::{AssetKind, CaptureError, CapturedFrame, Clock, FrameSink};
 use pipewire as pw;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -28,6 +34,77 @@ use tracing::{debug, info, warn};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(210);
 /// How often the main loop checks for a stop request.
 const STOP_POLL: Duration = Duration::from_millis(100);
+/// Seconds between frames handed to the cursor-vision thread.
+const VISION_INTERVAL: f64 = 0.1;
+
+/// One message to the cursor-vision thread.
+enum VisionMsg {
+    /// A converted RGBA screen frame and its take-relative timestamp.
+    Frame {
+        /// Take epoch the frame belongs to; frames from before the last reset are dropped.
+        epoch: u64,
+        /// Seconds since the first recorded frame (the SPA sample clock).
+        t: f64,
+        /// Tightly packed RGBA pixels.
+        rgba: Vec<u8>,
+        /// Frame width in pixels.
+        width: u32,
+        /// Frame height in pixels.
+        height: u32,
+    },
+    /// The take restarted: forget the previous frame and last detection.
+    Reset {
+        /// The new take epoch.
+        epoch: u64,
+    },
+}
+
+/// Runs the cursor-vision detector until the hand-off sender drops.
+fn vision_loop(receiver: Receiver<VisionMsg>, cursor: CursorTelemetry) {
+    // A strict floor: with the cursor hidden from the pixels (metadata mode on a compositor
+    // that never sends the meta, e.g. niri) the detector otherwise happily locks onto
+    // arrow-like artwork at ~0.65 confidence and would poison the track with static false
+    // anchors. A real embedded cursor (white fill, dark outline) matches far above this.
+    let mut detector = ezdit_telemetry::CursorDetector::new(ezdit_telemetry::CursorVisionOptions {
+        min_confidence: 0.8,
+        ..ezdit_telemetry::CursorVisionOptions::default()
+    });
+    let mut epoch = 0_u64;
+    while let Ok(message) = receiver.recv() {
+        match message {
+            VisionMsg::Reset { epoch: new_epoch } => {
+                epoch = new_epoch;
+                detector.reset();
+            }
+            VisionMsg::Frame {
+                epoch: frame_epoch,
+                t,
+                rgba,
+                width,
+                height,
+            } if frame_epoch == epoch => {
+                let frame = ezdit_telemetry::Frame {
+                    data: rgba,
+                    width: width as usize,
+                    height: height as usize,
+                };
+                if let Some(detection) = detector.detect(&frame) {
+                    cursor.push_vision(CursorSample {
+                        t,
+                        x: detection.x,
+                        y: detection.y,
+                        screen_x: detection.x * f64::from(width),
+                        screen_y: detection.y * f64::from(height),
+                        visible: true,
+                    });
+                }
+            }
+            // A frame from before the last reset: its timestamp belongs to the picker or a
+            // previous take, so it must not leak detections into this one.
+            VisionMsg::Frame { .. } => {}
+        }
+    }
+}
 
 /// What the capture thread opens and how it timestamps the frames.
 pub(crate) struct CaptureOptions {
@@ -121,6 +198,11 @@ struct Shared {
     frames: u64,
     skipped: u64,
     logged_unmappable: bool,
+    vision_tx: Option<std::sync::mpsc::SyncSender<VisionMsg>>,
+    take_epoch: u64,
+    last_vision_at: f64,
+    logged_first_cursor: bool,
+    logged_no_cursor_meta: bool,
 }
 
 impl Shared {
@@ -189,6 +271,7 @@ fn run(
     let frame_rate = options.frame_rate;
     let clock = Arc::clone(&options.clock);
     let cursor = options.cursor;
+    let vision_cursor = cursor.clone();
 
     pw::init();
     let mainloop = match pw::main_loop::MainLoopRc::new(None) {
@@ -241,6 +324,11 @@ fn run(
         frames: 0,
         skipped: 0,
         logged_unmappable: false,
+        vision_tx: None,
+        take_epoch: 0,
+        last_vision_at: f64::NEG_INFINITY,
+        logged_first_cursor: false,
+        logged_no_cursor_meta: false,
     }));
     let sink = Arc::new(Mutex::new(sink));
 
@@ -300,6 +388,18 @@ fn run(
     }
     info!(node = node_id, "pipewire screen stream connected");
 
+    // Cursor vision runs on its own thread fed by a latest-frame mailbox of capacity one:
+    // detection latency can never back-pressure the PipeWire loop, and a busy detector simply
+    // drops hand-offs. It idles cheaply once SPA samples arrive (no more hand-off).
+    let (vision_tx, vision_rx) = sync_channel::<VisionMsg>(1);
+    let mut vision_handle = std::thread::Builder::new()
+        .name("ezdit-cursor-vision".to_owned())
+        .spawn(move || vision_loop(vision_rx, vision_cursor))
+        .ok();
+    if vision_handle.is_some() {
+        shared.borrow_mut().vision_tx = Some(vision_tx);
+    }
+
     let quit = mainloop.clone();
     let timer_state = Rc::clone(&shared);
     let timer = mainloop.loop_().add_timer(move |_| {
@@ -316,7 +416,16 @@ fn run(
             let mut state = timer_state.borrow_mut();
             state.first_frame_at = None;
             state.frames = 0;
+            state.last_vision_at = f64::NEG_INFINITY;
+            state.logged_first_cursor = false;
+            state.logged_no_cursor_meta = false;
             state.cursor.begin_take();
+            state.take_epoch += 1;
+            if let Some(tx) = state.vision_tx.as_ref() {
+                let _ = tx.try_send(VisionMsg::Reset {
+                    epoch: state.take_epoch,
+                });
+            }
         }
     });
     let _ = timer.update_timer(Some(STOP_POLL), Some(STOP_POLL));
@@ -329,6 +438,11 @@ fn run(
     drop(timer);
     drop(listener);
     drop(stream);
+    // Dropping the hand-off sender ends the vision thread; join it so no detector outlives the take.
+    shared.borrow_mut().vision_tx.take();
+    if let Some(handle) = vision_handle.take() {
+        let _ = handle.join();
+    }
     let shared = shared.borrow();
     info!(
         frames = shared.frames,
@@ -403,6 +517,10 @@ fn process_buffer(
             normalize((position.x, position.y), state.origin, state.stream_size())
         {
             let t = state.cursor_time();
+            if !state.logged_first_cursor {
+                state.logged_first_cursor = true;
+                info!(x, y, "first SPA_META_Cursor sample received");
+            }
             state.cursor.push(CursorSample {
                 t,
                 x,
@@ -477,8 +595,43 @@ fn process_buffer(
     let timestamp = state.frame_timestamp();
     state.frames += 1;
     let first = state.frames == 1;
+    if state.frames == 180
+        && !state.logged_no_cursor_meta
+        && state.cursor.mode().uses_metadata()
+        && !state.cursor.has_samples()
+    {
+        state.logged_no_cursor_meta = true;
+        warn!(
+            "the compositor negotiated cursor metadata but has sent none; \
+             recovering the cursor from the captured pixels instead"
+        );
+    }
+    // Hand this frame to cursor vision only while no SPA sample has ever arrived and at most
+    // ~10 times a second. The clone is the price of keeping detection off the PipeWire loop.
+    let vision_t = state.cursor_time();
+    let vision_handoff = if state.vision_tx.is_some()
+        && !state.cursor.has_samples()
+        && vision_t - state.last_vision_at >= VISION_INTERVAL
+    {
+        state.last_vision_at = vision_t;
+        state
+            .vision_tx
+            .clone()
+            .map(|tx| (tx, state.take_epoch, rgba.clone()))
+    } else {
+        None
+    };
     drop(state);
 
+    if let Some((tx, epoch, frame_rgba)) = vision_handoff {
+        let _ = tx.try_send(VisionMsg::Frame {
+            epoch,
+            t: vision_t,
+            rgba: frame_rgba,
+            width,
+            height,
+        });
+    }
     if first {
         info!(width, height, "first screen frame captured");
     }

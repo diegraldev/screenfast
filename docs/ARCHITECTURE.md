@@ -373,7 +373,14 @@ in the same undo entry.
 The portal negotiates `CursorMetadataMode::Metadata`, keeping the pointer out of the pixels and
 describing it through `SPA_META_Cursor`. `cursor_telemetry()` yields normalized samples;
 `needs_vision_fallback()` is true when the compositor advertised metadata but never sent it (niri
-today), so the editor recovers the pointer with cursor vision instead.
+today). While no SPA sample has arrived, the capture thread also runs cursor vision on the
+converted frames (strict confidence floor, latest-frame mailbox). At stop, the recorder worker
+re-anchors the relative evdev track onto the absolute measurements (`reanchor_track`): SPA
+samples directly, vision samples only when their movement agrees with the evdev deltas — on
+compositors that hide the cursor from the pixels without sending metadata there is nothing for
+vision to see, and static artwork false positives must not become anchors. The finished track is
+written both next to the media (`<session>-telemetry.json`, which loaders still accept) and as
+the canonical `<bundle>/telemetry/<assetId>.json` sidecar preview and export read.
 
 ### Permissions and the HUD
 

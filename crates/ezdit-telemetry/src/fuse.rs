@@ -524,6 +524,163 @@ impl<'a> Fuser<'a> {
     }
 }
 
+/// One absolute cursor position measured outside the raw input stream.
+///
+/// Sources are PipeWire `SPA_META_Cursor` metadata (compositor-authoritative, confidence `1.0`
+/// when the cursor bitmap is valid) and cursor-vision detections on captured frames.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AbsoluteSample {
+    /// Seconds from recording start.
+    pub t: f64,
+    /// Normalized horizontal position on the captured surface.
+    pub x: f64,
+    /// Normalized vertical position on the captured surface.
+    pub y: f64,
+    /// Measurement confidence in `0..=1`.
+    pub confidence: f64,
+}
+
+/// Re-anchors a dead-reckoned relative track onto absolute cursor measurements.
+///
+/// Wayland evdev delivers only unaccelerated relative deltas, so a track integrated from them
+/// starts at an arbitrary point (the centre) and drifts as the compositor applies acceleration.
+/// Each absolute sample yields an offset between the measured position and the track's own
+/// position at that instant; offsets are smoothed and applied to every pointer event, with events
+/// before the first sample backfilled from it. Clicks within [`AbsoluteSample`] reach of a
+/// measurement snap toward that measurement directly, because the dead-reckoned position lags
+/// most exactly when the user clicks. Keyboard and cursor-shape events pass through unchanged.
+///
+/// An empty (or all-invalid) sample list returns the track unchanged.
+#[must_use]
+pub fn reanchor_track(
+    track: &ezdit_core::TelemetryTrack,
+    samples: &[AbsoluteSample],
+) -> ezdit_core::TelemetryTrack {
+    const CONFIDENCE_FLOOR: f64 = 0.3;
+    const CLICK_SNAP_WINDOW: f64 = 0.25;
+
+    let mut usable: Vec<AbsoluteSample> = samples
+        .iter()
+        .copied()
+        .filter(|sample| {
+            sample.t.is_finite()
+                && sample.x.is_finite()
+                && sample.y.is_finite()
+                && sample.confidence >= CONFIDENCE_FLOOR
+        })
+        .map(|sample| AbsoluteSample {
+            confidence: sample.confidence.clamp(0.0, 1.0),
+            ..sample
+        })
+        .collect();
+    if usable.is_empty() {
+        return track.clone();
+    }
+    usable.sort_by(|a, b| a.t.total_cmp(&b.t));
+
+    // The track's pointer positions in time order: the dead-reckoned estimate.
+    let mut pointer: Vec<(f64, f64, f64)> = Vec::new();
+    for event in &track.events {
+        match event {
+            TelemetryEvent::Move { t, x, y }
+            | TelemetryEvent::Down { t, x, y, .. }
+            | TelemetryEvent::Up { t, x, y, .. }
+            | TelemetryEvent::Wheel { t, x, y, .. } => pointer.push((*t, *x, *y)),
+            TelemetryEvent::Key { .. } | TelemetryEvent::Cursor { .. } => {}
+        }
+    }
+    pointer.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if pointer.is_empty() {
+        return track.clone();
+    }
+    let dead_at = |t: f64| -> (f64, f64) {
+        match pointer.binary_search_by(|probe| probe.0.total_cmp(&t)) {
+            Ok(index) => (pointer[index].1, pointer[index].2),
+            Err(0) => (pointer[0].1, pointer[0].2),
+            Err(index) => (pointer[index - 1].1, pointer[index - 1].2),
+        }
+    };
+
+    // Smoothed offset per sample.
+    let mut offsets: Vec<(f64, f64)> = Vec::with_capacity(usable.len());
+    for sample in &usable {
+        let (dead_x, dead_y) = dead_at(sample.t);
+        let raw = (sample.x - dead_x, sample.y - dead_y);
+        let offset = match offsets.last() {
+            None => raw,
+            Some(current) => {
+                let gain = (0.55 + 0.45 * sample.confidence).min(0.95);
+                (
+                    current.0 + (raw.0 - current.0) * gain,
+                    current.1 + (raw.1 - current.1) * gain,
+                )
+            }
+        };
+        offsets.push(offset);
+    }
+    let offset_at = |t: f64| -> (f64, f64) {
+        match usable.binary_search_by(|probe| probe.t.total_cmp(&t)) {
+            Ok(index) => offsets[index],
+            Err(0) => offsets[0],
+            Err(index) => offsets[index - 1],
+        }
+    };
+    let nearest_sample = |t: f64| -> Option<&AbsoluteSample> {
+        let mut best: Option<&AbsoluteSample> = None;
+        let mut best_distance = f64::INFINITY;
+        for sample in &usable {
+            let distance = (sample.t - t).abs();
+            if distance <= CLICK_SNAP_WINDOW && distance < best_distance {
+                best = Some(sample);
+                best_distance = distance;
+            }
+        }
+        best
+    };
+
+    let shift = |t: f64, x: f64, y: f64| -> (f64, f64) {
+        let (ox, oy) = offset_at(t);
+        (clamp01(x + ox), clamp01(y + oy))
+    };
+    let click_point = |t: f64, x: f64, y: f64| -> (f64, f64) {
+        let shifted = shift(t, x, y);
+        match nearest_sample(t) {
+            Some(sample) => {
+                let weight = (0.55 + 0.45 * sample.confidence).min(0.95);
+                (
+                    clamp01(shifted.0 + (sample.x - shifted.0) * weight),
+                    clamp01(shifted.1 + (sample.y - shifted.1) * weight),
+                )
+            }
+            None => shifted,
+        }
+    };
+
+    let mut anchored = track.clone();
+    for event in &mut anchored.events {
+        match event {
+            TelemetryEvent::Move { t, x, y } => {
+                let (nx, ny) = shift(*t, *x, *y);
+                *x = nx;
+                *y = ny;
+            }
+            TelemetryEvent::Down { t, x, y, .. } | TelemetryEvent::Up { t, x, y, .. } => {
+                let (nx, ny) = click_point(*t, *x, *y);
+                *x = nx;
+                *y = ny;
+            }
+            TelemetryEvent::Wheel { t, x, y, .. } => {
+                let (nx, ny) = shift(*t, *x, *y);
+                *x = nx;
+                *y = ny;
+            }
+            TelemetryEvent::Key { .. } | TelemetryEvent::Cursor { .. } => {}
+        }
+    }
+    anchored
+}
+
 /// Fuses input events and vision samples into one normalized telemetry track.
 ///
 /// All returned `t` values are seconds on the input timeline.
@@ -666,6 +823,132 @@ mod tests {
             Some(TelemetryEvent::Down { x, .. }) => assert!(*x > 0.5),
             other => panic!("expected a down event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn reanchor_corrects_the_dead_reckoned_start_and_drift() {
+        use ezdit_core::TelemetryTrack;
+        // Dead reckoning starts at the centre (0.5, 0.5) and moves +0.2 in x; the real cursor
+        // was at (0.1, 0.2) and moved to (0.3, 0.2): a constant (-0.4, -0.3) offset.
+        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 1920, 1080);
+        track.events = vec![
+            TelemetryEvent::Move {
+                t: 0.0,
+                x: 0.5,
+                y: 0.5,
+            },
+            TelemetryEvent::Move {
+                t: 0.5,
+                x: 0.6,
+                y: 0.5,
+            },
+            TelemetryEvent::Down {
+                t: 0.5,
+                x: 0.6,
+                y: 0.5,
+                button: MouseButton::Left,
+            },
+            TelemetryEvent::Key {
+                t: 0.6,
+                key: "a".to_owned(),
+                code: "KeyA".to_owned(),
+                modifiers: KeyModifiers::default(),
+                down: true,
+            },
+        ];
+        let samples = [
+            AbsoluteSample {
+                t: 0.0,
+                x: 0.1,
+                y: 0.2,
+                confidence: 1.0,
+            },
+            AbsoluteSample {
+                t: 0.5,
+                x: 0.3,
+                y: 0.2,
+                confidence: 1.0,
+            },
+        ];
+        let anchored = reanchor_track(&track, &samples);
+        match &anchored.events[0] {
+            TelemetryEvent::Move { x, y, .. } => {
+                assert!(
+                    (x - 0.1).abs() < 1e-9 && (y - 0.2).abs() < 1e-9,
+                    "first move {x},{y}"
+                );
+            }
+            other => panic!("expected move, got {other:?}"),
+        }
+        match &anchored.events[1] {
+            TelemetryEvent::Move { x, y, .. } => {
+                assert!(
+                    (x - 0.3).abs() < 0.02 && (y - 0.2).abs() < 0.02,
+                    "second move {x},{y}"
+                );
+            }
+            other => panic!("expected move, got {other:?}"),
+        }
+        match &anchored.events[2] {
+            TelemetryEvent::Down { x, y, .. } => {
+                assert!(
+                    (x - 0.3).abs() < 0.02 && (y - 0.2).abs() < 0.02,
+                    "click {x},{y}"
+                );
+            }
+            other => panic!("expected down, got {other:?}"),
+        }
+        assert!(matches!(
+            &anchored.events[3],
+            TelemetryEvent::Key { key, .. } if key == "a"
+        ));
+    }
+
+    #[test]
+    fn reanchor_backfills_events_before_the_first_sample() {
+        use ezdit_core::TelemetryTrack;
+        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 1000, 500);
+        track.events = vec![TelemetryEvent::Move {
+            t: 0.1,
+            x: 0.5,
+            y: 0.5,
+        }];
+        // Only one late sample: real cursor at (0.25, 0.75) when the track says (0.5, 0.5).
+        let samples = [AbsoluteSample {
+            t: 1.0,
+            x: 0.25,
+            y: 0.75,
+            confidence: 1.0,
+        }];
+        let anchored = reanchor_track(&track, &samples);
+        match &anchored.events[0] {
+            TelemetryEvent::Move { x, y, .. } => {
+                assert!(
+                    (x - 0.25).abs() < 1e-9 && (y - 0.75).abs() < 1e-9,
+                    "backfilled {x},{y}"
+                );
+            }
+            other => panic!("expected move, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reanchor_without_usable_samples_is_identity() {
+        use ezdit_core::TelemetryTrack;
+        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 1000, 500);
+        track.events = vec![TelemetryEvent::Move {
+            t: 0.1,
+            x: 0.5,
+            y: 0.5,
+        }];
+        assert_eq!(reanchor_track(&track, &[]), track);
+        let noise = [AbsoluteSample {
+            t: 0.1,
+            x: 0.9,
+            y: 0.9,
+            confidence: 0.1,
+        }];
+        assert_eq!(reanchor_track(&track, &noise), track);
     }
 
     #[test]
