@@ -1,2 +1,4 @@
 User-agent: *
 Allow: /
+
+Sitemap: https://screenfast.gotors.dev/sitemap.xml

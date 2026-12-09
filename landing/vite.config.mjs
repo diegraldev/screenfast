@@ -1,15 +1,14 @@
 import { fileURLToPath, URL } from 'node:url';
 import { defineConfig } from 'vite';
 
-// The landing page is a static, dependency-free build that writes to dist/.
-// The editor build owns dist/editor/ and runs first, so this build must not
-// empty the output directory.
+// Static, dependency-light landing page. Vercel builds `landing/` as the project
+// root, so the output must stay inside it (`landing/dist`).
 export default defineConfig({
   root: fileURLToPath(new URL('.', import.meta.url)),
   base: '/',
   build: {
-    outDir: fileURLToPath(new URL('../dist', import.meta.url)),
-    emptyOutDir: false,
+    outDir: 'dist',
+    emptyOutDir: true,
     target: 'es2022',
     assetsDir: 'assets',
   },

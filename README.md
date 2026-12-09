@@ -33,13 +33,17 @@ Everything runs locally. There is no account, no server render and no upload.
 ## Install
 
 Download the installer for your platform from
-[GitHub Releases](https://github.com/diegraldev/ezdit/releases/latest):
+[GitHub Releases](https://github.com/diegraldev/screenfast/releases/latest):
 
-| Platform | Package                          |
-| -------- | -------------------------------- |
-| macOS    | `.dmg`                           |
-| Windows  | `.msi` / NSIS `.exe`             |
-| Linux    | `.AppImage`, `.deb` and Flatpak  |
+| Platform | Package                                  |
+| -------- | ---------------------------------------- |
+| macOS    | `.dmg` / `.zip` (Apple silicon)          |
+| Windows  | `.msi` / NSIS `.exe`                     |
+| Linux    | `.AppImage`, `.deb` and `.rpm`           |
+
+Ubuntu/Debian users can install the `.deb` directly; Fedora users can run
+[`packaging/linux/install-fedora.sh`](packaging/linux/install-fedora.sh). A Flatpak manifest lives in
+[`packaging/flatpak/`](packaging/flatpak/) while Flathub submission is pending.
 
 The builds are unsigned by default: macOS needs **Open Anyway** in System Settings, and Windows
 SmartScreen needs **More info → Run anyway**. Code signing is optional and never blocks a release.

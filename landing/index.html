@@ -5,33 +5,54 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <meta name="theme-color" content="#080807" />
-    <title>ScreenFast — The editor for software demos</title>
+    <title>ScreenFast — Native video editor for software demos</title>
     <meta
       name="description"
-      content="ScreenFast is a native desktop video editor built in Rust and Rune. Record your screen, auto-zoom the clicks and export a 60 fps MP4. Local-first, zero-copy GPU pipeline, nothing uploaded."
+      content="ScreenFast records your screen, webcam, mic and system audio, then auto-zooms clicks, adds Whisper captions and a webcam matte, and exports hardware-encoded MP4 or WebM at 60 fps. A local-first native app for macOS, Windows and Linux."
     />
     <link rel="canonical" href="https://screenfast.gotors.dev/" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="ScreenFast" />
-    <meta property="og:title" content="ScreenFast — The editor for software demos" />
+    <meta property="og:title" content="ScreenFast — Native video editor for software demos" />
     <meta
       property="og:description"
-      content="A native desktop video editor built in Rust and Rune. Record, auto-zoom and export a 60 fps demo. Local-first, nothing uploaded."
+      content="Record screen, webcam, mic and system audio. Auto-zoom clicks, add captions and a webcam matte, and export hardware-encoded MP4 or WebM at 60 fps. Local-first, nothing uploaded."
     />
     <meta property="og:url" content="https://screenfast.gotors.dev/" />
-    <meta property="og:image" content="https://screenfast.gotors.dev/og.png" />
+    <meta property="og:image" content="https://screenfast.gotors.dev/og-cover.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="ScreenFast, the native editor for software demos, shown over a frame from the editor."
+    />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="ScreenFast — The editor for software demos" />
+    <meta name="twitter:title" content="ScreenFast — Native video editor for software demos" />
     <meta
       name="twitter:description"
-      content="A native desktop video editor built in Rust and Rune. Record, auto-zoom and export a 60 fps demo. Local-first, nothing uploaded."
+      content="Record screen, webcam, mic and system audio. Auto-zoom clicks, add captions and a webcam matte, and export hardware-encoded MP4 or WebM at 60 fps. Local-first, nothing uploaded."
     />
-    <meta name="twitter:image" content="https://screenfast.gotors.dev/og.png" />
-    <link rel="preload" href="./fonts/geist-var-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <meta name="twitter:image" content="https://screenfast.gotors.dev/og-cover.png" />
+    <meta
+      name="twitter:image:alt"
+      content="ScreenFast, the native editor for software demos, shown over a frame from the editor."
+    />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "ScreenFast",
+        "applicationCategory": "MultimediaApplication",
+        "applicationSubCategory": "Video editor",
+        "operatingSystem": "macOS 13+, Windows 10/11, Linux",
+        "url": "https://screenfast.gotors.dev/",
+        "downloadUrl": "https://github.com/diegraldev/screenfast/releases/latest",
+        "license": "https://opensource.org/license/mit",
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+      }
+    </script>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
@@ -53,9 +74,9 @@
           <p class="eyebrow">Native desktop · Rust + Rune · wgpu + WGSL</p>
           <h1 id="hero-title">The editor for <br />software demos.</h1>
           <p class="lede">
-            ScreenFast records your screen, auto-zooms the clicks and exports a 60 fps MP4. A native
-            desktop app for macOS, Windows and Linux, built in Rust and Rune — local-first, nothing
-            uploaded.
+            Record your screen, webcam, microphone and system audio in one take. Auto-zoom the
+            clicks, style the cursor, caption with Whisper and export a hardware-encoded MP4 or WebM
+            at 60 fps. A native app for macOS, Windows and Linux — local-first, nothing uploaded.
           </p>
           <div class="actions">
             <a class="button button-primary" href="#download">
@@ -74,12 +95,12 @@
           <!-- The real editor frame is the timeline proof; data-timeline keeps the landing e2e contract. -->
           <figure class="stage" data-timeline>
             <img
-              src="./assets/editor.webp"
-              srcset="./assets/editor-1100.webp 1100w, ./assets/editor.webp 2200w"
+              src="./assets/editor-native.webp"
+              srcset="./assets/editor-native-1100.webp 1100w, ./assets/editor-native.webp 1600w"
               sizes="(max-width: 1200px) 100vw, 1200px"
-              width="2200"
-              height="1375"
-              alt="The ScreenFast editor showing the sample demo: a code walkthrough on the preview canvas, timeline tracks for webcam, screen, microphone and system audio, and the clip inspector."
+              width="1600"
+              height="1032"
+              alt="The ScreenFast editor showing a software demo: the preview canvas, zoom markers and captions on the timeline, the screen and microphone tracks, and the clip inspector."
               fetchpriority="high"
             />
           </figure>
@@ -90,16 +111,80 @@
         <div class="shell cap-grid">
           <article class="cap">
             <h2>Record</h2>
-            <p>Screen, camera and system audio in one take.</p>
+            <p>Screen, camera, microphone and system audio, captured as separate editable sources.</p>
           </article>
           <article class="cap">
             <h2>Auto-zoom</h2>
-            <p>Clicks become editable zooms, with on-device captions and matte.</p>
+            <p>Real pointer telemetry turns clicks into spring-smoothed zooms, with a styled cursor.</p>
           </article>
           <article class="cap">
             <h2>Export</h2>
-            <p>H.264 MP4 up to 60 fps, straight to your downloads.</p>
+            <p>Hardware-encoded H.264 or HEVC MP4, plus VP9/AV1 WebM where the platform supports it.</p>
           </article>
+        </div>
+      </section>
+
+      <section class="features" id="features" aria-labelledby="features-title">
+        <div class="shell">
+          <div class="features-head">
+            <h2 id="features-title">Everything a demo needs.</h2>
+            <p>
+              Record once, then shape the take on a real timeline. Every effect runs on your machine
+              and renders through the same scene the preview shows.
+            </p>
+          </div>
+          <div class="feature-grid">
+            <article class="feature">
+              <p class="feature-kicker">Capture</p>
+              <h3>One take, every source.</h3>
+              <p>
+                ScreenCaptureKit on macOS, Windows Graphics Capture on Windows and PipeWire with
+                xdg-desktop-portal on Linux. Webcam, mic and system audio stay on their own tracks,
+                and the floating control HUD stays out of the recording.
+              </p>
+            </article>
+            <article class="feature">
+              <p class="feature-kicker">Auto-zoom &amp; cursor</p>
+              <h3>Clicks become camera moves.</h3>
+              <p>
+                Editable zoom blocks with spring motion and optional motion blur. Replace the captured
+                cursor with a styled pointer, click pulses, and keystroke chips paired with generated
+                click and typing sounds.
+              </p>
+            </article>
+            <article class="feature">
+              <p class="feature-kicker">Captions</p>
+              <h3>Whisper, on device.</h3>
+              <p>
+                Word-level transcripts become an editable Captions lane and burn into the export.
+                Models download once, are verified locally, and never send your audio anywhere.
+              </p>
+            </article>
+            <article class="feature">
+              <p class="feature-kicker">Webcam</p>
+              <h3>A matte, not a green screen.</h3>
+              <p>
+                ONNX person segmentation cuts the webcam out on device. Shape it, round the corners,
+                add a shadow and place it over gradients, images or video backgrounds.
+              </p>
+            </article>
+            <article class="feature">
+              <p class="feature-kicker">Timeline</p>
+              <h3>Edit like an editor.</h3>
+              <p>
+                Multi-track video and audio, split, trim, snapping, fades, crossfades, voiceover, and
+                blur or redaction blocks. Every edit is undoable, with no account and no upload step.
+              </p>
+            </article>
+            <article class="feature">
+              <p class="feature-kicker">Export</p>
+              <h3>Deterministic and hardware-fast.</h3>
+              <p>
+                Every frame is rendered offline at its exact timestamp, so the file matches the
+                preview. Export H.264 or HEVC MP4 through the platform encoder, in 16:9, 9:16 or 1:1.
+              </p>
+            </article>
+          </div>
         </div>
       </section>
 
@@ -115,11 +200,11 @@
           <dl class="stat-grid">
             <div class="stat">
               <dt>CPU per frame at 1080p60</dt>
-              <dd>0.325 ms</dd>
+              <dd>&lt; 2 ms</dd>
             </div>
             <div class="stat">
               <dt>GPU per frame at 1080p60</dt>
-              <dd>0.618 ms</dd>
+              <dd>&lt; 4 ms</dd>
             </div>
             <div class="stat">
               <dt>Cold start to an interactive window</dt>
@@ -135,7 +220,9 @@
             <li><span>UI</span> Rune</li>
             <li><span>Renderer</span> wgpu + WGSL</li>
             <li><span>Media</span> LGPL FFmpeg 9</li>
-            <li><span>Pipeline</span> Zero-copy GPU</li>
+            <li><span>Capture</span> ScreenCaptureKit · WGC · PipeWire</li>
+            <li><span>Codecs</span> H.264 · HEVC · VP9/AV1</li>
+            <li><span>Models</span> Whisper · ONNX</li>
             <li><span>Platforms</span> macOS · Windows · Linux</li>
           </ul>
         </div>
@@ -145,12 +232,12 @@
         <div class="shell">
           <div class="downloads-head">
             <h2 id="download-title">Download ScreenFast</h2>
-            <p>Native builds for macOS, Windows and Linux. Free and open source.</p>
+            <p>Native builds for macOS, Windows and Linux. Free, open source, no account.</p>
           </div>
           <div class="download-grid">
             <article class="download-card">
               <h3>macOS</h3>
-              <p class="download-meta">Universal · macOS 13+ · .dmg</p>
+              <p class="download-meta">Apple silicon · macOS 13+ · .dmg or .zip</p>
               <a
                 class="button button-primary"
                 href="https://github.com/diegraldev/screenfast/releases/latest"
@@ -166,7 +253,7 @@
             </article>
             <article class="download-card">
               <h3>Windows</h3>
-              <p class="download-meta">Windows 10/11 · .exe or .msi</p>
+              <p class="download-meta">x64 · Windows 10/11 · .exe or .msi</p>
               <a
                 class="button button-primary"
                 href="https://github.com/diegraldev/screenfast/releases/latest"
@@ -182,7 +269,7 @@
             </article>
             <article class="download-card">
               <h3>Linux</h3>
-              <p class="download-meta">x86_64 · AppImage, .deb, .rpm or Flatpak</p>
+              <p class="download-meta">x86_64 · AppImage, .deb or .rpm</p>
               <a
                 class="button button-primary"
                 href="https://github.com/diegraldev/screenfast/releases/latest"
@@ -193,13 +280,16 @@
               </a>
               <p class="install-tip">
                 AppImage: <code>chmod +x screenfast-*.AppImage &amp;&amp; ./screenfast-*.AppImage</code>.
-                Debian/Ubuntu: <code>sudo apt install ./screenfast-*.deb</code>.
+                Debian/Ubuntu: <code>sudo apt install ./screenfast-*.deb</code>. Fedora:
+                <code>sudo dnf install ./screenfast-*.rpm</code>.
               </p>
             </article>
           </div>
           <p class="download-foot">
             All builds are unsigned. <a href="https://github.com/diegraldev/screenfast/releases/latest">Release notes and SHA-256 checksums</a>
-            are on GitHub.
+            are on GitHub. Fedora users can also run the
+            <a href="https://github.com/diegraldev/screenfast/blob/main/packaging/linux/install-fedora.sh">install script</a>;
+            a Flatpak manifest is available in the repo while Flathub submission is pending.
           </p>
         </div>
       </section>
@@ -208,21 +298,24 @@
         <div class="shell">
           <p class="privacy-line">
             Nothing is uploaded.
-            <span>Recordings, projects and exports stay on your computer.</span>
+            <span>Recordings, projects, captions and exports stay on your computer.</span>
           </p>
         </div>
       </section>
 
-      <section class="companion" aria-label="Companion">
-        <div class="shell companion-line">
-          <p>The optional companion adds global auto-zoom for the whole desktop.</p>
+      <section class="integration" aria-label="Desktop integration">
+        <div class="shell integration-line">
+          <p>
+            Global shortcuts pause or stop a take while another app is focused. Pointer and keyboard
+            hooks run in-process — no companion app and no browser tab.
+          </p>
           <a
             class="text-link"
-            href="https://github.com/diegraldev/screenfast/releases/latest"
+            href="https://github.com/diegraldev/screenfast/blob/main/docs/RECORDER.md"
             target="_blank"
             rel="noreferrer"
           >
-            Download for macOS, Windows or Linux <span aria-hidden="true">↗</span>
+            Recorder and permissions <span aria-hidden="true">↗</span>
           </a>
         </div>
       </section>
@@ -247,7 +340,7 @@
             License
           </a>
         </nav>
-        <p class="copyright">© 2026 ScreenFast</p>
+        <p class="copyright">© 2026 ScreenFast · MIT</p>
       </div>
     </footer>
   </body>

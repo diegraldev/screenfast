@@ -20,3 +20,9 @@ assets/ffmpeg/
 .vscode/*
 !.vscode/extensions.json
 .vercel
+
+# Node tooling for the landing build
+node_modules/
+landing/node_modules/
+landing/dist/
+.env.local
