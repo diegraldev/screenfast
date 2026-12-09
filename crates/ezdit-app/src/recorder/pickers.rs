@@ -171,7 +171,11 @@ pub fn dropdown<S: 'static>(
                     ),
             );
         }
-        field = field.child(menu);
+        // Mount above the window when the shell has a popup layer: Rune paints in tree
+        // order, so a menu left beside its trigger is covered by every later control.
+        if let Some(menu) = ui::popup(menu) {
+            field = field.child(menu);
+        }
     }
     field
 }
@@ -693,16 +697,23 @@ mod tests {
     }
 
     fn view(state: &Host, _cx: &mut Cx<Host>) -> El {
-        el().w_full()
-            .h_full()
-            .fill(palette().canvas)
-            .child(super::setup(
-                &state.recorder,
-                &state.onboarding,
-                |s: &mut Host, msg| s.recorder.apply(msg),
-                |_, _| (),
-                |_| (),
-            ))
+        // Mirror the shell: dropdowns are anchored popups mounted above the body.
+        let (mut root, popups) = crate::ui::with_popup_layer(|| {
+            el().w_full()
+                .h_full()
+                .fill(palette().canvas)
+                .child(super::setup(
+                    &state.recorder,
+                    &state.onboarding,
+                    |s: &mut Host, msg| s.recorder.apply(msg),
+                    |_, _| (),
+                    |_| (),
+                ))
+        });
+        for popup in popups {
+            root = root.child(popup);
+        }
+        root
     }
 
     fn runtime() -> Runtime<Host> {
@@ -770,6 +781,36 @@ mod tests {
             }
         );
         assert_eq!(rt.state.recorder.open_select, None);
+    }
+
+    #[test]
+    fn an_open_dropdown_paints_above_later_controls() {
+        let mut rt = runtime();
+        tap(&mut rt, "recorder/camera");
+        // The option sits where the microphone field below the trigger also draws.
+        let (x, y) = rt
+            .find("recorder/camera/option/1")
+            .expect("the camera menu option is laid out");
+        let stack: Vec<String> = rt
+            .elements_at(x, y)
+            .iter()
+            .filter_map(|picked| picked.key().map(str::to_owned))
+            .collect();
+        let menu = stack
+            .iter()
+            .position(|key| key == "recorder/camera/option/1");
+        let microphone = stack
+            .iter()
+            .position(|key| key.starts_with("recorder/microphone"));
+        assert!(menu.is_some(), "the option draws at its centre: {stack:?}");
+        assert!(
+            microphone.is_some(),
+            "the microphone field overlaps the option: {stack:?}"
+        );
+        assert!(
+            menu < microphone,
+            "the open camera menu must paint above the microphone field: {stack:?}"
+        );
     }
 
     #[test]
