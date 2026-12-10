@@ -568,6 +568,8 @@ impl App {
         }
         self.export_open = true;
         self.export_state.duration = self.store.project().duration();
+        self.export_state
+            .set_has_captions(!self.store.project().captions.is_empty());
         self.export_state.open();
         self.export_generation = self.export_generation.wrapping_add(1);
         let generation = self.export_generation;
@@ -1071,17 +1073,23 @@ impl App {
         } else {
             filename
         };
+        let format = if self.export_state.is_gif() {
+            ezdit_export::ExportFormat::Gif
+        } else {
+            ezdit_export::ExportFormat::Mp4
+        };
         let settings = ezdit_export::ExportSettings {
             width: Some(width),
             height: Some(height),
             fps: Some(f64::from(self.export_state.preset.fps())),
-            format: Some(ezdit_export::ExportFormat::Mp4),
+            format: Some(format),
             quality: Some(export_quality(self.export_state.quality)),
             hardware_acceleration: Some(ezdit_export::ExportHardwarePreference::Auto),
             filename: Some(filename.clone()),
             target: Some(ezdit_export::ExportTarget::File {
                 path: PathBuf::from(self.export_state.output_path()),
             }),
+            export_captions: Some(self.export_state.wants_subtitles()),
             ..Default::default()
         };
         work::spawn_export(
