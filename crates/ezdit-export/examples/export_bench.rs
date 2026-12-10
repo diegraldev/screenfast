@@ -76,7 +76,16 @@ fn run() -> Result<(), String> {
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     }
 
-    let engine = Arc::new(MediaEngine::new(MediaEngineOptions::default()));
+    // Lean export decode cache: sequential export only ever needs the
+    // current frame plus the decode-ahead ring (~8 frames), never the
+    // 192 MiB random-access seek cache the interactive preview uses. This
+    // bounds the media cache at ~32 MiB instead of letting it grow to fill
+    // 192 MiB of decoded frames the export will never revisit.
+    let engine = Arc::new(MediaEngine::new(MediaEngineOptions {
+        max_frame_bytes: 32 * 1024 * 1024,
+        max_frame_entries: 16,
+        look_ahead_frames: 6,
+    }));
     let (asset_id, meta) = engine
         .import(&input)
         .map_err(|error| format!("could not import {}: {error}", input.display()))?;

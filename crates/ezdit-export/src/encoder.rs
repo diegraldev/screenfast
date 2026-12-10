@@ -113,7 +113,10 @@ impl VideoEncoder {
         let stderr = child.stderr.take();
         let log = spawn_log_reader(stderr);
 
-        let (tx, frames) = sync_channel::<Vec<u8>>(2);
+        // Bounded 3-frame pool between the GPU readback and FFmpeg's stdin:
+        // deep enough that the writer never starves the encoder, shallow
+        // enough (3 x ~3 MB at 1080p) to keep export memory flat.
+        let (tx, frames) = sync_channel::<Vec<u8>>(3);
         let (recycle_tx, recycle) = sync_channel::<Vec<u8>>(4);
         let join = std::thread::Builder::new()
             .name("ezdit-export-encoder".to_owned())
@@ -127,9 +130,11 @@ impl VideoEncoder {
     }
 
     /// Queues one tight NV12 frame, blocking when the encoder is the bottleneck.
-    pub fn send(&self, frame: Vec<u8>) -> Result<(), ExportError> {
+    /// `frame_index` is the output frame number, reported when the writer
+    /// thread has already died (FFmpeg exited early).
+    pub fn send(&self, frame: Vec<u8>, frame_index: u64) -> Result<(), ExportError> {
         self.tx.send(frame).map_err(|_| ExportError::Encode {
-            frame: 0,
+            frame: frame_index,
             message: "FFmpeg stopped accepting frames.".to_owned(),
         })
     }

@@ -528,11 +528,15 @@ pub(crate) fn encoder_args(
             "-pix_fmt".into(),
             "yuv420p".into(),
         ],
+        // `fast` keeps export throughput high on multi-core machines; at the
+        // plan's bitrate the visual difference vs `medium` is negligible for
+        // screen content, and the hardware NVENC path (p4, low-latency tune)
+        // remains the first choice wherever it probes successfully.
         "libx264" => vec![
             "-c:v".into(),
             "libx264".into(),
             "-preset".into(),
-            "medium".into(),
+            "fast".into(),
             "-b:v".into(),
             bitrate.to_string(),
             "-g".into(),

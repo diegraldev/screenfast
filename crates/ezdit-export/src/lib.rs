@@ -4,11 +4,13 @@
 //! `index / fps`, pipelines render/convert/readback/encode and muxes the offline audio mixdown.
 //! Nothing here reads live playback state.
 //!
-//! The architecture is the validated spike S3 design: the compositor renders RGBA into an
-//! offscreen target, two compute passes write packed BT.709 NV12, and a 2-slot
-//! double-buffered staging ring keeps the readback overlapped with rendering — frame `i`
-//! is rendered and copied into staging slot `i % 2` *before* the previous frame is mapped,
-//! copied out and piped to FFmpeg — and FFmpeg muxes a normal container.
+//! The architecture is the validated spike S3 design, run as a 3-stage pipeline: a
+//! decode-ahead worker thread sequentially decodes the next source frames (see
+//! [`PrefetchScheduler`]) while the compositor renders RGBA into an offscreen target, two
+//! compute passes write packed BT.709 NV12, and a 2-slot double-buffered staging ring keeps
+//! the readback overlapped with rendering — frame `i` is rendered and copied into staging
+//! slot `i % 2` *before* the previous frame is mapped, copied out and handed through a
+//! bounded 3-buffer pool to the FFmpeg writer thread — and FFmpeg muxes a normal container.
 
 #![forbid(unsafe_code)]
 
@@ -44,7 +46,10 @@ pub use capabilities::{
     gpu_fingerprint, parse_encoder_list, plan_codec_candidates, probe_capabilities,
     reset_capability_cache, select_supported_plan, select_vaapi_device,
 };
-pub use frames::{ExportFrameSource, FrameRequest, collect_scene_requests, frame_request_key};
+pub use frames::{
+    DecodeAheadWorker, ExportFrameSource, FrameRequest, PrefetchJob, PrefetchScheduler,
+    collect_scene_requests, frame_request_key,
+};
 pub use gpu::Nv12Pipeline;
 pub use plan::{
     CropBox, CropSampler, ExportPlan, ExportRangePlan, ExportSize, GIF_MAX_FPS, GIF_MAX_LONG_EDGE,
@@ -935,7 +940,12 @@ pub fn export_project(
             last_error = Some(error);
             break;
         }
-        match encoder.finish() {
+        let finish_started = Instant::now();
+        let finish_result = encoder.finish();
+        timings.encode_wait_ms = timings
+            .encode_wait_ms
+            .saturating_add(millis(finish_started));
+        match finish_result {
             Ok(()) => {
                 plan = attempt_plan;
                 succeeded = true;
@@ -1062,6 +1072,41 @@ fn render_video(
     timings: &mut ExportTimings,
     warnings: &mut Vec<String>,
 ) -> Result<(), ExportError> {
+    // Stage 1 of the export pipeline: a scoped decode-ahead worker decodes
+    // future frames on its own thread while this thread renders and the
+    // encoder writer thread drains NV12 frames. The scope joins the worker
+    // on every exit path (success, error, cancel) before returning.
+    std::thread::scope(|scope| {
+        let (ahead, jobs) = DecodeAheadWorker::channel();
+        let completed = ahead.completion_counter();
+        let media: &dyn ExportMedia = options.media;
+        scope.spawn(move || DecodeAheadWorker::run_worker(jobs, media, &completed));
+        render_video_inner(
+            project, options, plan, compositor, builder, source, pipeline, target, encoder,
+            part_path, started, warn, callbacks, timings, warnings, &ahead,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_video_inner(
+    project: &ezdit_model::Project,
+    options: &ExportOptions<'_>,
+    plan: &ExportPlan,
+    compositor: &mut Compositor,
+    builder: &mut SceneBuilder,
+    source: &mut ExportFrameSource<'_>,
+    pipeline: &mut Nv12Pipeline,
+    target: &OffscreenTarget,
+    encoder: &encoder::VideoEncoder,
+    part_path: &Path,
+    started: Instant,
+    warn: &mut impl FnMut(&str),
+    callbacks: &ExportCallbacks<'_>,
+    timings: &mut ExportTimings,
+    warnings: &mut Vec<String>,
+    ahead: &DecodeAheadWorker,
+) -> Result<(), ExportError> {
     let canvas_width = f64::from(project.canvas.width.max(1));
     let canvas_height = f64::from(project.canvas.height.max(1));
     let zoom_plan = ZoomPlan {
@@ -1077,7 +1122,8 @@ fn render_video(
     let mut pending: VecDeque<(usize, u64)> = VecDeque::new();
     let mut frames_written = 0_u64;
     let mut last_progress = 0_u64;
-    let prefetch = options.settings.prefetch_frames.unwrap_or(2).min(4);
+    let lookahead = options.settings.prefetch_frames.unwrap_or(4).clamp(1, 8);
+    let mut scheduler = PrefetchScheduler::new(lookahead);
 
     for index in 0..plan.frames {
         check_cancel(options)?;
@@ -1112,13 +1158,56 @@ fn render_video(
             use_keyframe_camera: !zoomed,
             spotlight,
         };
+        let build_started = Instant::now();
         let scene = builder.build(project, frame_time, &build_options);
+        timings.render_ms = timings.render_ms.saturating_add(millis(build_started));
 
         let decode_started = Instant::now();
         let prime = source.prime(scene);
+        let prime_elapsed = decode_started.elapsed();
         timings.decode_wait_ms = timings
             .decode_wait_ms
             .saturating_add(millis(decode_started));
+        // Hand the next sequential frames to the decode-ahead worker before
+        // rendering, so decoding overlaps this frame's GPU work. A prime
+        // that took real decode time (a cache miss — hits are microseconds)
+        // seeked the shared decoder to this frame, so first let queued
+        // batches settle and re-anchor the scheduler at the known position.
+        if index + 1 < plan.frames {
+            let primed_miss = prime_elapsed > std::time::Duration::from_millis(1);
+            if primed_miss {
+                ahead.wait_idle();
+            }
+            let mut seen_assets = std::collections::HashSet::new();
+            for request in collect_scene_requests(scene) {
+                if !seen_assets.insert(request.asset_id.clone()) {
+                    continue;
+                }
+                let Some((lease_ts, lease_duration)) =
+                    source.frame_span(&request.asset_id, request.source_time)
+                else {
+                    continue;
+                };
+                if primed_miss {
+                    scheduler.reset(
+                        &request.asset_id,
+                        lease_ts,
+                        lease_duration,
+                        request.source_time,
+                        plan.frame_duration,
+                    );
+                }
+                if let Some(job) = scheduler.observe(
+                    &request.asset_id,
+                    lease_ts,
+                    lease_duration,
+                    request.source_time,
+                    plan.frame_duration,
+                ) {
+                    ahead.submit(job);
+                }
+            }
+        }
         if index == 0 && prime.requests > 0 && prime.missing == prime.requests {
             return Err(ExportError::Decode);
         }
@@ -1210,23 +1299,6 @@ fn render_video(
             .encode_wait_ms
             .saturating_add(millis(encode_started));
 
-        if prefetch > 0 && index + 1 < plan.frames {
-            if let Some(asset_id) = scene.background.asset_id.as_ref() {
-                let _ = options.media.prefetch(
-                    asset_id,
-                    scene.background.source_time + plan.frame_duration,
-                    prefetch,
-                );
-            }
-            for layer in scene.active_layers() {
-                let _ = options.media.prefetch(
-                    &layer.asset_id,
-                    layer.source_time + plan.frame_duration,
-                    prefetch,
-                );
-            }
-        }
-
         let elapsed = millis(started);
         if index + 1 == plan.frames || elapsed.saturating_sub(last_progress) >= 100 {
             last_progress = elapsed;
@@ -1282,7 +1354,7 @@ fn drain_pending(
     force: bool,
 ) -> Result<usize, ExportError> {
     let mut written = 0;
-    while let Some(&(slot, _)) = pending.front() {
+    while let Some(&(slot, frame_index)) = pending.front() {
         if !pipeline.is_ready(slot) {
             if !force {
                 break;
@@ -1307,7 +1379,7 @@ fn drain_pending(
             .or_else(|| encoder.try_recv_recycle())
             .unwrap_or_else(|| vec![0_u8; frame_bytes]);
         pipeline.write_frame(slot, &mut buffer)?;
-        encoder.send(buffer)?;
+        encoder.send(buffer, frame_index)?;
         pending.pop_front();
         *frames_written = frames_written.saturating_add(1);
         written += 1;
