@@ -30,7 +30,8 @@ pub use color::{ColorInfo, ColorMatrix, ColorRange, ColorTransfer};
 pub use engine::MediaEngine;
 pub use ezdit_model::{AssetMetadata, MediaKind, Rotation};
 pub use frame_math::{
-    DEFAULT_FRAME_CACHE_BYTES, DEFAULT_FRAME_CACHE_ENTRIES, DEFAULT_LOOK_AHEAD_FRAMES, frame_key,
+    DEFAULT_FRAME_CACHE_BYTES, DEFAULT_FRAME_CACHE_ENTRIES, DEFAULT_LOOK_AHEAD_FRAMES,
+    MAX_PREVIEW_LEAD_SECS, PROTECTED_SLACK_SECS, frame_key, preview_lead_secs, protected_window,
 };
 pub use waveform_math::{MAX_PEAK_BUCKETS, MIN_PEAK_BUCKETS, PEAKS_PER_SECOND};
 

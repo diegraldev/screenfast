@@ -8,8 +8,53 @@ pub const DEFAULT_FRAME_CACHE_BYTES: usize = 192 * 1024 * 1024;
 pub const DEFAULT_FRAME_CACHE_ENTRIES: usize = 120;
 /// Default number of frames decoded ahead during playback.
 pub const DEFAULT_LOOK_AHEAD_FRAMES: usize = 48;
+/// Hard cap, in seconds, on how far ahead of the playhead a preview pump decodes.
+///
+/// Capping by duration (not just frame count) stops a low-fps source such as a
+/// 10 fps webcam from decoding ~48 frames — nearly 5 s of video — ahead and
+/// starving the shared cache budget that it and the screen pump compete for.
+pub const MAX_PREVIEW_LEAD_SECS: f64 = 1.15;
+/// How far behind the playhead a pump's protected cache window reaches.
+///
+/// The small slack keeps the frame the playhead is about to leave (and its
+/// neighbours) alive across a display tick while still letting everything
+/// older be evicted first under cache pressure.
+pub const PROTECTED_SLACK_SECS: f64 = 0.30;
 
 const EPSILON: f64 = 1e-4;
+
+/// How far ahead of the playhead, in seconds, a preview pump may decode.
+///
+/// The frame-count request is converted with the source frame step and then
+/// capped at [`MAX_PREVIEW_LEAD_SECS`], so a 10 fps webcam no longer runs
+/// 4.7 s ahead while a 60 fps screen still gets the full 48-frame lead (0.8 s).
+#[must_use]
+pub fn preview_lead_secs(fps: f64, look_ahead_frames: usize) -> f64 {
+    let frame_step = if fps.is_finite() && fps > 0.0 {
+        1.0 / fps
+    } else {
+        1.0 / 30.0
+    };
+    let frames = look_ahead_frames.max(DEFAULT_LOOK_AHEAD_FRAMES);
+    (frame_step * frames as f64).min(MAX_PREVIEW_LEAD_SECS)
+}
+
+/// The cache window a pump protects for `playhead`: `[playhead - slack, playhead + lead]`.
+///
+/// Frames inside the window belong to the imminent playback path, so the cache
+/// evicts everything outside every registered window before touching them.
+#[must_use]
+pub fn protected_window(playhead: f64, lead_secs: f64) -> (f64, f64) {
+    if !playhead.is_finite() {
+        return (0.0, 0.0);
+    }
+    let lead = if lead_secs.is_finite() {
+        lead_secs.max(0.0)
+    } else {
+        0.0
+    };
+    ((playhead - PROTECTED_SLACK_SECS).max(0.0), playhead + lead)
+}
 
 /// A decoded frame's span on the source timeline.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -134,6 +179,30 @@ mod tests {
         assert_eq!(times.len(), 3);
         assert!((times[0] - 1.0 / 30.0).abs() < 1e-5);
         assert!((times[1] - 2.0 / 30.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn preview_lead_is_capped_in_seconds_not_frames() {
+        // A 10.2 fps webcam asking for 48 frames must not run 4.7 s ahead.
+        assert!((preview_lead_secs(10.19, 48) - MAX_PREVIEW_LEAD_SECS).abs() < 1e-9);
+        assert!((preview_lead_secs(23.65, 48) - MAX_PREVIEW_LEAD_SECS).abs() < 1e-9);
+        // 60 fps keeps the full 48-frame lead: 0.8 s, under the cap.
+        assert!((preview_lead_secs(60.0, 48) - 0.8).abs() < 1e-9);
+        // Unknown fps falls back to a 30 fps step, then still caps.
+        assert!((preview_lead_secs(f64::NAN, 48) - MAX_PREVIEW_LEAD_SECS).abs() < 1e-9);
+        // An explicit request above the cap is capped too.
+        assert!((preview_lead_secs(30.0, 480) - MAX_PREVIEW_LEAD_SECS).abs() < 1e-9);
+    }
+
+    #[test]
+    fn protected_window_spans_slack_behind_to_horizon_ahead() {
+        let (start, end) = protected_window(5.0, 1.15);
+        assert!((start - 4.7).abs() < 1e-9);
+        assert!((end - 6.15).abs() < 1e-9);
+        // Near the start of the source the window clamps at zero.
+        let (start, end) = protected_window(0.1, 1.15);
+        assert_eq!(start, 0.0);
+        assert!((end - 1.25).abs() < 1e-9);
     }
 
     #[test]

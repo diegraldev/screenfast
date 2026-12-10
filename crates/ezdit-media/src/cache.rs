@@ -77,6 +77,15 @@ fn timestamp_us(timestamp: f64) -> i64 {
 }
 
 /// A byte-bounded LRU of decoded frames with lease-safe eviction.
+///
+/// Eviction is playhead-aware: each preview pump registers a protected window
+/// (`[playhead - slack, horizon]`) for its asset, and `trim` evicts LRU entries
+/// *outside* every registered window first. Only when the cache is still over
+/// budget after everything outside the windows is gone does it fall back to
+/// the furthest-ahead frame inside a window. Without this, frames a pump
+/// decoded a few seconds ahead aged to LRU-oldest merely because the playhead
+/// had not reached them yet, and a competing pump's inserts evicted them
+/// before playback ever got there (the two-stream lag regression).
 pub(crate) struct FrameCache {
     max_bytes: usize,
     max_entries: usize,
@@ -84,6 +93,8 @@ pub(crate) struct FrameCache {
     tick: u64,
     entries: HashMap<String, Entry>,
     by_asset: HashMap<AssetId, BTreeMap<i64, String>>,
+    /// Per-asset protected `[start, end]` source-time windows, in seconds.
+    protected: HashMap<AssetId, (f64, f64)>,
 }
 
 impl FrameCache {
@@ -96,7 +107,47 @@ impl FrameCache {
             tick: 0,
             entries: HashMap::new(),
             by_asset: HashMap::new(),
+            protected: HashMap::new(),
         }
+    }
+
+    /// Registers (or replaces) the protected window for `asset`.
+    ///
+    /// Frames whose span overlaps `[start, end]` are evicted only after every
+    /// frame outside all protected windows. Bounds are sanitised: a non-finite
+    /// start becomes `0`, a non-finite or backwards end collapses to the start.
+    pub(crate) fn set_protected(&mut self, asset: &AssetId, start: f64, end: f64) {
+        let start = if start.is_finite() {
+            start.max(0.0)
+        } else {
+            0.0
+        };
+        let end = if end.is_finite() {
+            end.max(start)
+        } else {
+            start
+        };
+        self.protected.insert(asset.clone(), (start, end));
+    }
+
+    /// Drops the protected window for `asset` (pump teardown / asset removal).
+    pub(crate) fn clear_protected(&mut self, asset: &AssetId) {
+        self.protected.remove(asset);
+    }
+
+    /// Whether `entry`'s span overlaps its asset's protected window.
+    fn is_protected(&self, entry: &Entry) -> bool {
+        if entry.frame.still {
+            return false;
+        }
+        let Some(&(start, end)) = self.protected.get(&entry.frame.asset_id) else {
+            return false;
+        };
+        let span_start = entry.frame.timestamp;
+        let span_end = span_start + entry.frame.duration.max(0.0);
+        // Overlap test with a small tolerance for frames ending exactly at the
+        // window start or starting exactly at the horizon.
+        span_end >= start - 1e-6 && span_start <= end + 1e-6
     }
 
     /// Returns the number of cached entries.
@@ -232,6 +283,7 @@ impl FrameCache {
 
     /// Drops every frame for an asset. Frames still leased stay alive.
     pub(crate) fn clear_asset(&mut self, asset: &AssetId) {
+        self.protected.remove(asset);
         if let Some(keys) = self.by_asset.remove(asset) {
             for (_, key) in keys {
                 if let Some(entry) = self.entries.remove(&key) {
@@ -245,28 +297,63 @@ impl FrameCache {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.by_asset.clear();
+        self.protected.clear();
         self.bytes = 0;
+    }
+
+    /// Removes one entry and its index rows, keeping the byte count honest.
+    fn remove_entry(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.bytes = self.bytes.saturating_sub(entry.bytes);
+            if let Some(keys) = self.by_asset.get_mut(&entry.frame.asset_id) {
+                keys.remove(&entry.ts_us);
+                if keys.is_empty() {
+                    self.by_asset.remove(&entry.frame.asset_id);
+                }
+            }
+        }
     }
 
     fn trim(&mut self) {
         while self.bytes > self.max_bytes || self.entries.len() > self.max_entries {
-            let Some(key) = self
+            // Phase 1: least-recently-used frame outside every protected window.
+            // Frames behind a playhead (or beyond its horizon) give way before
+            // any frame the playhead is about to need.
+            let outside = self
                 .entries
                 .iter()
+                .filter(|(_, entry)| !self.is_protected(entry))
                 .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone())
-            else {
+                .map(|(key, _)| key.clone());
+            let key = match outside {
+                Some(key) => Some(key),
+                None => {
+                    // Phase 2 (fallback): everything left is protected and the
+                    // protected working set alone exceeds the budget. Evict the
+                    // frame furthest ahead of its window start — the playback
+                    // path reaches it last, and the pump re-decodes it on demand.
+                    self.entries
+                        .iter()
+                        .max_by(|(left_key, left), (right_key, right)| {
+                            let ahead = |entry: &Entry| {
+                                let start = self
+                                    .protected
+                                    .get(&entry.frame.asset_id)
+                                    .map_or(0.0, |(start, _)| *start);
+                                entry.frame.timestamp - start
+                            };
+                            ahead(left)
+                                .total_cmp(&ahead(right))
+                                .then_with(|| right.last_used.cmp(&left.last_used))
+                                .then_with(|| left_key.cmp(right_key))
+                        })
+                        .map(|(key, _)| key.clone())
+                }
+            };
+            let Some(key) = key else {
                 break;
             };
-            if let Some(entry) = self.entries.remove(&key) {
-                self.bytes = self.bytes.saturating_sub(entry.bytes);
-                if let Some(keys) = self.by_asset.get_mut(&entry.frame.asset_id) {
-                    keys.remove(&entry.ts_us);
-                    if keys.is_empty() {
-                        self.by_asset.remove(&entry.frame.asset_id);
-                    }
-                }
-            }
+            self.remove_entry(&key);
         }
     }
 }
@@ -346,6 +433,105 @@ mod tests {
             "frames after the playhead are ignored"
         );
         assert!(cache.at_or_before(&AssetId::from("a"), 0.5).is_none());
+    }
+
+    #[test]
+    fn protected_window_survives_competing_inserts_behind_frames_evicted_first() {
+        // Regression test for the two-stream lag: asset "a" decoded frames a
+        // moment ahead of its playhead at 5.0 s; asset "b" then churns the
+        // shared cache. The ahead frames are the LRU-oldest (inserted first,
+        // not yet played), so plain LRU evicted them before the playhead
+        // arrived. With a registered window they must survive while the
+        // frames behind the playhead (and b's own older frames) go first.
+        let options = MediaEngineOptions {
+            max_frame_bytes: 16 * 5,
+            max_frame_entries: 100,
+            ..MediaEngineOptions::default()
+        };
+        let mut cache = FrameCache::new(&options);
+        cache.set_protected(&AssetId::from("a"), 5.0, 7.0);
+        for t in [1.0, 2.0, 5.0, 5.5, 6.0] {
+            cache.insert(frame("a", t, 2, 2)).unwrap();
+        }
+        assert_eq!(cache.len(), 5);
+
+        // One competing insert: a behind-playhead frame goes, ahead frames stay.
+        cache.insert(frame("b", 1.0, 2, 2)).unwrap();
+        assert!(
+            cache.find(&AssetId::from("a"), 1.0).is_none(),
+            "behind frame evicted first"
+        );
+        assert!(cache.find(&AssetId::from("a"), 5.0).is_some());
+        assert!(cache.find(&AssetId::from("a"), 5.5).is_some());
+        assert!(cache.find(&AssetId::from("a"), 6.0).is_some());
+
+        // More competing inserts: the other behind frame, then b's oldest.
+        cache.insert(frame("b", 2.0, 2, 2)).unwrap();
+        cache.insert(frame("b", 3.0, 2, 2)).unwrap();
+        assert!(cache.find(&AssetId::from("a"), 2.0).is_none());
+        assert!(
+            cache.find(&AssetId::from("b"), 1.0).is_none(),
+            "b has no window: plain LRU"
+        );
+        assert!(cache.find(&AssetId::from("b"), 3.0).is_some());
+        for t in [5.0, 5.5, 6.0] {
+            assert!(
+                cache.find(&AssetId::from("a"), t).is_some(),
+                "protected frame at {t} must survive heavy competing inserts"
+            );
+        }
+        assert!(cache.bytes() <= 16 * 5);
+    }
+
+    #[test]
+    fn trim_falls_back_to_furthest_ahead_inside_window() {
+        // When the protected working set alone exceeds the budget, the frame
+        // furthest ahead of its window start is sacrificed first — not the
+        // frame nearest the playhead.
+        let options = MediaEngineOptions {
+            max_frame_bytes: 16 * 3,
+            max_frame_entries: 100,
+            ..MediaEngineOptions::default()
+        };
+        let mut cache = FrameCache::new(&options);
+        cache.set_protected(&AssetId::from("a"), 5.0, 8.0);
+        for t in [5.0, 6.0, 7.0] {
+            cache.insert(frame("a", t, 2, 2)).unwrap();
+        }
+        cache.insert(frame("a", 5.5, 2, 2)).unwrap();
+        assert_eq!(cache.len(), 3);
+        assert!(
+            cache.find(&AssetId::from("a"), 7.0).is_none(),
+            "furthest ahead evicted"
+        );
+        assert!(cache.find(&AssetId::from("a"), 5.0).is_some());
+        assert!(cache.find(&AssetId::from("a"), 6.0).is_some());
+    }
+
+    #[test]
+    fn clearing_protection_restores_plain_lru() {
+        let options = MediaEngineOptions {
+            max_frame_bytes: 16 * 2,
+            max_frame_entries: 100,
+            ..MediaEngineOptions::default()
+        };
+        let mut cache = FrameCache::new(&options);
+        cache.set_protected(&AssetId::from("a"), 5.0, 7.0);
+        cache.insert(frame("a", 5.0, 2, 2)).unwrap();
+        cache.clear_protected(&AssetId::from("a"));
+        cache.insert(frame("b", 1.0, 2, 2)).unwrap();
+        cache.insert(frame("b", 2.0, 2, 2)).unwrap();
+        assert!(
+            cache.find(&AssetId::from("a"), 5.0).is_none(),
+            "unprotected again: LRU evicts it"
+        );
+        // clear_asset also drops the registration.
+        cache.set_protected(&AssetId::from("a"), 5.0, 7.0);
+        cache.clear_asset(&AssetId::from("a"));
+        cache.insert(frame("a", 5.0, 2, 2)).unwrap();
+        cache.insert(frame("b", 3.0, 2, 2)).unwrap();
+        cache.insert(frame("b", 4.0, 2, 2)).unwrap();
+        assert!(cache.find(&AssetId::from("a"), 5.0).is_none());
     }
 
     #[test]

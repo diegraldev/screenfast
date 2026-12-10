@@ -4,7 +4,7 @@ use crate::audio as audio_decode;
 use crate::cache::{CachedFrame, FrameCache};
 use crate::decode::{DecodeWorker, DecodedFrame, MAX_SEQUENTIAL_GAP, SeekMode};
 use crate::filmstrip_math;
-use crate::frame_math::{DEFAULT_LOOK_AHEAD_FRAMES, clamp_time, frame_covers};
+use crate::frame_math::{clamp_time, frame_covers, preview_lead_secs, protected_window};
 use crate::{
     AssetMetadata, AssetMetadata as Metadata, AudioBuffer, AudioDecodeOptions, Filmstrip,
     FilmstripOptions, FrameLease, MediaEngineOptions, MediaError, MediaKind, MediaProvider,
@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 static IMPORT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -47,6 +48,10 @@ pub struct MediaEngine {
 /// thread. A new playhead only raises the horizon, so decode progress is never thrown away and a
 /// slightly late pump still catches up instead of restarting from a keyframe.
 struct PreviewPump {
+    /// Asset this pump decodes; keys its protected cache window.
+    asset: AssetId,
+    /// Shared frame cache, so the pump can register/clear its protected window.
+    cache: Arc<Mutex<FrameCache>>,
     /// Highest requested horizon, in source seconds.
     horizon: Mutex<Option<f64>>,
     /// Last playhead reported by the preview, so a seek backwards can be told apart from a
@@ -55,6 +60,11 @@ struct PreviewPump {
     /// The preview found a gap ahead of the playhead (a frame the pump already passed was
     /// evicted from the shared cache): restart the decode cursor at the playhead.
     reset_cursor: AtomicBool,
+    /// Latch of the last gap-seek rescue issued: `(issued_at, target)`. While a
+    /// rescue is in flight (inside the throttle window and covering the new
+    /// target) further gap-seeks are suppressed instead of spamming the pump
+    /// with a cursor reset — and a decoder seek — on every display frame.
+    gap_seek_latch: Mutex<Option<(Instant, f64)>>,
     /// A request arrived and the pump has not picked it up yet.
     pending: Mutex<bool>,
     wake: Condvar,
@@ -74,6 +84,37 @@ const SEEK_BACK_RESET: f64 = 0.1;
 /// How far behind the playhead a cached frame may end before the preview asks the pump to
 /// re-decode from the playhead (see [`PreviewPump::request_seek`]).
 const PREVIEW_GAP_SEEK_SECS: f64 = 0.25;
+
+/// Minimum spacing between gap-seek rescues from one pump. The preview calls
+/// `preview_frame` every display frame, so an unthrottled rescue re-armed the
+/// pump's cursor reset (and forced a decoder seek) ~60 times a second while a
+/// gap persisted — the pump kept restarting instead of catching up, which is
+/// what turned a single evicted frame into a ~500 ms freeze. A real user seek
+/// does not go through this path: `request` detects the playhead jump itself
+/// and wakes the pump immediately regardless of the latch.
+const GAP_SEEK_THROTTLE: Duration = Duration::from_millis(250);
+
+/// Decides whether a gap-seek rescue for `target` may be issued now.
+///
+/// Suppressed only while the previous rescue is still inside
+/// [`GAP_SEEK_THROTTLE`] *and* its protected window covers `target` — that
+/// rescue is already decoding toward a horizon past it. A target outside the
+/// in-flight window (a far scrub) or an expired latch issues immediately.
+fn gap_seek_allowed(
+    last: Option<(Instant, f64)>,
+    now: Instant,
+    target: f64,
+    lead_secs: f64,
+) -> bool {
+    let Some((issued_at, seek_target)) = last else {
+        return true;
+    };
+    if now.duration_since(issued_at) >= GAP_SEEK_THROTTLE {
+        return true;
+    }
+    let (window_start, window_end) = protected_window(seek_target, lead_secs);
+    target < window_start || target > window_end
+}
 
 /// Decides whether the pump's decode cursor must restart at `desired`.
 ///
@@ -115,11 +156,17 @@ impl PreviewPump {
         look_ahead: usize,
     ) -> Arc<Self> {
         let frame_step = 1.0 / fps.max(1.0);
-        let lead_secs = frame_step * look_ahead.max(DEFAULT_LOOK_AHEAD_FRAMES) as f64;
+        // Cap the lead in seconds: at a 10 fps webcam's step, 48 frames is
+        // 4.7 s of lookahead whose bytes starved the shared cache (and whose
+        // frames aged out before the playhead reached them).
+        let lead_secs = preview_lead_secs(fps, look_ahead);
         let pump = Arc::new(Self {
+            asset: asset.clone(),
+            cache: Arc::clone(&cache),
             horizon: Mutex::new(None),
             last_playhead: Mutex::new(None),
             reset_cursor: AtomicBool::new(false),
+            gap_seek_latch: Mutex::new(None),
             pending: Mutex::new(false),
             wake: Condvar::new(),
             stopped: AtomicBool::new(false),
@@ -228,25 +275,51 @@ impl PreviewPump {
         let changed = seeked_back || current.is_none_or(|prev| (next - prev).abs() > 1e-6);
         *current = Some(next);
         drop(current);
+        // Keep the cache informed on every tick (covering pause, where the
+        // playhead repeats): the window slides with the playhead, so frames
+        // the pump is about to decode are protected before the next insert.
+        self.register_protected(playhead);
         if changed {
             *self.pending.lock() = true;
             self.wake.notify_one();
         }
     }
 
+    /// Registers this pump's protected cache window for `playhead`.
+    fn register_protected(&self, playhead: f64) {
+        let (start, end) = protected_window(playhead, self.lead_secs);
+        self.cache.lock().set_protected(&self.asset, start, end);
+    }
+
     /// Restarts decoding at `playhead`: used when the cached frame at the playhead is missing
     /// even though the pump already decoded past it (the shared cache evicted it under pressure
     /// from another asset's pump). Without this the cursor never revisits the gap and the layer
     /// freezes on the last surviving frame.
-    fn request_seek(&self, playhead: f64) {
+    ///
+    /// Throttled to at most one rescue per [`GAP_SEEK_THROTTLE`] per pump while
+    /// an earlier rescue's window still covers `playhead`: the preview calls
+    /// this on every stale display frame, and an unthrottled reset forced a
+    /// fresh decoder seek each time, so the pump never caught up (seek storm).
+    /// Returns `true` when the rescue was actually issued.
+    fn request_seek(&self, playhead: f64) -> bool {
         if self.stopped.load(Ordering::Relaxed) {
-            return;
+            return false;
+        }
+        let now = Instant::now();
+        {
+            let mut latch = self.gap_seek_latch.lock();
+            if !gap_seek_allowed(*latch, now, playhead, self.lead_secs) {
+                return false;
+            }
+            *latch = Some((now, playhead));
         }
         *self.last_playhead.lock() = Some(playhead);
         *self.horizon.lock() = Some(playhead + self.lead_secs);
+        self.register_protected(playhead);
         self.reset_cursor.store(true, Ordering::Relaxed);
         *self.pending.lock() = true;
         self.wake.notify_one();
+        true
     }
 
     fn current_horizon(&self) -> f64 {
@@ -268,6 +341,9 @@ impl PreviewPump {
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
+        // Teardown: surrender the protected window so a dead pump's frames are
+        // evictable immediately instead of lingering as untouchable.
+        self.cache.lock().clear_protected(&self.asset);
         self.wake.notify_all();
     }
 }
@@ -828,6 +904,61 @@ mod tests {
         // No cursor yet always resets.
         assert!(pump_should_reset(None, None, 0.0));
         assert!(pump_should_reset(None, Some(3.0), 3.0));
+    }
+
+    #[test]
+    fn gap_seek_is_throttled_while_a_rescue_is_in_flight() {
+        let lead = 1.15;
+        let issued = Instant::now();
+        // No previous rescue: always allowed.
+        assert!(gap_seek_allowed(None, issued, 5.0, lead));
+        let last = Some((issued, 5.0));
+        // Same target a display frame later: suppressed (already in flight).
+        assert!(!gap_seek_allowed(
+            last,
+            issued + Duration::from_millis(16),
+            5.0,
+            lead
+        ));
+        // Playhead advanced but still inside the rescue horizon: suppressed.
+        assert!(!gap_seek_allowed(
+            last,
+            issued + Duration::from_millis(100),
+            5.2,
+            lead
+        ));
+        assert!(!gap_seek_allowed(
+            last,
+            issued + Duration::from_millis(249),
+            5.9,
+            lead
+        ));
+        // A far target outside the in-flight window issues immediately.
+        assert!(gap_seek_allowed(
+            last,
+            issued + Duration::from_millis(16),
+            9.0,
+            lead
+        ));
+        assert!(gap_seek_allowed(
+            last,
+            issued + Duration::from_millis(16),
+            3.0,
+            lead
+        ));
+        // After the throttle window the latch expires and a rescue re-issues.
+        assert!(gap_seek_allowed(
+            last,
+            issued + Duration::from_millis(250),
+            5.0,
+            lead
+        ));
+        assert!(gap_seek_allowed(
+            last,
+            issued + Duration::from_secs(2),
+            5.0,
+            lead
+        ));
     }
 
     #[test]
