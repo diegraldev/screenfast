@@ -9,6 +9,7 @@
 //! key so the dialog and [`crate::export_project`] never probe twice.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
@@ -83,6 +84,190 @@ pub fn reset_capability_cache() {
     if let Ok(mut cache) = cache().lock() {
         cache.clear();
     }
+}
+
+/// On-disk encoder capability cache, so a cold process does not re-probe
+/// every FFmpeg encoder (~0.5–1.5 s of test encodes) on every export.
+///
+/// The file is keyed by the FFmpeg version string plus a GPU/OS fingerprint:
+/// a hit is only trusted when both match this machine exactly, and the export
+/// path keeps its runtime fallback chain if a cached encoder ever fails at
+/// spawn. Location: `$EZDIT_ENCODER_CACHE_DIR`, else
+/// `<cache home>/screenfast/encoder_caps_v1.json` (`$XDG_CACHE_HOME` or
+/// `~/.cache` on Linux, `~/Library/Caches` on macOS, `%LOCALAPPDATA%` on
+/// Windows). Set `EZDIT_DISABLE_ENCODER_DISK_CACHE=1` to opt out.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct DiskCapCache {
+    version: u32,
+    ffmpeg_version: String,
+    gpu_fingerprint: String,
+    entries: HashMap<String, ExportCapabilities>,
+}
+
+const DISK_CACHE_VERSION: u32 = 1;
+
+/// The folder holding the persistent encoder capability cache.
+#[must_use]
+pub fn encoder_cache_dir() -> PathBuf {
+    if let Some(value) = std::env::var_os("EZDIT_ENCODER_CACHE_DIR") {
+        return PathBuf::from(value);
+    }
+    if let Some(value) = std::env::var_os("EZDIT_CACHE_DIR") {
+        return PathBuf::from(value).join("screenfast");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Caches")
+            .join("screenfast");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("screenfast");
+    }
+    if let Some(value) = std::env::var_os("XDG_CACHE_HOME") {
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            return path.join("screenfast");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".cache").join("screenfast");
+    }
+    std::env::temp_dir().join("screenfast")
+}
+
+/// The persistent encoder capability cache file.
+#[must_use]
+pub fn encoder_cache_path() -> PathBuf {
+    encoder_cache_dir().join("encoder_caps_v1.json")
+}
+
+fn disk_cache_enabled() -> bool {
+    std::env::var_os("EZDIT_DISABLE_ENCODER_DISK_CACHE")
+        .is_none_or(|value| value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false"))
+}
+
+fn ffmpeg_version_string() -> String {
+    Command::new("ffmpeg")
+        .args(["-hide_banner", "-version"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        })
+        .unwrap_or_default()
+}
+
+/// Extracts `<key>ProductVersion</key>`'s value from a SystemVersion.plist.
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_version(plist: &str) -> Option<String> {
+    let key = "<key>ProductVersion</key>";
+    let start = plist.find(key)? + key.len();
+    let rest = &plist[start..];
+    let open = rest.find("<string>")? + "<string>".len();
+    let close = rest[open..].find("</string>")? + open;
+    Some(rest[open..close].trim().to_owned())
+}
+
+/// A fingerprint of the GPU hardware (and OS version off Linux), so a cached
+/// probe is never trusted on different hardware than it was measured on.
+#[must_use]
+pub fn gpu_fingerprint() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let mut nodes: Vec<(String, String)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("renderD") {
+                    continue;
+                }
+                let device = entry.path().join("device");
+                let mut pair = String::new();
+                if let Ok(vendor) = std::fs::read_to_string(device.join("vendor")) {
+                    pair.push_str(vendor.trim());
+                }
+                pair.push(':');
+                if let Ok(device_id) = std::fs::read_to_string(device.join("device")) {
+                    pair.push_str(device_id.trim());
+                }
+                nodes.push((name, pair));
+            }
+        }
+        nodes.sort();
+        if !nodes.is_empty() {
+            return nodes
+                .iter()
+                .map(|(name, pair)| format!("{name}={pair}"))
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(plist) = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist")
+        && let Some(version) = parse_macos_version(&plist)
+    {
+        return format!("macos-{version}");
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(os) = std::env::var_os("OS") {
+        return format!(
+            "windows-{}-{}",
+            os.to_string_lossy(),
+            std::env::var("PROCESSOR_ARCHITECTURE").unwrap_or_default()
+        );
+    }
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn load_disk_entries_at(
+    path: &std::path::Path,
+    ffmpeg_version: &str,
+    fingerprint: &str,
+) -> Option<HashMap<String, ExportCapabilities>> {
+    let raw = std::fs::read(path).ok()?;
+    let parsed: DiskCapCache = serde_json::from_slice(&raw).ok()?;
+    if parsed.version == DISK_CACHE_VERSION
+        && parsed.ffmpeg_version == ffmpeg_version
+        && parsed.gpu_fingerprint == fingerprint
+        && !ffmpeg_version.is_empty()
+    {
+        Some(parsed.entries)
+    } else {
+        None
+    }
+}
+
+fn save_disk_entries_at(
+    path: &std::path::Path,
+    ffmpeg_version: &str,
+    fingerprint: &str,
+    entries: &HashMap<String, ExportCapabilities>,
+) -> Result<(), String> {
+    let parent = path.parent().ok_or("encoder cache path has no folder")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    let payload = DiskCapCache {
+        version: DISK_CACHE_VERSION,
+        ffmpeg_version: ffmpeg_version.to_owned(),
+        gpu_fingerprint: fingerprint.to_owned(),
+        entries: entries.clone(),
+    };
+    let raw = serde_json::to_vec_pretty(&payload)
+        .map_err(|error| format!("could not encode the encoder cache: {error}"))?;
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, &raw)
+        .map_err(|error| format!("could not write {}: {error}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|error| format!("could not store {}: {error}", path.display()))
 }
 
 /// Ordered candidates for a container preference.
@@ -724,6 +909,11 @@ fn detect(options: &CapabilityOptions) -> ExportCapabilities {
 }
 
 /// Probes available encoders for the requested settings.
+///
+/// In-memory hits are free. On a miss the persistent disk cache is consulted
+/// first (same FFmpeg version + same GPU fingerprint → reuse, no test
+/// encodes); only a genuine miss runs the full probe, whose result is then
+/// persisted for the next cold process.
 #[must_use]
 pub fn probe_capabilities(options: &CapabilityOptions) -> ExportCapabilities {
     let key = probe_key(options);
@@ -732,9 +922,34 @@ pub fn probe_capabilities(options: &CapabilityOptions) -> ExportCapabilities {
     {
         return hit.clone();
     }
+
+    let use_disk = disk_cache_enabled();
+    let ffmpeg_version = use_disk.then(ffmpeg_version_string).unwrap_or_default();
+    let fingerprint = use_disk.then(gpu_fingerprint).unwrap_or_default();
+    let path = encoder_cache_path();
+    let mut disk_entries = if use_disk && !ffmpeg_version.is_empty() {
+        load_disk_entries_at(&path, &ffmpeg_version, &fingerprint)
+    } else {
+        None
+    };
+    if let Some(hit) = disk_entries.as_ref().and_then(|entries| entries.get(&key)) {
+        let hit = hit.clone();
+        if let Ok(mut cache) = cache().lock() {
+            cache.insert(key, hit.clone());
+        }
+        return hit;
+    }
+
     let result = detect(options);
     if let Ok(mut cache) = cache().lock() {
-        cache.insert(key, result.clone());
+        cache.insert(key.clone(), result.clone());
+    }
+    if use_disk && !ffmpeg_version.is_empty() {
+        let mut entries = disk_entries.take().unwrap_or_default();
+        entries.insert(key, result.clone());
+        if let Err(error) = save_disk_entries_at(&path, &ffmpeg_version, &fingerprint, &entries) {
+            tracing::debug!(%error, "the encoder capability cache could not be saved");
+        }
     }
     result
 }
@@ -890,6 +1105,55 @@ mod tests {
         let encoders: Vec<&str> = fallbacks.iter().map(|plan| plan.encoder.as_str()).collect();
         assert!(encoders.contains(&"libx264"), "{encoders:?}");
         assert!(!encoders.contains(&"h264_nvenc"));
+    }
+
+    #[test]
+    fn macos_version_parses_from_system_version_plist() {
+        let plist = "<key>ProductVersion</key><string>15.5</string>";
+        assert_eq!(parse_macos_version(plist).as_deref(), Some("15.5"));
+        assert_eq!(parse_macos_version("<key>Other</key>"), None);
+    }
+
+    #[test]
+    fn disk_cache_roundtrips_only_on_matching_fingerprints() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ezdit-encoder-cache-{}-{stamp}",
+            std::process::id()
+        ));
+        let path = dir.join("encoder_caps_v1.json");
+        let mut entries = HashMap::new();
+        entries.insert(
+            "key".to_owned(),
+            ExportCapabilities {
+                available: true,
+                chosen: None,
+                candidates: Vec::new(),
+                fallbacks: Vec::new(),
+                notes: Vec::new(),
+            },
+        );
+        save_disk_entries_at(
+            &path,
+            "ffmpeg version 9.1",
+            "renderD128=0x10de:0x2c02",
+            &entries,
+        )
+        .expect("save disk cache");
+        let hit = load_disk_entries_at(&path, "ffmpeg version 9.1", "renderD128=0x10de:0x2c02");
+        assert_eq!(hit.expect("same fingerprint hits").len(), 1);
+        assert!(
+            load_disk_entries_at(&path, "ffmpeg version 9.2", "renderD128=0x10de:0x2c02").is_none(),
+            "a different FFmpeg build must re-probe"
+        );
+        assert!(
+            load_disk_entries_at(&path, "ffmpeg version 9.1", "renderD129=0x8086:0x9a49").is_none(),
+            "different GPU hardware must re-probe"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

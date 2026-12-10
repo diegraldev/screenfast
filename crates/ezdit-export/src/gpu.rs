@@ -1,15 +1,23 @@
 //! GPU NV12 conversion and triple-buffered readback.
 //!
 //! Spike S3 validated the design: the compositor renders RGBA into an offscreen target, two
-//! compute passes write packed BT.709 NV12 into one storage buffer, and three staging buffers keep
-//! mapping, encoding and submission overlapped. One tight `memcpy` per frame reaches the encoder.
+//! compute passes write packed BT.709 NV12 into one storage buffer, and a 2-slot
+//! double-buffered staging ring keeps mapping, encoding and submission overlapped: frame
+//! `i`'s render+copy is submitted into slot `i % 2` *before* slot `(i - 1) % 2` is mapped,
+//! copied out and piped to FFmpeg, so the GPU conversion of the next frame runs while the
+//! CPU hands the previous one to the encoder. One tight `memcpy` per frame reaches it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::ExportError;
 
-const SLOTS: usize = 3;
+/// Staging slots in the double-buffered readback ring: while slot A is being
+/// mapped and copied to the encoder, slot B is already receiving frame `i`'s
+/// GPU conversion. Two slots are enough because every queue submission is
+/// ordered — the conversion for frame `i` is queued before the compositor
+/// pass for frame `i + 1` overwrites the shared offscreen target.
+const SLOTS: usize = 2;
 
 struct MapState {
     done: AtomicUsize,

@@ -701,6 +701,14 @@ impl Default for PreviewCompositor {
     }
 }
 
+/// Whether a project has nothing for the GPU compositor to draw: no clips
+/// and no background media. Pure state reads only — the empty stage's welcome
+/// hero (Record/Import) covers the slot in that case.
+fn project_is_visually_empty(app: &App) -> bool {
+    let project = app.store.project();
+    project.clips().next().is_none() && project.background.asset_id.is_none()
+}
+
 impl RuneCompositor<App> for PreviewCompositor {
     fn render(&mut self, f: &mut Frame<'_, App>) {
         // Copy the slot geometry out before borrowing app state mutably.
@@ -710,6 +718,18 @@ impl RuneCompositor<App> for PreviewCompositor {
             f.draw_ui();
             return;
         };
+
+        // Cold start: an empty project has nothing to composite (the welcome
+        // hero covers the stage), so do not compile the whole wgpu pipeline
+        // set (background/layer/blur/cursor/caption/keystroke/post/present)
+        // before the first frame paints. GPU resources are created lazily by
+        // `ensure_gpu` on the first non-empty frame instead.
+        if self.compositor.is_none() && project_is_visually_empty(&f.rt.state) {
+            self.playing = f.rt.state.transport.is_playing();
+            self.drew = false;
+            f.draw_ui();
+            return;
+        }
 
         if let Err(error) = self.ensure_gpu(f) {
             f.rt.state.preview.status = Some(error);
@@ -996,6 +1016,36 @@ impl Blit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_project_defers_the_gpu_compositor() {
+        use ezdit_model::{ProjectId, Store as DocStore};
+        // The shipped empty project (no clips, no background media) must not
+        // force wgpu pipeline compilation before the first frame: the welcome
+        // hero covers the stage. The demo fixture (with clips) is not empty,
+        // and a background asset makes even a clipless project worth drawing.
+        let mut app = App::new();
+        assert!(
+            !project_is_visually_empty(&app),
+            "the demo fixture has clips to composite"
+        );
+        app.store = DocStore::new(Project::blank(ProjectId::from("empty"), "Untitled"));
+        assert!(
+            project_is_visually_empty(&app),
+            "no clips and no background media is visually empty"
+        );
+        app.store.execute(
+            "Set background",
+            Box::new(|project| {
+                project.background.asset_id = Some(AssetId::from("bg-img-aurora"));
+                true
+            }),
+        );
+        assert!(
+            !project_is_visually_empty(&app),
+            "a background asset is worth compositing"
+        );
+    }
 
     #[test]
     fn signature_quantization_is_stable_within_one_quantum() {

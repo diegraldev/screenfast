@@ -638,6 +638,12 @@ impl MediaLibrary {
         self.thumbs.stop();
     }
 
+    /// Shares the editor's media engine with the thumbnail worker, so the
+    /// bin does not spin up a second engine (cache + decoder threads).
+    pub fn set_media_engine(&mut self, engine: std::sync::Arc<ezdit_media::MediaEngine>) {
+        self.thumbs.set_engine(engine);
+    }
+
     /// Tracks which card the pointer is over, for its hover controls.
     pub fn set_hovered(&mut self, id: Option<AssetId>) {
         self.hovered = id;

@@ -21,6 +21,7 @@ ezdit-autoedit.workspace = true
 ezdit-render.workspace = true
 ezdit-audio.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 wgpu.workspace = true

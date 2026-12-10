@@ -102,6 +102,10 @@ pub struct Perf {
 /// Refresh interval for the perf overlay (~4 Hz).
 pub const PERF_REFRESH_SECS: f64 = 0.25;
 
+/// Paused idle time after which the decoded-frame cache is trimmed down to
+/// the frame on screen (see `MediaEngine::trim_idle_cache`).
+pub const IDLE_TRIM_SECS: f64 = 20.0;
+
 /// Whether the perf overlay is due a redraw at `clock` given its last refresh.
 #[must_use]
 pub fn perf_due(open: bool, last_refresh: f64, clock: f64) -> bool {
@@ -231,6 +235,10 @@ pub struct App {
     resize: Resize,
     resize_origin: f32,
     last_clock: f64,
+    /// UI clock of the last play/scrub/edit activity (idle cache trim input).
+    last_activity_clock: f64,
+    /// Whether the idle cache trim already ran for this idle stretch.
+    idle_trimmed: bool,
 }
 
 impl App {
@@ -264,19 +272,13 @@ impl App {
             f64::from(project.canvas.height),
         );
         preview.set_media_engine(Arc::clone(&media_engine));
-        // Materialise the embedded click/typing beds and register them with
-        // the engine. Playback/export also decode the embedded bytes
-        // directly, so SFX stay audible even if this prep fails.
-        if let Err(error) = engines::ensure_bundled_sfx_registered(&media_engine, &app_data) {
-            tracing::warn!(%error, "bundled SFX sounds could not be prepared on disk");
-        }
-        // Same treatment for the built-in Canvas backgrounds: embedded bytes
-        // materialised under <app_data>/backgrounds/ and registered by their
-        // deterministic `bg-…` ids, so the presets work from any directory.
-        if let Err(error) = engines::ensure_bundled_backgrounds_registered(&media_engine, &app_data)
-        {
-            tracing::warn!(%error, "bundled backgrounds could not be prepared on disk");
-        }
+        // Materialise the embedded click/typing beds and Canvas backgrounds
+        // and register them with the engine — on a background thread, so cold
+        // start never blocks on writing ~1.2 MB of bundled files or probing
+        // registrations before the first frame. SFX playback/export decode
+        // the embedded bytes directly, and export materialises a background
+        // preset on demand, so nothing audible or visual waits on this.
+        engines::spawn_bundled_assets_materialisation(Arc::clone(&media_engine), app_data.clone());
         let settings = load_settings(&app_data);
         let save_enabled = settings.0;
         let shell_settings = settings.1;
@@ -318,7 +320,13 @@ impl App {
             toasts: Toasts::default(),
             commands: Vec::new(),
             recording: false,
-            media_library: build_media_library(&project_arc, None),
+            media_library: {
+                // The bin's thumbnail worker shares the one media engine
+                // instead of creating a second cached engine of its own.
+                let mut library = build_media_library(&project_arc, None);
+                library.set_media_engine(Arc::clone(&media_engine));
+                library
+            },
             media_engine,
             inspector_ui: inspector::InspectorUi::new(),
             project_menu_state: ProjectMenu::default(),
@@ -365,6 +373,8 @@ impl App {
             resize: Resize::None,
             resize_origin: 0.0,
             last_clock: 0.0,
+            last_activity_clock: 0.0,
+            idle_trimmed: false,
         };
         app.last_project_arc = app.store.project_arc();
         // Auto-fit starts from the needed height for this document, so the very first
@@ -1007,6 +1017,8 @@ impl App {
         }
         let name = project.name.clone();
         self.media_library = build_media_library(&project, Some(&bundle_root));
+        self.media_library
+            .set_media_engine(Arc::clone(&self.media_engine));
         self.telemetry_by_clip.clear();
         self.store.load_project(project);
         self.transport.set_duration(self.store.project().duration());
@@ -2825,6 +2837,8 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         };
     }
     let mut changed = false;
+    // Any play/scrub/edit/worker activity postpones the idle cache trim.
+    let mut activity = false;
 
     // Sync the legacy export_open flag with the dialog state (tests and
     // older handlers still flip the bool).
@@ -2848,6 +2862,7 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     if app.media_library.tick(clock) {
         changed = true;
+        activity = true;
     }
 
     // Project menu actions queued by the popover go to the library worker.
@@ -2860,12 +2875,14 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     while let Ok(event) = app.events_rx.try_recv() {
         app.handle_worker_event(event);
         changed = true;
+        activity = true;
     }
     // Drain recorder events.
     if let Some(receiver) = app.recorder_events_rx.take() {
         while let Ok(event) = receiver.try_recv() {
             app.handle_recorder_event(event);
             changed = true;
+            activity = true;
         }
         app.recorder_events_rx = Some(receiver);
     }
@@ -2884,6 +2901,7 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     // Autosave: schedule on document change, surface the worker's status.
     let arc = app.store.project_arc();
     if !Arc::ptr_eq(&arc, &app.last_project_arc) {
+        activity = true;
         app.last_project_arc = Arc::clone(&arc);
         // The lane stack follows the document: re-fit before the next view so a fresh
         // recording's tracks are visible without scrolling.
@@ -2965,11 +2983,15 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
             engine.seek(now);
         }
     }
+    if (now - app.last_transport_time).abs() > 1e-9 {
+        activity = true;
+    }
     app.last_transport_time = now;
 
     let duration = app.project_duration();
     if app.timeline.poll(now, dt, duration) {
         changed = true;
+        activity = true;
     }
     if app.toasts.tick(clock) {
         changed = true;
@@ -2985,6 +3007,28 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let time = now;
     if app.preview.tick(time, &app.store, &app.surface, dpr) {
         changed = true;
+    }
+
+    // Idle memory diet: after >20 s paused with no play/scrub/edit or worker
+    // activity, release every cached frame except the one on screen (the
+    // pumps re-decode seamlessly on the next play or scrub). A wake-up is
+    // scheduled for the deadline so the trim runs even when nothing else
+    // polls the UI.
+    if activity || playing {
+        app.last_activity_clock = clock;
+        app.idle_trimmed = false;
+    } else if !app.idle_trimmed {
+        let idle_for = (clock - app.last_activity_clock).max(0.0);
+        if idle_for >= IDLE_TRIM_SECS {
+            let freed = app.media_engine.trim_idle_cache();
+            if freed > 0 {
+                tracing::debug!(freed_bytes = freed, "trimmed idle frame cache");
+            }
+            app.idle_trimmed = true;
+        } else {
+            let remaining = (IDLE_TRIM_SECS - idle_for).clamp(0.05, IDLE_TRIM_SECS);
+            tx.wake_after(std::time::Duration::from_secs_f64(remaining));
+        }
     }
     changed
 }

@@ -5,8 +5,10 @@
 //! Nothing here reads live playback state.
 //!
 //! The architecture is the validated spike S3 design: the compositor renders RGBA into an
-//! offscreen target, two compute passes write packed BT.709 NV12, three staging buffers keep the
-//! readback overlapped with rendering, and FFmpeg muxes a normal container.
+//! offscreen target, two compute passes write packed BT.709 NV12, and a 2-slot
+//! double-buffered staging ring keeps the readback overlapped with rendering — frame `i`
+//! is rendered and copied into staging slot `i % 2` *before* the previous frame is mapped,
+//! copied out and piped to FFmpeg — and FFmpeg muxes a normal container.
 
 #![forbid(unsafe_code)]
 
@@ -38,8 +40,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use capabilities::{
-    CodecCandidateSpec, discover_vaapi_device, parse_encoder_list, plan_codec_candidates,
-    probe_capabilities, reset_capability_cache, select_supported_plan, select_vaapi_device,
+    CodecCandidateSpec, discover_vaapi_device, encoder_cache_dir, encoder_cache_path,
+    gpu_fingerprint, parse_encoder_list, plan_codec_candidates, probe_capabilities,
+    reset_capability_cache, select_supported_plan, select_vaapi_device,
 };
 pub use frames::{ExportFrameSource, FrameRequest, collect_scene_requests, frame_request_key};
 pub use gpu::Nv12Pipeline;
@@ -1158,6 +1161,14 @@ fn render_video(
             .map_err(ExportError::render)?;
         timings.render_ms = timings.render_ms.saturating_add(millis(render_started));
 
+        // Double-buffered handoff: if both staging slots are still in flight,
+        // the oldest finished frame is drained (and piped to FFmpeg) first,
+        // freeing its slot. This frame's conversion is then submitted into the
+        // free slot *before* any completed frame is read below, so the GPU
+        // convert for frame `i` runs while the CPU copies frame `i - 1` out
+        // and hands it to the encoder. Queue ordering makes this safe even
+        // though every frame renders into the same offscreen target: the
+        // convert for `i` was queued before the render pass for `i + 1`.
         if pipeline.free_slot().is_none() {
             let encode_started = Instant::now();
             drain_pending(
@@ -1181,6 +1192,9 @@ fn render_video(
         pipeline.submit(slot, &target.view)?;
         pending.push_back((slot, index));
 
+        // Now read back whichever finished frames are ready — the front of the
+        // queue (frame `i - 1` in steady state), never blocking on frame `i`
+        // itself, whose conversion is still in flight on the GPU.
         pipeline.poll()?;
         let encode_started = Instant::now();
         drain_pending(
@@ -1230,7 +1244,8 @@ fn render_video(
         }
     }
 
-    // 3. Drain every in-flight readback before closing the encoder.
+    // 3. Drain every in-flight readback (flushing the final double-buffer slot)
+    //    before closing the encoder.
     loop {
         pipeline.wait_idle()?;
         if drain_pending(

@@ -388,6 +388,14 @@ impl ThumbnailCache {
         }
     }
 
+    /// Shares the editor's main media engine instead of owning a second one
+    /// (with its own cache budget and decoder workers). The app calls this
+    /// once at startup; isolated uses (tests) fall back to a small lazy
+    /// engine in `engine()` below.
+    pub(crate) fn set_engine(&mut self, engine: Arc<MediaEngine>) {
+        self.engine = Some(engine);
+    }
+
     fn engine(&mut self) -> Arc<MediaEngine> {
         self.engine
             .get_or_insert_with(|| {

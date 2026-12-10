@@ -326,6 +326,11 @@ impl PreviewPump {
         (*self.horizon.lock()).unwrap_or(f64::NEG_INFINITY)
     }
 
+    /// The last playhead this pump was asked to serve, when it has one.
+    fn last_playhead(&self) -> Option<f64> {
+        *self.last_playhead.lock()
+    }
+
     fn wait_for_request(&self) -> Option<f64> {
         let mut pending = self.pending.lock();
         while !*pending && !self.stopped.load(Ordering::Relaxed) {
@@ -479,6 +484,22 @@ impl MediaEngine {
     /// Drops every cached frame. Decoders stay open and refill the cache on demand.
     pub fn clear_cache(&self) {
         self.cache.lock().clear();
+    }
+
+    /// Idle trim: releases every cached frame except the one each preview pump
+    /// is currently displaying (and stills), returning the bytes freed.
+    ///
+    /// Called by the editor after >20 s paused with no scrub/play/edit: a pump
+    /// holds up to `lead_secs` of lookahead per asset, which is pure waste
+    /// while paused. Playback and scrub refill transparently — the pump
+    /// re-decodes from the playhead on the next request.
+    pub fn trim_idle_cache(&self) -> usize {
+        let pumps: Vec<Arc<PreviewPump>> = self.preview_pumps.lock().values().cloned().collect();
+        let keep: Vec<(AssetId, f64)> = pumps
+            .iter()
+            .filter_map(|pump| pump.last_playhead().map(|time| (pump.asset.clone(), time)))
+            .collect();
+        self.cache.lock().trim_idle(&keep)
     }
 
     /// Exact frame with a lease the caller releases when done drawing or uploading.

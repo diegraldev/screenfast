@@ -301,6 +301,43 @@ impl FrameCache {
         self.bytes = 0;
     }
 
+    /// Idle trim: evicts every non-still frame that does not cover one of the
+    /// `keep` points (asset, source time), returning the bytes freed.
+    ///
+    /// Still images are always kept (they are the displayed picture for image
+    /// and background layers and are few). Everything else — lookahead frames
+    /// a pump decoded past a paused playhead, frames from other points of the
+    /// timeline — goes, so a paused editor stops pinning tens of megabytes.
+    /// Leased frames stay alive for their holders; the pump simply re-decodes
+    /// on the next play/scrub.
+    pub(crate) fn trim_idle(&mut self, keep: &[(AssetId, f64)]) -> usize {
+        let keys: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                if entry.frame.still {
+                    return false;
+                }
+                let span = FrameSpan {
+                    timestamp: entry.frame.timestamp,
+                    duration: entry.frame.duration,
+                };
+                !keep.iter().any(|(asset, time)| {
+                    asset == &entry.frame.asset_id && frame_covers(span, *time)
+                })
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut freed = 0_usize;
+        for key in &keys {
+            if let Some(entry) = self.entries.get(key) {
+                freed = freed.saturating_add(entry.bytes);
+            }
+            self.remove_entry(key);
+        }
+        freed
+    }
+
     /// Removes one entry and its index rows, keeping the byte count honest.
     fn remove_entry(&mut self, key: &str) {
         if let Some(entry) = self.entries.remove(key) {
@@ -532,6 +569,27 @@ mod tests {
         cache.insert(frame("b", 3.0, 2, 2)).unwrap();
         cache.insert(frame("b", 4.0, 2, 2)).unwrap();
         assert!(cache.find(&AssetId::from("a"), 5.0).is_none());
+    }
+
+    #[test]
+    fn trim_idle_keeps_only_the_displayed_frame_and_stills() {
+        let options = MediaEngineOptions::default();
+        let mut cache = FrameCache::new(&options);
+        cache.insert(frame("a", 1.0, 2, 2)).unwrap();
+        cache.insert(frame("a", 3.0, 2, 2)).unwrap();
+        cache.insert(frame("a", 5.0, 2, 2)).unwrap();
+        // A still for another asset (timestamp 0, still=true in the fixture).
+        cache.insert(frame("b", 0.0, 2, 2)).unwrap();
+        let before = cache.bytes();
+        let freed = cache.trim_idle(&[(AssetId::from("a"), 3.25)]);
+        assert_eq!(freed, before - cache.bytes());
+        assert!(cache.find(&AssetId::from("a"), 1.0).is_none());
+        assert!(cache.find(&AssetId::from("a"), 3.25).is_some());
+        assert!(cache.find(&AssetId::from("a"), 5.0).is_none());
+        assert!(
+            cache.find(&AssetId::from("b"), 0.0).is_some(),
+            "stills survive an idle trim"
+        );
     }
 
     #[test]

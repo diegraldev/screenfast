@@ -431,6 +431,30 @@ pub fn ensure_bundled_backgrounds_registered(
     Ok(count)
 }
 
+/// Spawns the bundled-assets materialisation on a background thread.
+///
+/// Cold start pays nothing for the embedded SFX beds and background presets:
+/// the thread writes the files under `base_dir` and registers them with the
+/// engine after the window is already up. Playback of SFX decodes the
+/// embedded bytes directly, export materialises a background on demand
+/// ([`EngineExportMedia::frame_lease`]), and a project opened in the first
+/// frames simply retries once registration lands.
+pub fn spawn_bundled_assets_materialisation(engine: Arc<MediaEngine>, base_dir: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("ezdit-bundled-assets".to_owned())
+        .spawn(move || {
+            if let Err(error) = ensure_bundled_sfx_registered(&engine, &base_dir) {
+                tracing::warn!(%error, "bundled SFX sounds could not be prepared on disk");
+            }
+            if let Err(error) = ensure_bundled_backgrounds_registered(&engine, &base_dir) {
+                tracing::warn!(%error, "bundled backgrounds could not be prepared on disk");
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "the bundled-assets thread could not start");
+    }
+}
+
 /// Releases every registered media asset the given project does not use.
 ///
 /// Called when a project is loaded/switched (and would serve a close): the
