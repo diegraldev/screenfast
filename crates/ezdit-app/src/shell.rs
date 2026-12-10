@@ -316,80 +316,6 @@ fn stage(app: &App) -> El {
         .child(transport_bar(app))
 }
 
-/// Aspect presets offered in the preview header.
-const ASPECTS: &[(&str, u32, u32)] = &[
-    ("16:9", 1920, 1080),
-    ("9:16", 1080, 1920),
-    ("1:1", 1080, 1080),
-    ("4:3", 1440, 1080),
-];
-
-fn aspect_index(app: &App) -> usize {
-    let canvas = app.store.project().canvas;
-    let ratio = f64::from(canvas.width) / f64::from(canvas.height.max(1));
-    let wanted = [16.0 / 9.0, 9.0 / 16.0, 1.0, 4.0 / 3.0];
-    wanted
-        .iter()
-        .position(|value| (value - ratio).abs() < 0.02)
-        .unwrap_or(0)
-}
-
-fn header_chip(label: impl Into<String>, key: &'static str) -> El {
-    let p = palette();
-    row()
-        .key(key)
-        .h(20.0)
-        .px(7.0)
-        .radius(5.0)
-        .items_center()
-        .fill(p.sunken)
-        .border(1.0, p.line)
-        .child(
-            text(label.into())
-                .font(TextStyle::new(9.5, 500.0).mono())
-                .color(p.faint),
-        )
-}
-
-fn aspect_switcher(app: &App) -> El {
-    let p = palette();
-    let active = aspect_index(app);
-    let mut group = row()
-        .key("preview/aspect")
-        .role("radiogroup")
-        .gap(2.0)
-        .padding(2.0)
-        .radius(7.0)
-        .fill(p.sunken)
-        .border(1.0, p.line);
-    for (index, (label, width, height)) in ASPECTS.iter().enumerate() {
-        let (label, width, height) = (*label, *width, *height);
-        let on = index == active;
-        group = group.child(
-            el().key(format!("preview/aspect/{index}"))
-                .role("radio")
-                .label(label)
-                .checked(on)
-                .focusable(true)
-                .h(20.0)
-                .px(7.0)
-                .radius(5.0)
-                .items_center()
-                .justify_center()
-                .fill(if on { p.raised } else { rune::Color::default() })
-                .hover_fill(if on { p.raised } else { p.hover })
-                .motion(motion::CONTROL)
-                .on_press(move |s: &mut App| s.set_canvas_aspect(width, height))
-                .child(text(label).font(TextStyle::new(9.5, 520.0)).color(if on {
-                    p.ink
-                } else {
-                    p.faint
-                })),
-        );
-    }
-    group
-}
-
 fn view_pill(
     label: &'static str,
     key: &'static str,
@@ -429,12 +355,8 @@ fn view_pill(
         )
 }
 
-fn preview_header(app: &App) -> El {
+fn preview_header(_app: &App) -> El {
     let p = palette();
-    let canvas = app.store.project().canvas;
-    let manual = app.preview.view.effective().scale;
-    let actual = app.preview.view.is_manual() && (manual - 1.0).abs() < 1e-3;
-    let fit = !app.preview.view.is_manual();
     row()
         .key("preview/header")
         .h(PANEL_HEADER_H)
@@ -449,28 +371,19 @@ fn preview_header(app: &App) -> El {
                 .color(p.muted),
         )
         .child(el().grow(1.0))
-        .child(aspect_switcher(app))
-        .child(header_chip(
-            format!("{}p · {:.0}fps", canvas.height, canvas.fps),
-            "preview/format",
-        ))
-        .child(el().w(1.0).h(16.0).mx(2.0).fill(p.line))
+        // The header carries exactly two actions: Fill the canvas with the primary
+        // video element, or centre it where it is. Zoom/aspect/format clutter lives
+        // in the Canvas tab now.
         .child(
             row()
                 .key("preview/zoom")
                 .gap(2.0)
-                .child(view_pill("Fit", "preview/zoom/fit", fit, |s: &mut App| {
-                    s.preview_fit();
+                .child(view_pill("Fill", "preview/fill", false, |s: &mut App| {
+                    s.preview_fill();
                 }))
                 .child(view_pill(
-                    "100%",
-                    "preview/zoom/actual",
-                    actual,
-                    |s: &mut App| s.preview_actual_size(),
-                ))
-                .child(view_pill(
                     "Center",
-                    "preview/zoom/center",
+                    "preview/center",
                     false,
                     |s: &mut App| s.preview_center(),
                 )),

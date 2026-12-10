@@ -9,13 +9,18 @@
 
 use ezdit_core::{Point, Rect, Size, Viewport};
 use ezdit_editor::preview_gestures::{self, Camera, ResizeHandle, SelectableClip, SnapAxis};
-use ezdit_model::{BlurBlock, BlurBlockId, Clip, ClipId, CropRect, Project, Transform};
+use ezdit_model::{
+    BlurBlock, BlurBlockId, CaptionId, Clip, ClipId, ClipKind, CropRect, KeystrokeChip,
+    KeystrokeId, Project, Transform,
+};
 use rune::tok::TextStyle;
 use rune::{Color, Cursor, Drag, El, Phase, el, row, text};
 
 use crate::app::App;
-use crate::preview::gesture::{Gesture, GestureContext};
-use crate::preview::{apply_blur, apply_crop, apply_transforms};
+use crate::preview::gesture::{Gesture, GestureContext, LayerHit, TextTarget, topmost_layer_hit};
+use crate::preview::{
+    apply_blur, apply_caption_placement, apply_crop, apply_keystroke_placement, apply_transforms,
+};
 use crate::theme::palette;
 use crate::ui::{self, Size as UiSize, Variant};
 
@@ -162,6 +167,85 @@ fn overlay(app: &App, frame: Rect, laid_out: bool) -> El {
             }
             el = el.child(label_chip(
                 "Blur",
+                Point::new(0.0, screen.height + 4.0),
+                tone,
+            ));
+        }
+        root = root.child(el);
+    }
+
+    // Caption and keystroke boxes at the playhead: every visible text overlay is
+    // directly selectable/draggable/resizable, above blur and video layers.
+    for (caption_id, rect) in caption_rects(project, time, canvas) {
+        let screen = project_rect_to_screen(rect, &camera, canvas, viewport);
+        let selected = app.preview.selected_caption.as_ref() == Some(&caption_id);
+        let tone = if selected {
+            p.steel_bright
+        } else {
+            p.steel_dim
+        };
+        let label = project
+            .captions
+            .iter()
+            .find(|caption| caption.id == caption_id)
+            .map(|caption| caption.text.clone())
+            .unwrap_or_else(|| "Caption".to_string());
+        let mut el = el()
+            .key(format!("preview/caption/{}", caption_id.as_str()))
+            .absolute(screen.x as f32, screen.y as f32)
+            .size(screen.width.max(1.0) as f32, screen.height.max(1.0) as f32)
+            .border(
+                if selected { 1.5 } else { 1.0 },
+                tone.alpha(if selected { 0.95 } else { 0.65 }),
+            )
+            .border_dash(4.0, 3.0)
+            .fill(tone.alpha(if selected { 0.08 } else { 0.03 }));
+        if selected {
+            let local = Rect::new(0.0, 0.0, screen.width, screen.height);
+            for (_, point) in resize_points(local) {
+                el = el.child(handle_dot(point, p.bone, 9.0, 1.5));
+            }
+            el = el.child(label_chip(
+                &label,
+                Point::new(0.0, screen.height + 4.0),
+                tone,
+            ));
+        }
+        root = root.child(el);
+    }
+    for (chip_id, rect) in keystroke_rects(project, time, canvas) {
+        let screen = project_rect_to_screen(rect, &camera, canvas, viewport);
+        let selected = app.preview.selected_keystroke.as_ref() == Some(&chip_id);
+        let tone = if selected {
+            p.steel_bright
+        } else {
+            p.steel_dim
+        };
+        let label = project
+            .keystrokes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|chip| chip.id == chip_id)
+            .map(|chip| chip.text.clone())
+            .unwrap_or_else(|| "Keystroke".to_string());
+        let mut el = el()
+            .key(format!("preview/keystroke/{}", chip_id.as_str()))
+            .absolute(screen.x as f32, screen.y as f32)
+            .size(screen.width.max(1.0) as f32, screen.height.max(1.0) as f32)
+            .border(
+                if selected { 1.5 } else { 1.0 },
+                tone.alpha(if selected { 0.95 } else { 0.65 }),
+            )
+            .border_dash(4.0, 3.0)
+            .fill(tone.alpha(if selected { 0.08 } else { 0.03 }));
+        if selected {
+            let local = Rect::new(0.0, 0.0, screen.width, screen.height);
+            for (_, point) in resize_points(local) {
+                el = el.child(handle_dot(point, p.bone, 9.0, 1.5));
+            }
+            el = el.child(label_chip(
+                &label,
                 Point::new(0.0, screen.height + 4.0),
                 tone,
             ));
@@ -542,6 +626,65 @@ fn visible_blurs<'a>(
         .collect()
 }
 
+/// Project-space rects of the captions visible at `time`, laid out with the same
+/// scene rules the renderer uses (approximate glyph measure: the overlay box only
+/// needs to track the burned-in block closely enough to grab and drag).
+fn caption_rects(project: &Project, time: f64, canvas: Size) -> Vec<(CaptionId, Rect)> {
+    let active: Vec<ezdit_model::Caption> = ezdit_scene::captions_at(&project.captions, time)
+        .into_iter()
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let measure = |text: &str, style: &ezdit_scene::ResolvedCaptionStyle| {
+        text.chars().count() as f64 * style.size * 0.52
+    };
+    let options = ezdit_scene::CaptionLayoutOptions::new(canvas.width, canvas.height, &measure);
+    ezdit_scene::layout_caption_blocks(&active, &options)
+        .iter()
+        .map(|block| {
+            (
+                block.caption.id.clone(),
+                Rect::new(
+                    block.x,
+                    block.y,
+                    block.width.max(1.0),
+                    block.height.max(1.0),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Project-space rects of the keystroke chips visible at `time`.
+fn keystroke_rects(project: &Project, time: f64, canvas: Size) -> Vec<(KeystrokeId, Rect)> {
+    let chips: Vec<KeystrokeChip> = project
+        .keystrokes
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|chip| time >= chip.start && time < chip.end)
+        .cloned()
+        .collect();
+    if chips.is_empty() {
+        return Vec::new();
+    }
+    let style =
+        ezdit_scene::resolve_keystroke_style(project.keystroke_style.as_ref(), canvas.width);
+    let measure = |text: &str| text.chars().count() as f64 * style.size * 0.6;
+    let options = ezdit_scene::KeystrokeLayoutOptions::new(canvas.width, canvas.height, &measure);
+    ezdit_scene::layout_keystroke_chips(&chips, &style, &options)
+        .iter()
+        .map(|chip| {
+            (
+                chip.block.id.clone(),
+                Rect::new(chip.x, chip.y, chip.width.max(1.0), chip.height.max(1.0)),
+            )
+        })
+        .collect()
+}
+
 fn to_world(app: &App, point: Point) -> Point {
     let project = app.store.project();
     let canvas = Size::new(
@@ -607,6 +750,164 @@ fn begin(app: &mut App, point: Point) {
         None
     };
 
+    // Strict top-to-bottom layer hit-testing (captions/keystrokes → blur → webcam →
+    // screen/video): the text layers are resolved first, in project space, so a click
+    // on a caption over the video selects the caption, never the clip behind it.
+    let caption_layer = caption_rects(project, time, canvas);
+    let keystroke_layer = keystroke_rects(project, time, canvas);
+    let blur_layer: Vec<(BlurBlockId, Rect)> = blurs
+        .iter()
+        .map(|block| {
+            (
+                block.id.clone(),
+                Rect::new(block.x, block.y, block.width, block.height),
+            )
+        })
+        .collect();
+    let clip_layer: Vec<(ClipId, ClipKind, Rect)> = clips
+        .iter()
+        .map(|clip| {
+            (
+                clip.id.clone(),
+                clip.kind,
+                preview_gestures::bounds_of(&clip.transform),
+            )
+        })
+        .collect();
+
+    // Selected text item: its resize handles win over everything below it.
+    if let Some(selected_id) = app.preview.selected_caption.clone()
+        && let Some((_, rect)) = caption_layer.iter().find(|(id, _)| *id == selected_id)
+        && let Some(handle) = hit_resize(
+            point,
+            project_rect_to_screen(*rect, &camera, canvas, viewport),
+            0.0,
+        )
+    {
+        let origin_scale = project
+            .captions
+            .iter()
+            .find(|caption| caption.id == selected_id)
+            .and_then(|caption| caption.placement())
+            .map_or(1.0, |placement| placement.scale);
+        app.store.begin_transaction("Resize caption");
+        app.preview.gesture = Some(Gesture::resize_text(
+            &ctx,
+            world,
+            TextTarget::Caption(selected_id),
+            *rect,
+            origin_scale,
+            handle,
+        ));
+        return;
+    }
+    if let Some(selected_id) = app.preview.selected_keystroke.clone()
+        && let Some((_, rect)) = keystroke_layer.iter().find(|(id, _)| *id == selected_id)
+        && let Some(handle) = hit_resize(
+            point,
+            project_rect_to_screen(*rect, &camera, canvas, viewport),
+            0.0,
+        )
+    {
+        let origin_scale = project
+            .keystrokes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|chip| chip.id == selected_id)
+            .and_then(KeystrokeChip::placement)
+            .map_or(1.0, |placement| placement.scale);
+        app.store.begin_transaction("Resize keystroke");
+        app.preview.gesture = Some(Gesture::resize_text(
+            &ctx,
+            world,
+            TextTarget::Keystroke(selected_id),
+            *rect,
+            origin_scale,
+            handle,
+        ));
+        return;
+    }
+
+    match topmost_layer_hit(
+        world,
+        &caption_layer,
+        &keystroke_layer,
+        &blur_layer,
+        &clip_layer,
+    ) {
+        Some(LayerHit::Caption(id)) => {
+            let rect = caption_layer
+                .iter()
+                .find(|(candidate, _)| *candidate == id)
+                .map(|(_, rect)| *rect)
+                .unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));
+            let origin_scale = project
+                .captions
+                .iter()
+                .find(|caption| caption.id == id)
+                .and_then(|caption| caption.placement())
+                .map_or(1.0, |placement| placement.scale);
+            app.preview.selected_caption = Some(id.clone());
+            app.preview.selected_keystroke = None;
+            app.preview.selected_blur = None;
+            app.preview.selection.clear();
+            app.preview.crop_edit = false;
+            app.store.select_clip(None);
+            app.inspector_ui.selected_caption = Some(id.clone());
+            app.inspector_ui.selected_keystroke = None;
+            app.inspector_ui.selected_blur = None;
+            app.focus_left_tab();
+            app.store.begin_transaction("Move caption");
+            app.preview.gesture = Some(Gesture::move_text(
+                &ctx,
+                world,
+                TextTarget::Caption(id),
+                rect,
+                origin_scale,
+            ));
+            app.preview.request_render();
+            return;
+        }
+        Some(LayerHit::Keystroke(id)) => {
+            let rect = keystroke_layer
+                .iter()
+                .find(|(candidate, _)| *candidate == id)
+                .map(|(_, rect)| *rect)
+                .unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));
+            let origin_scale = project
+                .keystrokes
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|chip| chip.id == id)
+                .and_then(KeystrokeChip::placement)
+                .map_or(1.0, |placement| placement.scale);
+            app.preview.selected_keystroke = Some(id.clone());
+            app.preview.selected_caption = None;
+            app.preview.selected_blur = None;
+            app.preview.selection.clear();
+            app.preview.crop_edit = false;
+            app.store.select_clip(None);
+            app.inspector_ui.selected_keystroke = Some(id.clone());
+            app.inspector_ui.selected_caption = None;
+            app.inspector_ui.selected_blur = None;
+            app.focus_left_tab();
+            app.store.begin_transaction("Move keystroke");
+            app.preview.gesture = Some(Gesture::move_text(
+                &ctx,
+                world,
+                TextTarget::Keystroke(id),
+                rect,
+                origin_scale,
+            ));
+            app.preview.request_render();
+            return;
+        }
+        // Blur and clip layers keep their dedicated handle-first paths below.
+        _ => {}
+    }
+
     // Strict top-to-bottom layer hit-testing:
     // 1. Active blur resize handles
     // 2. Blur block bodies (always tested before video/webcam clips)
@@ -638,7 +939,11 @@ fn begin(app: &mut App, point: Point) {
         if inside(point, screen, block.rotation) {
             app.store.begin_transaction("Move blur");
             app.preview.selected_blur = Some(block.id.clone());
+            app.preview.selected_caption = None;
+            app.preview.selected_keystroke = None;
             app.inspector_ui.selected_blur = Some(block.id.clone());
+            app.inspector_ui.selected_caption = None;
+            app.inspector_ui.selected_keystroke = None;
             app.preview.selection.clear();
             app.preview.crop_edit = false;
             app.store.select_clip(None);
@@ -649,11 +954,19 @@ fn begin(app: &mut App, point: Point) {
         }
     }
     app.preview.selected_blur = None;
+    app.preview.selected_caption = None;
+    app.preview.selected_keystroke = None;
     app.inspector_ui.selected_blur = None;
+    app.inspector_ui.selected_caption = None;
+    app.inspector_ui.selected_keystroke = None;
     app.inspector_ui.close_context();
 
+    // Webcam clips sit above screen/video clips in the hit-test order (the screen
+    // recording is the bottom/background layer).
     let selectable: Vec<SelectableClip> = clips
         .iter()
+        .filter(|clip| clip.kind == ClipKind::Webcam)
+        .chain(clips.iter().filter(|clip| clip.kind != ClipKind::Webcam))
         .map(|clip| SelectableClip {
             id: clip.id.as_str().to_string(),
             transform: clip.transform,
@@ -791,7 +1104,8 @@ fn selection_iter_eq(a: &[ClipId], b: &[ClipId]) -> bool {
 
 fn update(app: &mut App, point: Point) {
     let world = to_world(app, point);
-    let keep_aspect = app.preview.aspect_lock;
+    // Holding Shift locks the aspect ratio of any resize, like the Lock-ratio toggle.
+    let keep_aspect = app.preview.keep_aspect();
     let Some(gesture) = app.preview.gesture.as_ref() else {
         return;
     };
@@ -806,6 +1120,16 @@ fn update(app: &mut App, point: Point) {
             }
             if let Some(block) = &update.blur {
                 apply_blur(&mut app.store, block.clone());
+            }
+        }
+    }
+    if let Some((target, placement)) = &update.text_placement {
+        match target {
+            TextTarget::Caption(id) => {
+                apply_caption_placement(&mut app.store, id, *placement);
+            }
+            TextTarget::Keystroke(id) => {
+                apply_keystroke_placement(&mut app.store, id, *placement);
             }
         }
     }
@@ -1001,6 +1325,165 @@ mod tests {
                 .selection
                 .contains(&ClipId::from("clip-screen")),
             "the screen clip is inside the marquee"
+        );
+    }
+
+    #[test]
+    fn caption_over_fullscreen_video_can_be_dragged_and_resized() {
+        use ezdit_model::{Caption, CaptionId, Extra};
+        let mut rt = runtime(1440.0, 900.0);
+        rt.update(|s, _| {
+            s.store.execute(
+                "Add caption",
+                Box::new(|project| {
+                    project.captions = vec![Caption {
+                        id: CaptionId::from("cap-1"),
+                        start: 0.0,
+                        end: 4.0,
+                        text: "Hello caption".to_string(),
+                        words: Vec::new(),
+                        style: None,
+                        extra: Extra::new(),
+                    }];
+                    true
+                }),
+            );
+            let clip_id = ClipId::from("clip-screen");
+            s.store.select_clip(Some(clip_id.clone()));
+            s.preview.selection = vec![clip_id];
+        });
+        rt.frame(0.02);
+
+        let canvas = Size::new(1920.0, 1080.0);
+        let time = rt.state.transport.time();
+        let (_, rect) = caption_rects(rt.state.store.project(), time, canvas)
+            .into_iter()
+            .next()
+            .expect("caption is laid out");
+
+        let (overlay_rect, _) = rt
+            .presented("preview/overlay")
+            .expect("overlay is laid out");
+        let frame = canvas_frame_rect(&rt.state);
+        let view = rt.state.preview.view.effective();
+        let ox = overlay_rect[0] + (view.offset_x - frame.x) as f32;
+        let oy = overlay_rect[1] + (view.offset_y - frame.y) as f32;
+        let scale = view.scale as f32;
+        let to_screen = |point: Point| (ox + point.x as f32 * scale, oy + point.y as f32 * scale);
+        let centre = to_screen(center_of(rect));
+
+        rt.pointer_down(centre.0, centre.1);
+        rt.frame(0.04);
+        rt.pointer_move(centre.0 + 40.0 * scale, centre.1 - 20.0 * scale);
+        rt.frame(0.06);
+        rt.pointer_up(centre.0 + 40.0 * scale, centre.1 - 20.0 * scale);
+        rt.frame(0.08);
+
+        assert_eq!(
+            rt.state.preview.selected_caption,
+            Some(CaptionId::from("cap-1")),
+            "clicking the caption selects it, not the video behind it"
+        );
+        assert!(
+            rt.state.preview.selection.is_empty(),
+            "the clip selection is cleared"
+        );
+        let placement = rt.state.store.project().captions[0]
+            .placement()
+            .expect("the drag wrote a placement override");
+        let expected_x = (rect.x + rect.width / 2.0 + 40.0) / 1920.0;
+        assert!(
+            (placement.x - expected_x).abs() < 0.01,
+            "caption moved right: placement {placement:?}, expected x {expected_x}"
+        );
+
+        // Dragging the SE corner resizes the caption (uniform scale grows).
+        let (_, moved_rect) = caption_rects(rt.state.store.project(), time, canvas)
+            .into_iter()
+            .next()
+            .expect("caption still laid out");
+        let corner = to_screen(Point::new(
+            moved_rect.x + moved_rect.width,
+            moved_rect.y + moved_rect.height,
+        ));
+        rt.pointer_down(corner.0, corner.1);
+        rt.frame(0.10);
+        rt.pointer_move(corner.0 + 60.0 * scale, corner.1 + 30.0 * scale);
+        rt.frame(0.12);
+        rt.pointer_up(corner.0 + 60.0 * scale, corner.1 + 30.0 * scale);
+        rt.frame(0.14);
+
+        let resized = rt.state.store.project().captions[0]
+            .placement()
+            .expect("resize kept the placement");
+        assert!(
+            resized.scale > 1.05,
+            "caption grew from its corner handle: {resized:?}"
+        );
+        assert!(rt.state.store.can_undo(), "the drags are undoable edits");
+    }
+
+    #[test]
+    fn keystroke_over_fullscreen_video_selects_the_chip() {
+        use ezdit_model::{Extra, KeystrokeChip, KeystrokeId, KeystrokeKind};
+        let mut rt = runtime(1440.0, 900.0);
+        rt.update(|s, _| {
+            s.store.execute(
+                "Add keystroke",
+                Box::new(|project| {
+                    project.keystrokes = Some(vec![KeystrokeChip {
+                        id: KeystrokeId::from("key-1"),
+                        start: 0.0,
+                        end: 4.0,
+                        text: "Ctrl+P".to_string(),
+                        kind: KeystrokeKind::Shortcut,
+                        keys: vec!["Ctrl".to_string(), "P".to_string()],
+                        modifiers: Default::default(),
+                        key_count: 2,
+                        extra: Extra::new(),
+                    }]);
+                    true
+                }),
+            );
+        });
+        rt.frame(0.02);
+
+        let canvas = Size::new(1920.0, 1080.0);
+        let time = rt.state.transport.time();
+        let (_, rect) = keystroke_rects(rt.state.store.project(), time, canvas)
+            .into_iter()
+            .next()
+            .expect("chip is laid out");
+
+        let (overlay_rect, _) = rt
+            .presented("preview/overlay")
+            .expect("overlay is laid out");
+        let frame = canvas_frame_rect(&rt.state);
+        let view = rt.state.preview.view.effective();
+        let ox = overlay_rect[0] + (view.offset_x - frame.x) as f32;
+        let oy = overlay_rect[1] + (view.offset_y - frame.y) as f32;
+        let scale = view.scale as f32;
+        let centre = center_of(rect);
+        let (x, y) = (ox + centre.x as f32 * scale, oy + centre.y as f32 * scale);
+
+        rt.pointer_down(x, y);
+        rt.frame(0.04);
+        rt.pointer_move(x + 30.0 * scale, y);
+        rt.frame(0.06);
+        rt.pointer_up(x + 30.0 * scale, y);
+        rt.frame(0.08);
+
+        assert_eq!(
+            rt.state.preview.selected_keystroke,
+            Some(KeystrokeId::from("key-1")),
+            "clicking the chip selects it over the video"
+        );
+        let chip = &rt.state.store.project().keystrokes.as_ref().unwrap()[0];
+        let placement = chip.placement().expect("the drag wrote a placement");
+        let expected_x = (centre.x + 30.0) / 1920.0;
+        assert!(
+            (placement.x - expected_x).abs() < 0.01,
+            "chip moved right: {placement:?} expected x {expected_x}"
         );
     }
 

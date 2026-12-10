@@ -44,6 +44,10 @@ pub fn keystroke_position_str(position: KeystrokePosition) -> &'static str {
         KeystrokePosition::BottomRight => "bottom-right",
         KeystrokePosition::TopLeft => "top-left",
         KeystrokePosition::TopRight => "top-right",
+        KeystrokePosition::TopCenter => "top-center",
+        KeystrokePosition::MiddleLeft => "middle-left",
+        KeystrokePosition::MiddleCenter => "middle-center",
+        KeystrokePosition::MiddleRight => "middle-right",
     }
 }
 
@@ -318,18 +322,55 @@ pub fn layout_keystroke_chips<'a>(
     let keep_from = recent.len().saturating_sub(max_chips);
     let recent: Vec<&KeystrokeChip> = recent.split_off(keep_from);
 
-    let top = matches!(
-        style.position,
-        KeystrokePosition::TopLeft | KeystrokePosition::TopRight
-    );
-    let centred = matches!(style.position, KeystrokePosition::BottomCenter);
-    let align_right = matches!(
-        style.position,
-        KeystrokePosition::BottomRight | KeystrokePosition::TopRight
-    );
+    let align_x = style.position.align_x();
+    let align_y = style.position.align_y();
+    let centred = (align_x - 0.5).abs() < 0.01;
+    let align_right = align_x > 0.75;
+    let at_top = align_y < 0.25;
+    let at_middle = (align_y - 0.5).abs() < 0.01;
+
+    // Middle anchors centre the whole stack vertically.
+    let stack_total = recent.len() as f64 * height + recent.len().saturating_sub(1) as f64 * gap;
+    let middle_start = ((canvas_height - stack_total) / 2.0).max(margin_y);
 
     let mut chips = Vec::with_capacity(recent.len());
     for (index, block) in recent.iter().rev().enumerate() {
+        // A preview-dragged chip carries its own placement: uniform scale around its drop
+        // point, and no part in the anchor stack offsets.
+        if let Some(placement) = block.placement() {
+            let scaled_size = (font_size * placement.scale).max(6.0);
+            let scaled_padding_x = scaled_size * 0.62;
+            let scaled_padding_y = scaled_size * 0.3;
+            let scaled_height = scaled_size + scaled_padding_y * 2.0;
+            let scaled_radius = (scaled_size * 0.34).min(scaled_height / 2.0);
+            let scaled_max_width =
+                (scaled_size * 4.0).max(options.max_width_ratio.clamp(0.1, 1.0) * canvas_width);
+            let text = truncate(
+                &display_keystroke_text(&block.text),
+                scaled_max_width - scaled_padding_x * 2.0,
+                measure,
+            );
+            let width = scaled_max_width.min(measure(&text) + scaled_padding_x * 2.0);
+            let centre_x = placement.x * canvas_width;
+            let centre_y = placement.y * canvas_height;
+            let min_x = margin_x.min((canvas_width - width).max(0.0));
+            let max_x = (canvas_width - margin_x - width).max(min_x);
+            let min_y = margin_y.min((canvas_height - scaled_height).max(0.0));
+            let max_y = (canvas_height - margin_y - scaled_height).max(min_y);
+            chips.push(KeystrokeChipLayout {
+                block,
+                text,
+                x: (centre_x - width / 2.0).clamp(min_x, max_x),
+                y: (centre_y - scaled_height / 2.0).clamp(min_y, max_y),
+                width,
+                height: scaled_height,
+                font_size: scaled_size,
+                padding_x: scaled_padding_x,
+                padding_y: scaled_padding_y,
+                radius: scaled_radius,
+            });
+            continue;
+        }
         let text = truncate(
             &display_keystroke_text(&block.text),
             max_chip_width - padding_x * 2.0,
@@ -344,8 +385,10 @@ pub fn layout_keystroke_chips<'a>(
             margin_x
         };
         let offset = index as f64 * (height + gap);
-        let y = if top {
+        let y = if at_top {
             margin_y + offset
+        } else if at_middle {
+            middle_start + offset
         } else {
             canvas_height - margin_y - height - offset
         };

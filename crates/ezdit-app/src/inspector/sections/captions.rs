@@ -9,7 +9,18 @@ use super::super::pure;
 use super::super::{Host, Section, sorted_captions, widgets};
 
 const FONTS: &[(&str, &str)] = &[("sans", "Sans"), ("serif", "Serif"), ("mono", "Mono")];
-const POSITIONS: &[(&str, &str)] = &[("top", "Top"), ("middle", "Middle"), ("bottom", "Bottom")];
+/// Accessible names for the global 9-point grid, in [`CaptionPosition::ALL9`] order.
+const ANCHOR_LABELS: [&str; 9] = [
+    "Top left",
+    "Top centre",
+    "Top right",
+    "Middle left",
+    "Centre",
+    "Middle right",
+    "Bottom left",
+    "Bottom centre",
+    "Bottom right",
+];
 
 fn font_index(font: CaptionFont) -> usize {
     match font {
@@ -24,22 +35,6 @@ fn font_at(index: usize) -> CaptionFont {
         1 => CaptionFont::Serif,
         2 => CaptionFont::Mono,
         _ => CaptionFont::Sans,
-    }
-}
-
-fn position_index(position: CaptionPosition) -> usize {
-    match position {
-        CaptionPosition::Top => 0,
-        CaptionPosition::Middle => 1,
-        CaptionPosition::Bottom => 2,
-    }
-}
-
-fn position_at(index: usize) -> CaptionPosition {
-    match index {
-        0 => CaptionPosition::Top,
-        1 => CaptionPosition::Middle,
-        _ => CaptionPosition::Bottom,
     }
 }
 
@@ -153,20 +148,6 @@ fn style_controls<S: Host>(state: &S, active: &Caption) -> El {
         },
     );
 
-    let position_style = style.clone();
-    let position_active = active.clone();
-    let positions = widgets::tabs(
-        state,
-        "captions/position",
-        POSITIONS,
-        position_index(style.position),
-        move |s, index| {
-            let mut next = position_style.clone();
-            next.position = position_at(index);
-            write_style(s, &position_active, next);
-        },
-    );
-
     let highlight_style = style.clone();
     let highlight_active = active.clone();
     let highlight = crate::ui::toggle(
@@ -185,16 +166,42 @@ fn style_controls<S: Host>(state: &S, active: &Caption) -> El {
         .child(crate::ui::section_label("TYPOGRAPHY"))
         .child(fonts)
         .child(size)
-        .child(crate::ui::section_label("POSITION"))
-        .child(positions)
         .child(highlight)
 }
 
-/// Builds the general captions card: actions plus the selected caption's style.
+/// The active global cell: every caption at the same anchor with no drag override.
+fn global_caption_anchor(captions: &[Caption]) -> Option<usize> {
+    let first = captions.first()?;
+    if captions.iter().any(|caption| caption.placement().is_some()) {
+        return None;
+    }
+    let position = pure::resolve_caption_style(first).position;
+    captions
+        .iter()
+        .all(|caption| pure::resolve_caption_style(caption).position == position)
+        .then(|| position.index9())
+}
+
+/// Builds the general captions card: actions, the global 9-point position grid, and
+/// the selected caption's style.
 pub fn general<S: Host>(state: &S) -> El {
     let captions = sorted_captions(state.project());
     let badge = (!captions.is_empty()).then(|| captions.len().to_string());
     let active = active_caption(state);
+    // Picking a cell moves ALL captions there and clears drag overrides (one undo).
+    let grid = widgets::position_grid(
+        state,
+        "captions/anchor",
+        &ANCHOR_LABELS,
+        global_caption_anchor(&captions),
+        |s: &mut S, index| {
+            let position = CaptionPosition::ALL9
+                .get(index)
+                .copied()
+                .unwrap_or_default();
+            s.set_all_caption_positions(position);
+        },
+    );
 
     widgets::section(state, Section::Captions, badge, None, move || {
         let mut body =
@@ -208,6 +215,15 @@ pub fn general<S: Host>(state: &S) -> El {
                     crate::ui::Variant::Secondary,
                     add_caption::<S>,
                 ));
+        if !captions.is_empty() {
+            body = body
+                .child(crate::ui::section_label("POSITION — ALL CAPTIONS"))
+                .child(grid)
+                .child(widgets::note(
+                    "Applies to every caption and clears individual drags. Drag one \
+                     caption on the preview to override just that one.",
+                ));
+        }
         if let Some(active) = &active {
             body = body
                 .child(crate::ui::hairline())

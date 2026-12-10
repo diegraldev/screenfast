@@ -68,6 +68,12 @@ pub fn center_canvas(store: &mut Store, time: f64) -> bool {
     apply(store, &clip.id, centered, "Center canvas")
 }
 
+/// Fills the canvas with the largest video element: it covers the whole 16:9
+/// composition cleanly (see [`fit_canvas`]). This is the preview header's `Fill` button.
+pub fn fill_canvas(store: &mut Store, time: f64) -> bool {
+    fit_canvas(store, time)
+}
+
 /// Fits the largest video element so it cleanly covers the 16:9 canvas.
 ///
 /// The source aspect is preserved (cover, not stretch), padding/margins collapse, and rotation,
@@ -100,7 +106,7 @@ pub fn fit_canvas(store: &mut Store, time: f64) -> bool {
         radius: 0.0,
         opacity: clip.transform.opacity,
     };
-    apply(store, &clip.id, fitted, "Fit canvas")
+    apply(store, &clip.id, fitted, "Fill canvas")
 }
 
 fn apply(store: &mut Store, id: &ClipId, transform: Transform, label: &'static str) -> bool {

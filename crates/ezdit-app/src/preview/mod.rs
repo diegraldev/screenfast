@@ -25,7 +25,9 @@ pub use welcome::welcome;
 
 use ezdit_core::{Point, Rect, Viewport};
 use ezdit_editor::preview_gestures::{self, SnapGuide};
-use ezdit_model::{BlurBlockId, ClipId, CropRect, Store, Transform};
+use ezdit_model::{
+    BlurBlockId, CaptionId, ClipId, CropRect, KeystrokeId, Store, TextPlacement, Transform,
+};
 use rune::{Key, KeyEvent, NativeSurface};
 
 use crate::preview::render::PreviewRenderer;
@@ -46,6 +48,13 @@ pub struct Preview {
     pub blur_edit: bool,
     /// The blur block being edited.
     pub selected_blur: Option<BlurBlockId>,
+    /// The caption being edited on the canvas, if any.
+    pub selected_caption: Option<CaptionId>,
+    /// The keystroke chip being edited on the canvas, if any.
+    pub selected_keystroke: Option<KeystrokeId>,
+    /// Whether Shift was held at the last key event. Rune's `Drag` carries no
+    /// modifiers, so the overlay tracks Shift here (the Lock-ratio toggle ORs in).
+    pub shift_held: bool,
     /// Guides reported by the last gesture sample.
     pub guides: Vec<SnapGuide>,
     /// Marquee rectangle in project space.
@@ -71,6 +80,9 @@ impl Preview {
             aspect_lock: false,
             blur_edit: false,
             selected_blur: None,
+            selected_caption: None,
+            selected_keystroke: None,
+            shift_held: false,
             guides: Vec::new(),
             marquee: None,
             status: None,
@@ -145,10 +157,18 @@ impl Preview {
         changed
     }
 
+    /// Whether a resize drag keeps the dragged element's aspect ratio: the Lock-ratio
+    /// toggle or Shift held down (tracked from key events, since `Drag` has no mods).
+    #[must_use]
+    pub fn keep_aspect(&self) -> bool {
+        self.aspect_lock || self.shift_held
+    }
+
     /// Handles preview-owned keys: Escape deselects, Delete removes, arrows nudge.
     ///
     /// Returns `true` when the key was consumed.
     pub fn handle_key(&mut self, event: &KeyEvent, store: &mut Store) -> bool {
+        self.shift_held = event.mods.shift;
         if event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo {
             return false;
         }
@@ -170,17 +190,65 @@ impl Preview {
                 changed
             }
             Key::Escape => {
-                if self.selection.is_empty() && self.selected_blur.is_none() {
+                if self.selection.is_empty()
+                    && self.selected_blur.is_none()
+                    && self.selected_caption.is_none()
+                    && self.selected_keystroke.is_none()
+                {
                     return false;
                 }
                 self.selection.clear();
                 self.crop_edit = false;
                 self.selected_blur = None;
+                self.selected_caption = None;
+                self.selected_keystroke = None;
                 store.select_clip(None);
                 self.request_render();
                 true
             }
             Key::Delete | Key::Backspace => {
+                if let Some(caption_id) = self.selected_caption.clone() {
+                    let changed = store.execute(
+                        "Delete caption",
+                        Box::new(move |project| {
+                            let before = project.captions.len();
+                            project.captions.retain(|caption| caption.id != caption_id);
+                            project.captions.len() != before
+                        }),
+                    );
+                    if changed {
+                        self.selected_caption = None;
+                        self.request_render();
+                    }
+                    return changed;
+                }
+                if let Some(chip_id) = self.selected_keystroke.clone() {
+                    let changed = store.execute(
+                        "Delete keystroke",
+                        Box::new(move |project| {
+                            let Some(chips) = project.keystrokes.as_deref() else {
+                                return false;
+                            };
+                            let before = chips.len();
+                            let mut next: Vec<_> = chips
+                                .iter()
+                                .filter(|chip| chip.id != chip_id)
+                                .cloned()
+                                .collect();
+                            next.sort_by(|a, b| a.start.total_cmp(&b.start));
+                            if next.len() == before {
+                                return false;
+                            }
+                            project.keystrokes = Some(next);
+                            true
+                        }),
+                    );
+                    if changed {
+                        self.selected_keystroke = None;
+                        self.request_render();
+                    }
+                    return changed;
+                }
                 let ids = self.selection.clone();
                 if ids.is_empty() {
                     return false;
@@ -206,6 +274,74 @@ impl Preview {
                 true
             }
             Key::Left | Key::Right | Key::Up | Key::Down => {
+                // A selected caption/chip nudges its own placement instead of the clips.
+                if self.selected_caption.is_some() || self.selected_keystroke.is_some() {
+                    let step = if event.mods.shift { 10.0 } else { 1.0 };
+                    let (dx, dy) = match &event.key {
+                        Key::Left => (-step, 0.0),
+                        Key::Right => (step, 0.0),
+                        Key::Up => (0.0, -step),
+                        Key::Down => (0.0, step),
+                        _ => (0.0, 0.0),
+                    };
+                    let changed = if let Some(id) = self.selected_caption.clone() {
+                        let current = store
+                            .project()
+                            .captions
+                            .iter()
+                            .find(|caption| caption.id == id)
+                            .and_then(ezdit_model::Caption::placement)
+                            .unwrap_or(TextPlacement {
+                                x: 0.5,
+                                y: 0.9,
+                                scale: 1.0,
+                            });
+                        let canvas = store.project().canvas;
+                        apply_caption_placement(
+                            store,
+                            &id,
+                            TextPlacement {
+                                x: (current.x + dx / f64::from(canvas.width.max(1)))
+                                    .clamp(0.0, 1.0),
+                                y: (current.y + dy / f64::from(canvas.height.max(1)))
+                                    .clamp(0.0, 1.0),
+                                scale: current.scale,
+                            },
+                        )
+                    } else if let Some(id) = self.selected_keystroke.clone() {
+                        let current = store
+                            .project()
+                            .keystrokes
+                            .as_deref()
+                            .unwrap_or_default()
+                            .iter()
+                            .find(|chip| chip.id == id)
+                            .and_then(ezdit_model::KeystrokeChip::placement)
+                            .unwrap_or(TextPlacement {
+                                x: 0.5,
+                                y: 0.9,
+                                scale: 1.0,
+                            });
+                        let canvas = store.project().canvas;
+                        apply_keystroke_placement(
+                            store,
+                            &id,
+                            TextPlacement {
+                                x: (current.x + dx / f64::from(canvas.width.max(1)))
+                                    .clamp(0.0, 1.0),
+                                y: (current.y + dy / f64::from(canvas.height.max(1)))
+                                    .clamp(0.0, 1.0),
+                                scale: current.scale,
+                            },
+                        )
+                    } else {
+                        false
+                    };
+                    if changed {
+                        self.request_render();
+                    }
+                    return changed;
+                }
                 if self.selection.is_empty() {
                     return false;
                 }
@@ -271,6 +407,45 @@ pub fn apply_transforms(store: &mut Store, drafts: &[(ClipId, Transform)]) -> bo
                 }
             }
             changed
+        }),
+    )
+}
+
+/// Applies one caption placement override (set by a preview drag) as an edit.
+pub fn apply_caption_placement(
+    store: &mut Store,
+    caption_id: &CaptionId,
+    placement: TextPlacement,
+) -> bool {
+    let next =
+        ezdit_model::set_caption_placement(&store.project_arc(), caption_id, Some(placement));
+    if std::sync::Arc::ptr_eq(&next, &store.project_arc()) {
+        return false;
+    }
+    store.execute(
+        "Move caption",
+        Box::new(move |project| {
+            *project = (*next).clone();
+            true
+        }),
+    )
+}
+
+/// Applies one keystroke placement override (set by a preview drag) as an edit.
+pub fn apply_keystroke_placement(
+    store: &mut Store,
+    chip_id: &KeystrokeId,
+    placement: TextPlacement,
+) -> bool {
+    let next = ezdit_model::set_keystroke_placement(&store.project_arc(), chip_id, Some(placement));
+    if std::sync::Arc::ptr_eq(&next, &store.project_arc()) {
+        return false;
+    }
+    store.execute(
+        "Move keystroke",
+        Box::new(move |project| {
+            *project = (*next).clone();
+            true
         }),
     )
 }

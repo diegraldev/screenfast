@@ -482,6 +482,22 @@ pub trait Host: 'static {
         self.commit(label, next);
     }
 
+    /// Moves every caption to a global 9-point anchor, clearing per-caption drag
+    /// overrides. One undo entry.
+    fn set_all_caption_positions(&mut self, position: ezdit_model::CaptionPosition) {
+        let project = self.project_arc();
+        let next = ezdit_model::set_all_caption_positions(&project, position);
+        self.commit("Caption position", next);
+    }
+
+    /// Moves every keystroke chip to a global 9-point anchor, clearing per-chip drag
+    /// overrides. One undo entry.
+    fn set_all_keystroke_positions(&mut self, position: ezdit_model::KeystrokePosition) {
+        let project = self.project_arc();
+        let next = ezdit_model::set_all_keystroke_positions(&project, position);
+        self.commit("Keystroke position", next);
+    }
+
     /// Whether recording telemetry is available to regenerate auto-edit.
     ///
     /// The shell overrides this with the telemetry captured alongside the
@@ -611,17 +627,14 @@ fn context_options<S: Host>(state: &S, context: &ContextPanel) -> El {
                     body = body
                         .child(sections::transform::view(state, &clip))
                         .child(sections::webcam::view(state, &clip))
-                        .child(sections::appearance::view(state, &clip, false))
-                        .child(sections::audio::view(state, &clip));
+                        .child(sections::appearance::view(state, &clip, false));
                 }
                 _ => {
+                    // No stray Audio/Cursor cards on a video clip: audio lives in the
+                    // Audio tab (and on audio clips), cursor styling in the Cursor tab.
                     body = body
                         .child(sections::transform::view(state, &clip))
                         .child(sections::appearance::view(state, &clip, true));
-                    if matches!(clip.kind, ClipKind::Screen | ClipKind::Video) {
-                        body = body.child(sections::cursor::view(state, &clip));
-                    }
-                    body = body.child(sections::audio::view(state, &clip));
                 }
             }
         }
@@ -975,14 +988,25 @@ mod tests {
     fn transform_drag_is_one_undo_entry() {
         let mut rt = runtime(screen());
         select_clip(&mut rt, "clip-screen", ClipGroup::Transform);
-        drag(&mut rt, "transform/x", 40.0);
+        // Position/size numerals are gone (the preview resizer owns them); opacity
+        // and rotation remain on the card.
+        for gone in [
+            "transform/x",
+            "transform/y",
+            "transform/width",
+            "transform/height",
+            "transform/scale",
+        ] {
+            assert!(rt.find(gone).is_none(), "{gone} must be gone");
+        }
+        drag(&mut rt, "transform/opacity", -40.0);
         let clip = rt
             .state
             .store
             .project()
             .find_clip(&ClipId::from("clip-screen"))
             .expect("screen clip");
-        assert!(clip.transform.x > 0.0, "x moved with the drag");
+        assert!(clip.transform.opacity < 1.0, "opacity moved with the drag");
         assert_eq!(rt.state.store.history_len(), 1, "one gesture, one entry");
         assert!(rt.state.store.undo());
         let clip = rt
@@ -991,7 +1015,10 @@ mod tests {
             .project()
             .find_clip(&ClipId::from("clip-screen"))
             .expect("screen clip");
-        assert!((clip.transform.x - 0.0).abs() < 1e-9, "undo restores x");
+        assert!(
+            (clip.transform.opacity - 1.0).abs() < 1e-9,
+            "undo restores opacity"
+        );
     }
 
     #[test]
@@ -1030,7 +1057,13 @@ mod tests {
     #[test]
     fn cursor_blur_drag_is_one_entry() {
         let mut rt = runtime(screen());
-        select_clip(&mut rt, "clip-screen", ClipGroup::Camera);
+        // Cursor styling lives in the Cursor tab now, not on the video clip panel.
+        rt.update(|app, _| {
+            app.store.select_clip(Some(ClipId::from("clip-screen")));
+            app.ui.close_context();
+            app.ui.left_tab = LeftTab::Cursor;
+        });
+        rt.frame(0.02);
         drag(&mut rt, "cursor/motion-blur", 30.0);
         let clip = rt
             .state
@@ -1070,8 +1103,14 @@ mod tests {
 
         select_clip(&mut rt, "clip-screen", ClipGroup::Transform);
         assert!(rt.find("section/transform").is_some());
-        assert!(rt.find("section/cursor").is_some());
-        assert!(rt.find("section/audio").is_some());
+        assert!(
+            rt.find("section/cursor").is_none(),
+            "no stray Cursor card on a video clip"
+        );
+        assert!(
+            rt.find("section/audio").is_none(),
+            "no stray Audio card on a video clip"
+        );
     }
 
     #[test]
@@ -1446,6 +1485,100 @@ mod tests {
             .clone()
             .unwrap_or_default();
         assert!(!style.enabled, "the overlay is switched off");
+        assert_eq!(rt.state.store.history_len(), 1);
+    }
+
+    #[test]
+    fn caption_grid_pick_moves_all_captions_and_clears_overrides() {
+        let placement = ezdit_model::TextPlacement {
+            x: 0.2,
+            y: 0.2,
+            scale: 1.5,
+        };
+        let mut project = create_demo_project();
+        let mut first = pure::create_caption(1.0);
+        first.style = Some(CaptionStyle {
+            position: ezdit_model::CaptionPosition::Top,
+            ..CaptionStyle::default()
+        });
+        first = first.with_placement(Some(placement));
+        let second = pure::create_caption(3.0);
+        project.captions = vec![first, second];
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.left_tab = LeftTab::Text;
+            app.ui.close_context();
+        });
+        rt.frame(0.02);
+        for index in 0..9 {
+            assert!(
+                rt.find(&format!("captions/anchor/{index}")).is_some(),
+                "captions/anchor/{index} is on the grid"
+            );
+        }
+
+        tap(&mut rt, "captions/anchor/0");
+        let captions = &rt.state.store.project().captions;
+        assert!(
+            captions
+                .iter()
+                .all(|caption| caption.style.as_ref().map(|style| style.position)
+                    == Some(ezdit_model::CaptionPosition::TopLeft)),
+            "every caption moved to top-left"
+        );
+        assert!(
+            captions.iter().all(|caption| caption.placement().is_none()),
+            "the drag override is cleared by the global pick"
+        );
+        assert_eq!(rt.state.store.history_len(), 1, "one undo entry");
+        assert!(rt.state.store.undo());
+        assert_eq!(
+            rt.state.store.project().captions[0].placement(),
+            Some(placement),
+            "undo restores the override"
+        );
+    }
+
+    #[test]
+    fn keystroke_grid_pick_moves_all_chips_and_clears_overrides() {
+        let placement = ezdit_model::TextPlacement {
+            x: 0.8,
+            y: 0.8,
+            scale: 2.0,
+        };
+        let mut project = create_demo_project();
+        let first = pure::create_keystroke(1.0).with_placement(Some(placement));
+        let second = pure::create_keystroke(2.0);
+        project.keystrokes = Some(vec![first, second]);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.left_tab = LeftTab::Text;
+            app.ui.close_context();
+        });
+        rt.frame(0.02);
+        for index in 0..9 {
+            assert!(
+                rt.find(&format!("keys/anchor/{index}")).is_some(),
+                "keys/anchor/{index} is on the grid"
+            );
+        }
+
+        tap(&mut rt, "keys/anchor/4");
+        let project = rt.state.store.project();
+        assert_eq!(
+            project.keystroke_style.as_ref().map(|style| style.position),
+            Some(ezdit_model::KeystrokePosition::MiddleCenter),
+            "the global pick centres every chip"
+        );
+        assert!(
+            project
+                .keystrokes
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .all(|chip| chip.placement().is_none()),
+            "per-chip overrides are cleared"
+        );
         assert_eq!(rt.state.store.history_len(), 1);
     }
 

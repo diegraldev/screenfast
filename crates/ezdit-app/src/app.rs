@@ -516,23 +516,20 @@ impl App {
         }
     }
 
-    /// Returns the preview to the base Fit view.
-    pub fn preview_fit(&mut self) {
-        self.preview.set_fit(0);
-        self.preview.view.reset();
+    /// `Fill`: scales the largest/primary video element to fill the canvas cleanly.
+    ///
+    /// One undo entry; the preview viewport itself stays locked to the project canvas.
+    pub fn preview_fill(&mut self) {
+        let time = self.transport.time();
+        crate::preview::actions::fill_canvas(&mut self.store, time);
         self.preview.request_render();
     }
 
-    /// Zooms the preview to 100 % (one project pixel per stage point), centred.
-    pub fn preview_actual_size(&mut self) {
-        self.preview.view.set_scale_centered(1.0);
-        self.preview.request_render();
-    }
-
-    /// Centres the current preview zoom without changing its scale.
+    /// `Center`: centres the largest/primary video element in the canvas without
+    /// changing its size or scale. One undo entry.
     pub fn preview_center(&mut self) {
-        let scale = self.preview.view.effective().scale;
-        self.preview.view.set_scale_centered(scale);
+        let time = self.transport.time();
+        crate::preview::actions::center_canvas(&mut self.store, time);
         self.preview.request_render();
     }
 
@@ -3299,9 +3296,12 @@ mod tests {
     }
 
     #[test]
-    fn preview_header_offers_aspect_format_and_zoom() {
+    fn preview_header_has_only_fill_and_center() {
         let rt = runtime(1440.0, 900.0);
-        for key in [
+        for key in ["preview/fill", "preview/center"] {
+            assert!(rt.find(key).is_some(), "{key} is in the preview header");
+        }
+        for gone in [
             "preview/aspect/0",
             "preview/aspect/1",
             "preview/aspect/2",
@@ -3311,8 +3311,85 @@ mod tests {
             "preview/zoom/actual",
             "preview/zoom/center",
         ] {
-            assert!(rt.find(key).is_some(), "{key} is in the preview header");
+            assert!(
+                rt.find(gone).is_none(),
+                "{gone} is gone from the preview header"
+            );
         }
+    }
+
+    #[test]
+    fn preview_fill_and_center_edit_the_primary_clip_as_one_undo_each() {
+        let mut rt = runtime(1440.0, 900.0);
+        // Shrink/offset the primary clip first so Center and Fill are real edits.
+        rt.update(|app, _| {
+            app.store.execute(
+                "Shrink screen clip",
+                Box::new(|project| {
+                    if let Some(clip) = project
+                        .tracks
+                        .iter_mut()
+                        .flat_map(|track| track.clips.iter_mut())
+                        .find(|clip| clip.id == ClipId::from("clip-screen"))
+                    {
+                        clip.transform.x = 100.0;
+                        clip.transform.y = 80.0;
+                        clip.transform.width = 800.0;
+                        clip.transform.height = 450.0;
+                        true
+                    } else {
+                        false
+                    }
+                }),
+            );
+        });
+        rt.frame(0.02);
+        let before = rt
+            .state
+            .store
+            .project()
+            .find_clip(&ClipId::from("clip-screen"))
+            .expect("demo screen clip")
+            .transform;
+        tap(&mut rt, "preview/center");
+        rt.frame(0.05);
+        let centered = rt
+            .state
+            .store
+            .project()
+            .find_clip(&ClipId::from("clip-screen"))
+            .expect("demo screen clip")
+            .transform;
+        assert_eq!(centered.width, before.width, "Center keeps the size");
+        assert_eq!(centered.height, before.height, "Center keeps the size");
+        assert_eq!(centered.scale, before.scale, "Center keeps the scale");
+        assert_eq!(
+            centered.x + centered.width / 2.0,
+            1920.0 / 2.0,
+            "Center puts the clip in the canvas middle"
+        );
+        assert!(rt.state.store.undo(), "Center is one undo entry");
+
+        tap(&mut rt, "preview/fill");
+        rt.frame(0.08);
+        let filled = rt
+            .state
+            .store
+            .project()
+            .find_clip(&ClipId::from("clip-screen"))
+            .expect("demo screen clip")
+            .transform;
+        assert!(filled.width >= 1920.0, "Fill covers the canvas width");
+        assert!(filled.height >= 1080.0, "Fill covers the canvas height");
+        assert!(rt.state.store.undo(), "Fill is one undo entry");
+        let restored = rt
+            .state
+            .store
+            .project()
+            .find_clip(&ClipId::from("clip-screen"))
+            .expect("demo screen clip")
+            .transform;
+        assert_eq!(restored.x, before.x, "undo restores the pre-Fill transform");
     }
 
     #[test]
@@ -3401,7 +3478,11 @@ mod tests {
             rt.find("section/transform").is_some(),
             "transform card mounts"
         );
-        assert!(rt.find("transform/x").is_some(), "transform slider binds");
+        assert!(
+            rt.find("transform/opacity").is_some(),
+            "transform slider binds"
+        );
+        assert!(rt.find("transform/x").is_none(), "numeric position is gone");
 
         // Captions dialog mounts through the shell.
         rt.update(|s, _| s.open_captions_dialog());

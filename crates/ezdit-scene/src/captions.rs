@@ -83,7 +83,10 @@ pub fn resolve_caption_style(
     });
     let width_scale = reference_width.max(0.01) / CAPTION_REFERENCE_WIDTH;
     let user_scale = crate::math::clamp(scale, 0.1, 4.0);
-    let size = crate::math::clamp(base.size, 8.0, 400.0) * width_scale * user_scale;
+    // A preview drag sets a per-caption placement whose scale rides on the styled size.
+    let placement_scale = caption.placement().map_or(1.0, |placement| placement.scale);
+    let size =
+        crate::math::clamp(base.size, 8.0, 400.0) * width_scale * user_scale * placement_scale;
     ResolvedCaptionStyle {
         font: base.font,
         size: size.max(6.0),
@@ -443,22 +446,33 @@ pub fn layout_caption_blocks(
         });
     }
 
-    let mut top: Vec<usize> = Vec::new();
-    let mut middle: Vec<usize> = Vec::new();
-    let mut bottom: Vec<usize> = Vec::new();
-    for (index, block) in blocks.iter().enumerate() {
-        match block.style.position {
-            CaptionPosition::Top => top.push(index),
-            CaptionPosition::Middle => middle.push(index),
-            CaptionPosition::Bottom => bottom.push(index),
+    // Captions with a preview-drag placement sit exactly where they were dropped and
+    // take no part in the anchor stacks below.
+    for block in &mut blocks {
+        if let Some(placement) = block.caption.placement() {
+            let centre_x = placement.x * canvas_width;
+            let centre_y = placement.y * canvas_height;
+            let min_x = safe_x.min((canvas_width - block.width).max(0.0));
+            let max_x = (canvas_width - safe_x - block.width).max(min_x);
+            let min_y = safe_y.min((canvas_height - block.height).max(0.0));
+            let max_y = (canvas_height - safe_y - block.height).max(min_y);
+            block.x = (centre_x - block.width / 2.0).clamp(min_x, max_x);
+            block.y = (centre_y - block.height / 2.0).clamp(min_y, max_y);
         }
     }
 
-    for (position, indices) in [
-        (CaptionPosition::Top, &mut top),
-        (CaptionPosition::Middle, &mut middle),
-        (CaptionPosition::Bottom, &mut bottom),
-    ] {
+    // Anchor stacks group by the grid row; each block's column comes from its own cell
+    // (legacy `Top`/`Middle`/`Bottom` are the centred column).
+    let mut rows: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (index, block) in blocks.iter().enumerate() {
+        if block.caption.placement().is_some() {
+            continue;
+        }
+        let row = (block.style.position.align_y() * 2.0).round() as usize;
+        rows[row.min(2)].push(index);
+    }
+
+    for (row, indices) in rows.iter_mut().enumerate() {
         if indices.is_empty() {
             continue;
         }
@@ -477,15 +491,19 @@ pub fn layout_caption_blocks(
             .sum::<f64>()
             + gap * (indices.len().saturating_sub(1)) as f64;
 
-        let mut y = match position {
-            CaptionPosition::Top => safe_y,
-            CaptionPosition::Middle => ((canvas_height - total) / 2.0).max(safe_y),
-            CaptionPosition::Bottom => (canvas_height - safe_y - total).max(safe_y),
+        let mut y = match row {
+            0 => safe_y,
+            1 => ((canvas_height - total) / 2.0).max(safe_y),
+            _ => (canvas_height - safe_y - total).max(safe_y),
         };
 
         for index in indices.iter() {
             let block = &mut blocks[*index];
-            block.x = ((canvas_width - block.width) / 2.0).max(safe_x);
+            block.x = match block.style.position.align_x() {
+                x if x < 0.25 => safe_x,
+                x if x > 0.75 => (canvas_width - safe_x - block.width).max(safe_x),
+                _ => ((canvas_width - block.width) / 2.0).max(safe_x),
+            };
             block.y = y;
             y += block.height + gap;
         }

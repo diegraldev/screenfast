@@ -8,33 +8,18 @@ use rune::{El, col, el, row};
 use super::super::pure;
 use super::super::{Host, Section, widgets};
 
-const POSITIONS: &[&str] = &[
+/// Accessible names for the global 9-point grid, in [`KeystrokePosition::ALL9`] order.
+const ANCHOR_LABELS: [&str; 9] = [
+    "Top left",
+    "Top centre",
+    "Top right",
+    "Middle left",
+    "Centre",
+    "Middle right",
     "Bottom left",
     "Bottom centre",
     "Bottom right",
-    "Top left",
-    "Top right",
 ];
-
-fn position_index(position: KeystrokePosition) -> usize {
-    match position {
-        KeystrokePosition::BottomLeft => 0,
-        KeystrokePosition::BottomCenter => 1,
-        KeystrokePosition::BottomRight => 2,
-        KeystrokePosition::TopLeft => 3,
-        KeystrokePosition::TopRight => 4,
-    }
-}
-
-fn position_at(index: usize) -> KeystrokePosition {
-    match index {
-        1 => KeystrokePosition::BottomCenter,
-        2 => KeystrokePosition::BottomRight,
-        3 => KeystrokePosition::TopLeft,
-        4 => KeystrokePosition::TopRight,
-        _ => KeystrokePosition::BottomLeft,
-    }
-}
 
 fn active_keystroke<S: Host>(state: &S) -> Option<KeystrokeChip> {
     let blocks = state.project().keystrokes.as_deref().unwrap_or_default();
@@ -104,19 +89,18 @@ pub fn general<S: Host>(state: &S, _clip: Option<&ezdit_model::Clip>) -> El {
             },
         );
     });
-    let positions = widgets::select(
+    // Picking a cell moves ALL chips there and clears drag overrides (one undo).
+    let positions = widgets::position_grid(
         state,
-        "keys/position",
-        position_index(style.position),
-        POSITIONS,
+        "keys/anchor",
+        &ANCHOR_LABELS,
+        Some(style.position.index9()),
         |s: &mut S, index| {
-            s.edit_keystroke_style(
-                "Keystroke position",
-                KeystrokeStylePatch {
-                    position: Some(position_at(index)),
-                    ..Default::default()
-                },
-            );
+            let position = KeystrokePosition::ALL9
+                .get(index)
+                .copied()
+                .unwrap_or_default();
+            s.set_all_keystroke_positions(position);
         },
     );
     let size = widgets::slider(
@@ -163,6 +147,7 @@ pub fn general<S: Host>(state: &S, _clip: Option<&ezdit_model::Clip>) -> El {
             .w_full()
             .gap(8.0)
             .child(toggle)
+            .child(crate::ui::section_label("POSITION — ALL KEYSTROKES"))
             .child(positions)
             .child(size)
             .child(opacity)

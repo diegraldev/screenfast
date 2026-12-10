@@ -8,9 +8,9 @@
 //! before it is cleared rather than rendered against the wrong neighbour.
 
 use crate::schema::{
-    BlurBlock, Caption, CaptionStyle, CaptionWord, Clip, ClipEffects, ClipKeyframes, CropRect,
-    DeviceFrame, Keyframe, KeystrokeChip, MaskStyle, Project, Shadow, Track, TrackKind, Transform,
-    ZoomSegment,
+    BlurBlock, Caption, CaptionPosition, CaptionStyle, CaptionWord, Clip, ClipEffects,
+    ClipKeyframes, CropRect, DeviceFrame, Keyframe, KeystrokeChip, KeystrokePosition, MaskStyle,
+    Project, Shadow, TextPlacement, Track, TrackKind, Transform, ZoomSegment,
 };
 use crate::time;
 use crate::{AssetId, ClipId, TrackId};
@@ -986,6 +986,121 @@ pub fn update_caption(
     finish(next)
 }
 
+/// Moves **every** caption to a global 9-point anchor and clears all per-caption
+/// placement overrides, so a caption dragged individually on the preview obeys the
+/// global pick again. Other style fields (font, size, highlight) are preserved;
+/// captions without a style gain one carrying only the new position over the defaults.
+///
+/// Returns the project unchanged when every caption already sits at `position` with
+/// no placement override.
+#[must_use]
+pub fn set_all_caption_positions(
+    project: &Arc<Project>,
+    position: CaptionPosition,
+) -> Arc<Project> {
+    let mut next_captions: Vec<Caption> = Vec::with_capacity(project.captions.len());
+    let mut changed = false;
+    for caption in &project.captions {
+        let mut style = caption.style.clone().unwrap_or_default();
+        style.position = position;
+        let mut next = caption.clone();
+        next.style = Some(style);
+        next = next.with_placement(None);
+        changed |= next != *caption;
+        next_captions.push(next);
+    }
+    if !changed {
+        return Arc::clone(project);
+    }
+    let mut next = (**project).clone();
+    next.captions = next_captions;
+    finish(next)
+}
+
+/// Sets (or clears, with `None`) one caption's preview-drag placement override.
+/// Every other caption keeps its own placement untouched.
+#[must_use]
+pub fn set_caption_placement(
+    project: &Arc<Project>,
+    caption_id: &crate::CaptionId,
+    placement: Option<TextPlacement>,
+) -> Arc<Project> {
+    let Some(index) = project
+        .captions
+        .iter()
+        .position(|caption| &caption.id == caption_id)
+    else {
+        return Arc::clone(project);
+    };
+    if project.captions[index].placement() == placement {
+        return Arc::clone(project);
+    }
+    let mut next = (**project).clone();
+    let updated = next.captions[index].clone().with_placement(placement);
+    next.captions[index] = updated;
+    finish(next)
+}
+
+/// Moves **every** keystroke chip to a global 9-point anchor (via the overlay style)
+/// and clears all per-chip placement overrides, so a chip dragged individually on the
+/// preview obeys the global pick again.
+///
+/// Returns the project unchanged when the style already sits at `position` and no
+/// chip carries a placement override.
+#[must_use]
+pub fn set_all_keystroke_positions(
+    project: &Arc<Project>,
+    position: KeystrokePosition,
+) -> Arc<Project> {
+    let chips = project.keystrokes.as_deref().unwrap_or_default();
+    let mut changed = false;
+    let mut next_chips: Vec<KeystrokeChip> = Vec::with_capacity(chips.len());
+    for chip in chips {
+        let next = chip.clone().with_placement(None);
+        changed |= next != *chip;
+        next_chips.push(next);
+    }
+    let mut style = project.keystroke_style.clone().unwrap_or_default();
+    if style.position != position {
+        style.position = position;
+        changed = true;
+    }
+    if !changed {
+        return Arc::clone(project);
+    }
+    let mut next = (**project).clone();
+    next.keystroke_style = Some(style);
+    if project.keystrokes.is_some() {
+        next.keystrokes = Some(next_chips);
+    }
+    finish(next)
+}
+
+/// Sets (or clears, with `None`) one keystroke chip's preview-drag placement
+/// override. Every other chip keeps its own placement untouched.
+#[must_use]
+pub fn set_keystroke_placement(
+    project: &Arc<Project>,
+    chip_id: &crate::KeystrokeId,
+    placement: Option<TextPlacement>,
+) -> Arc<Project> {
+    let Some(chips) = project.keystrokes.as_deref() else {
+        return Arc::clone(project);
+    };
+    let Some(index) = chips.iter().position(|chip| &chip.id == chip_id) else {
+        return Arc::clone(project);
+    };
+    if chips[index].placement() == placement {
+        return Arc::clone(project);
+    }
+    let mut next = (**project).clone();
+    if let Some(next_chips) = next.keystrokes.as_mut() {
+        let updated = next_chips[index].clone().with_placement(placement);
+        next_chips[index] = updated;
+    }
+    finish(next)
+}
+
 fn finish(mut project: Project) -> Arc<Project> {
     project.updated_at = time::now_iso8601();
     Arc::new(project)
@@ -1281,6 +1396,163 @@ mod tests {
                 .map(|track| (track.kind, track.name.as_str())),
             Some((TrackKind::Audio, "Audio 3"))
         );
+    }
+
+    fn caption_with(id: &str, start: f64) -> Caption {
+        Caption {
+            id: crate::CaptionId::from(id),
+            start,
+            end: start + 1.0,
+            text: id.to_owned(),
+            words: Vec::new(),
+            style: None,
+            extra: crate::Extra::new(),
+        }
+    }
+
+    fn chip_with(id: &str, start: f64) -> KeystrokeChip {
+        KeystrokeChip {
+            id: crate::KeystrokeId::from(id),
+            start,
+            end: start + 0.5,
+            text: "Enter".to_owned(),
+            kind: crate::KeystrokeKind::Key,
+            keys: vec!["Enter".to_owned()],
+            modifiers: Default::default(),
+            key_count: 1,
+            extra: crate::Extra::new(),
+        }
+    }
+
+    #[test]
+    fn global_caption_anchor_moves_all_and_clears_overrides() {
+        let placement = TextPlacement {
+            x: 0.2,
+            y: 0.3,
+            scale: 1.5,
+        };
+        let mut project = create_demo_project();
+        let mut first = caption_with("cap-a", 0.0).with_placement(Some(placement));
+        first.style = Some(CaptionStyle {
+            position: CaptionPosition::TopLeft,
+            size: 33.0,
+            ..CaptionStyle::default()
+        });
+        project.captions = vec![first, caption_with("cap-b", 2.0)];
+        let project = Arc::new(project);
+
+        let next = set_all_caption_positions(&project, CaptionPosition::BottomRight);
+        assert!(
+            !Arc::ptr_eq(&project, &next),
+            "the global pick is a real edit"
+        );
+        for caption in &next.captions {
+            let style = caption.style.as_ref().expect("style written");
+            assert_eq!(style.position, CaptionPosition::BottomRight);
+            assert_eq!(caption.placement(), None, "per-item override cleared");
+        }
+        assert_eq!(
+            next.captions[0].style.as_ref().map(|style| style.size),
+            Some(33.0),
+            "unrelated style fields survive the global pick"
+        );
+        // Picking the same anchor again is a no-op (same Arc).
+        assert!(Arc::ptr_eq(
+            &next,
+            &set_all_caption_positions(&next, CaptionPosition::BottomRight)
+        ));
+    }
+
+    #[test]
+    fn dragging_one_caption_overrides_only_that_caption() {
+        let mut project = create_demo_project();
+        project.captions = vec![caption_with("cap-a", 0.0), caption_with("cap-b", 2.0)];
+        let project = Arc::new(project);
+        let placement = TextPlacement {
+            x: 0.75,
+            y: 0.25,
+            scale: 2.0,
+        };
+        let next =
+            set_caption_placement(&project, &crate::CaptionId::from("cap-a"), Some(placement));
+        assert_eq!(next.captions[0].placement(), Some(placement));
+        assert_eq!(
+            next.captions[1].placement(),
+            None,
+            "the other caption is untouched"
+        );
+        assert!(Arc::ptr_eq(
+            &next,
+            &set_caption_placement(&next, &crate::CaptionId::from("cap-a"), Some(placement))
+        ));
+        let cleared = set_caption_placement(&next, &crate::CaptionId::from("cap-a"), None);
+        assert_eq!(cleared.captions[0].placement(), None);
+    }
+
+    #[test]
+    fn global_keystroke_anchor_moves_all_and_clears_overrides() {
+        let placement = TextPlacement {
+            x: 0.1,
+            y: 0.9,
+            scale: 1.25,
+        };
+        let mut project = create_demo_project();
+        project.keystrokes = Some(vec![
+            chip_with("key-a", 0.0).with_placement(Some(placement)),
+            chip_with("key-b", 1.0),
+        ]);
+        project.keystroke_style = None;
+        let project = Arc::new(project);
+
+        let next = set_all_keystroke_positions(&project, KeystrokePosition::MiddleCenter);
+        assert!(!Arc::ptr_eq(&project, &next));
+        assert_eq!(
+            next.keystroke_style.as_ref().map(|style| style.position),
+            Some(KeystrokePosition::MiddleCenter)
+        );
+        for chip in next.keystrokes.as_deref().unwrap_or_default() {
+            assert_eq!(chip.placement(), None, "per-chip override cleared");
+        }
+        assert!(Arc::ptr_eq(
+            &next,
+            &set_all_keystroke_positions(&next, KeystrokePosition::MiddleCenter)
+        ));
+    }
+
+    #[test]
+    fn dragging_one_keystroke_overrides_only_that_chip() {
+        let mut project = create_demo_project();
+        project.keystrokes = Some(vec![chip_with("key-a", 0.0), chip_with("key-b", 1.0)]);
+        let project = Arc::new(project);
+        let placement = TextPlacement {
+            x: 0.5,
+            y: 0.5,
+            scale: 1.0,
+        };
+        let next = set_keystroke_placement(
+            &project,
+            &crate::KeystrokeId::from("key-b"),
+            Some(placement),
+        );
+        let chips = next.keystrokes.as_deref().unwrap_or_default();
+        assert_eq!(chips[0].placement(), None);
+        assert_eq!(chips[1].placement(), Some(placement));
+    }
+
+    #[test]
+    fn placement_round_trips_through_extra() {
+        let caption = caption_with("cap-a", 0.0).with_placement(Some(TextPlacement {
+            x: 0.25,
+            y: 0.75,
+            scale: 1.5,
+        }));
+        let json = serde_json::to_value(&caption).expect("serializes");
+        assert_eq!(
+            json.get("placementX").and_then(serde_json::Value::as_f64),
+            Some(0.25)
+        );
+        let back: Caption = serde_json::from_value(json).expect("deserializes");
+        assert_eq!(back.placement(), caption.placement());
     }
 
     fn blank_clip(id: &str, start: f64, duration: f64) -> Clip {

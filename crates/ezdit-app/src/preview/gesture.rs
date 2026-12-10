@@ -9,7 +9,89 @@ use ezdit_editor::preview_gestures::{
     self, Camera, ResizeHandle, ResizeOptions, RotateOptions, SelectableClip, SnapGuide,
     SnapOptions,
 };
-use ezdit_model::{BlurBlock, BlurBlockId, ClipId, CropRect, Transform};
+use ezdit_model::{
+    BlurBlock, BlurBlockId, CaptionId, ClipId, ClipKind, CropRect, KeystrokeId, TextPlacement,
+    Transform,
+};
+
+/// A text overlay item that can be dragged/resized on the preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextTarget {
+    /// A caption block.
+    Caption(CaptionId),
+    /// A keystroke chip.
+    Keystroke(KeystrokeId),
+}
+
+/// The topmost layer under a point, in strict canvas z-order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayerHit {
+    /// A caption (topmost).
+    Caption(CaptionId),
+    /// A keystroke chip (topmost, with captions).
+    Keystroke(KeystrokeId),
+    /// A blur block.
+    Blur(BlurBlockId),
+    /// A webcam clip (always over screen/video clips).
+    Webcam(ClipId),
+    /// A screen/video/image clip (the bottom layer).
+    Clip(ClipId),
+}
+
+fn rect_contains(rect: &Rect, point: Point) -> bool {
+    point.x >= rect.x
+        && point.x <= rect.x + rect.width
+        && point.y >= rect.y
+        && point.y <= rect.y + rect.height
+}
+
+/// Resolves the topmost layer under `point` (project pixels) in strict z-order:
+/// captions/keystrokes first, then blur blocks, then webcam clips, then the
+/// screen/video clip (the bottom/background layer). Within a layer the last rect in
+/// the slice wins, matching painter's order. An overlay on top of the video must
+/// therefore select the overlay, never the video behind it.
+#[must_use]
+pub fn topmost_layer_hit(
+    point: Point,
+    captions: &[(CaptionId, Rect)],
+    keystrokes: &[(KeystrokeId, Rect)],
+    blurs: &[(BlurBlockId, Rect)],
+    clips: &[(ClipId, ClipKind, Rect)],
+) -> Option<LayerHit> {
+    for (id, rect) in captions.iter().rev() {
+        if rect_contains(rect, point) {
+            return Some(LayerHit::Caption(id.clone()));
+        }
+    }
+    for (id, rect) in keystrokes.iter().rev() {
+        if rect_contains(rect, point) {
+            return Some(LayerHit::Keystroke(id.clone()));
+        }
+    }
+    for (id, rect) in blurs.iter().rev() {
+        if rect_contains(rect, point) {
+            return Some(LayerHit::Blur(id.clone()));
+        }
+    }
+    for kind_pass in [ClipKind::Webcam, ClipKind::Screen] {
+        for (id, kind, rect) in clips.iter().rev() {
+            let webcam = *kind == ClipKind::Webcam;
+            let matches_kind = if kind_pass == ClipKind::Webcam {
+                webcam
+            } else {
+                !webcam
+            };
+            if matches_kind && rect_contains(rect, point) {
+                return Some(if webcam {
+                    LayerHit::Webcam(id.clone())
+                } else {
+                    LayerHit::Clip(id.clone())
+                });
+            }
+        }
+    }
+    None
+}
 
 /// Smallest normalized crop edge.
 pub const MIN_CROP: f64 = 0.02;
@@ -64,6 +146,17 @@ enum Kind {
         origin: BlurBlock,
         handle: ResizeHandle,
     },
+    TextMove {
+        target: TextTarget,
+        origin_rect: Rect,
+        origin_scale: f64,
+    },
+    TextResize {
+        target: TextTarget,
+        origin_rect: Rect,
+        origin_scale: f64,
+        handle: ResizeHandle,
+    },
 }
 
 /// What one pointer sample produced.
@@ -75,6 +168,8 @@ pub struct Update {
     pub crop: Option<(ClipId, CropRect)>,
     /// New blur block for a blur gesture.
     pub blur: Option<BlurBlock>,
+    /// New placement for a caption/keystroke drag or resize.
+    pub text_placement: Option<(TextTarget, TextPlacement)>,
     /// Alignment guides to draw this frame.
     pub guides: Vec<SnapGuide>,
     /// Marquee rectangle in project space.
@@ -184,6 +279,48 @@ impl Gesture {
     pub fn move_blur(context: &GestureContext, start: Point, origin: BlurBlock) -> Self {
         let id = origin.id.clone();
         Self::new(Kind::BlurMove { id, origin }, context, start)
+    }
+
+    /// Starts moving a caption or keystroke chip by its project-space rect.
+    #[must_use]
+    pub fn move_text(
+        context: &GestureContext,
+        start: Point,
+        target: TextTarget,
+        origin_rect: Rect,
+        origin_scale: f64,
+    ) -> Self {
+        Self::new(
+            Kind::TextMove {
+                target,
+                origin_rect,
+                origin_scale,
+            },
+            context,
+            start,
+        )
+    }
+
+    /// Starts resizing a caption or keystroke chip (uniform scale from any handle).
+    #[must_use]
+    pub fn resize_text(
+        context: &GestureContext,
+        start: Point,
+        target: TextTarget,
+        origin_rect: Rect,
+        origin_scale: f64,
+        handle: ResizeHandle,
+    ) -> Self {
+        Self::new(
+            Kind::TextResize {
+                target,
+                origin_rect,
+                origin_scale,
+                handle,
+            },
+            context,
+            start,
+        )
     }
 
     /// Starts resizing a blur block.
@@ -377,12 +514,13 @@ impl Gesture {
             Kind::BlurResize { id, origin, handle } => {
                 let delta = Point::new(world.x - self.start.x, world.y - self.start.y);
                 let mut next = origin.clone();
-                let rect = resize_rect(
-                    Rect::new(origin.x, origin.y, origin.width, origin.height),
-                    *handle,
-                    delta,
-                    MIN_BLUR,
-                );
+                let origin_rect = Rect::new(origin.x, origin.y, origin.width, origin.height);
+                // Shift (or the Lock-ratio toggle) keeps the block's aspect ratio.
+                let rect = if keep_aspect {
+                    resize_rect_keep_aspect(origin_rect, *handle, delta, MIN_BLUR)
+                } else {
+                    resize_rect(origin_rect, *handle, delta, MIN_BLUR)
+                };
                 next.x = rect.x;
                 next.y = rect.y;
                 next.width = rect.width;
@@ -390,6 +528,70 @@ impl Gesture {
                 next.id = id.clone();
                 Update {
                     blur: Some(next),
+                    ..Update::default()
+                }
+            }
+            Kind::TextMove {
+                target,
+                origin_rect,
+                origin_scale,
+            } => {
+                let dx = world.x - self.start.x;
+                let dy = world.y - self.start.y;
+                let mut rect = Rect::new(
+                    origin_rect.x + dx,
+                    origin_rect.y + dy,
+                    origin_rect.width,
+                    origin_rect.height,
+                );
+                let correction = clamp_rect(rect, self.canvas);
+                rect.x += correction.x;
+                rect.y += correction.y;
+                Update {
+                    text_placement: Some((
+                        target.clone(),
+                        placement_for_rect(rect, *origin_scale, self.canvas),
+                    )),
+                    ..Update::default()
+                }
+            }
+            Kind::TextResize {
+                target,
+                origin_rect,
+                origin_scale,
+                handle,
+            } => {
+                let delta = Point::new(world.x - self.start.x, world.y - self.start.y);
+                let resized = if keep_aspect {
+                    // Text scales uniformly anyway; the lock is the same gesture with the
+                    // dominant axis driving both dimensions.
+                    resize_rect_keep_aspect(*origin_rect, *handle, delta, MIN_BLUR)
+                } else {
+                    resize_rect(*origin_rect, *handle, delta, MIN_BLUR)
+                };
+                let factor_x = if origin_rect.width > 0.0 {
+                    resized.width / origin_rect.width
+                } else {
+                    1.0
+                };
+                let factor_y = if origin_rect.height > 0.0 {
+                    resized.height / origin_rect.height
+                } else {
+                    1.0
+                };
+                let factor = if keep_aspect {
+                    factor_x.max(factor_y)
+                } else if (factor_x - 1.0).abs() >= (factor_y - 1.0).abs() {
+                    factor_x
+                } else {
+                    factor_y
+                };
+                let scale = (origin_scale * factor).clamp(0.1, 8.0);
+                Update {
+                    text_placement: Some((
+                        target.clone(),
+                        placement_for_rect(resized, scale, self.canvas),
+                    )),
                     ..Update::default()
                 }
             }
@@ -453,6 +655,69 @@ pub fn resize_rect(rect: Rect, handle: ResizeHandle, delta: Point, min_size: f64
         bottom = (bottom + delta.y).max(top + min_size);
     }
     Rect::new(left, top, right - left, bottom - top)
+}
+
+/// Normalized placement whose centre is `rect`'s centre on `canvas`.
+#[must_use]
+pub fn placement_for_rect(rect: Rect, scale: f64, canvas: Size) -> TextPlacement {
+    let width = canvas.width.max(1.0);
+    let height = canvas.height.max(1.0);
+    TextPlacement {
+        x: ((rect.x + rect.width / 2.0) / width).clamp(0.0, 1.0),
+        y: ((rect.y + rect.height / 2.0) / height).clamp(0.0, 1.0),
+        scale: if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.1, 8.0)
+        } else {
+            1.0
+        },
+    }
+}
+
+/// Resizes a rectangle from one handle while preserving its aspect ratio.
+///
+/// This is the Shift-key lock: the dominant dragged axis drives both dimensions and
+/// the edge opposite the handle stays anchored.
+#[must_use]
+pub fn resize_rect_keep_aspect(
+    rect: Rect,
+    handle: ResizeHandle,
+    delta: Point,
+    min_size: f64,
+) -> Rect {
+    let free = resize_rect(rect, handle, delta, min_size);
+    let (sx, sy) = handle_signs(handle);
+    let min_k = (min_size / rect.width.max(1.0)).max(min_size / rect.height.max(1.0));
+    let k = if sx != 0.0 && sy != 0.0 {
+        let kx = free.width / rect.width.max(1.0);
+        let ky = free.height / rect.height.max(1.0);
+        if (kx - 1.0).abs() >= (ky - 1.0).abs() {
+            kx
+        } else {
+            ky
+        }
+    } else if sx != 0.0 {
+        free.width / rect.width.max(1.0)
+    } else {
+        free.height / rect.height.max(1.0)
+    }
+    .max(min_k.max(0.01));
+    let width = rect.width * k;
+    let height = rect.height * k;
+    let x = if sx < 0.0 {
+        rect.x + rect.width - width
+    } else if sx > 0.0 {
+        rect.x
+    } else {
+        rect.x + rect.width / 2.0 - width / 2.0
+    };
+    let y = if sy < 0.0 {
+        rect.y + rect.height - height
+    } else if sy > 0.0 {
+        rect.y
+    } else {
+        rect.y + rect.height / 2.0 - height / 2.0
+    };
+    Rect::new(x, y, width, height)
 }
 
 fn clamp_rect(rect: Rect, canvas: Size) -> Point {
@@ -639,6 +904,122 @@ mod tests {
         );
         assert!((clamped.width - MIN_CROP).abs() < 1e-9, "never collapses");
         assert!((clamped.x + clamped.width - 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn layer_hit_testing_prefers_overlays_over_the_video_below() {
+        use ezdit_model::ClipKind;
+        let captions = vec![(
+            CaptionId::from("cap-1"),
+            Rect::new(100.0, 800.0, 600.0, 120.0),
+        )];
+        let keys = vec![(
+            KeystrokeId::from("key-1"),
+            Rect::new(100.0, 900.0, 300.0, 60.0),
+        )];
+        let blurs = vec![(
+            BlurBlockId::from("blur-1"),
+            Rect::new(400.0, 200.0, 400.0, 300.0),
+        )];
+        // Screen first in the slice (track order): webcam must still win over it.
+        let clips = vec![
+            (
+                ClipId::from("screen"),
+                ClipKind::Screen,
+                Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            ),
+            (
+                ClipId::from("webcam"),
+                ClipKind::Webcam,
+                Rect::new(1500.0, 700.0, 360.0, 300.0),
+            ),
+        ];
+        let hit = |point: Point| topmost_layer_hit(point, &captions, &keys, &blurs, &clips);
+        assert_eq!(
+            hit(Point::new(200.0, 850.0)),
+            Some(LayerHit::Caption(CaptionId::from("cap-1"))),
+            "caption over the fullscreen video selects the caption"
+        );
+        assert_eq!(
+            hit(Point::new(200.0, 940.0)),
+            Some(LayerHit::Keystroke(KeystrokeId::from("key-1"))),
+            "keystroke chip (below the caption band) selects the chip"
+        );
+        assert_eq!(
+            hit(Point::new(600.0, 350.0)),
+            Some(LayerHit::Blur(BlurBlockId::from("blur-1"))),
+            "blur over the video selects the blur"
+        );
+        assert_eq!(
+            hit(Point::new(1600.0, 800.0)),
+            Some(LayerHit::Webcam(ClipId::from("webcam"))),
+            "webcam bubble wins over the screen clip behind it"
+        );
+        assert_eq!(
+            hit(Point::new(960.0, 540.0)),
+            Some(LayerHit::Clip(ClipId::from("screen"))),
+            "bare video selects the bottom screen layer"
+        );
+        assert_eq!(hit(Point::new(-50.0, -50.0)), None);
+    }
+
+    #[test]
+    fn shift_locked_blur_resize_preserves_the_aspect_ratio() {
+        let rect = Rect::new(100.0, 100.0, 400.0, 200.0);
+        let locked =
+            resize_rect_keep_aspect(rect, ResizeHandle::Se, Point::new(200.0, 10.0), MIN_BLUR);
+        assert!(
+            (locked.width / locked.height - 2.0).abs() < 1e-9,
+            "2:1 ratio held under the Shift lock: {locked:?}"
+        );
+        assert_eq!(
+            (locked.x, locked.y),
+            (100.0, 100.0),
+            "opposite corner anchored"
+        );
+
+        let free = resize_rect(rect, ResizeHandle::Se, Point::new(200.0, 10.0), MIN_BLUR);
+        assert!(
+            (free.width / free.height - 2.0).abs() > 0.1,
+            "free resize distorts: {free:?}"
+        );
+    }
+
+    #[test]
+    fn text_items_move_and_scale_by_drag() {
+        let target = TextTarget::Caption(CaptionId::from("cap-1"));
+        let origin = Rect::new(760.0, 900.0, 400.0, 80.0);
+        let gesture = Gesture::move_text(
+            &context(),
+            Point::new(960.0, 940.0),
+            target.clone(),
+            origin,
+            1.0,
+        );
+        let update = gesture.update(Point::new(480.0, 540.0), false);
+        let (moved_target, placement) = update.text_placement.expect("caption moved");
+        assert_eq!(moved_target, target);
+        assert!(
+            (placement.x - 0.25).abs() < 1e-9,
+            "centre follows the drag: {placement:?}"
+        );
+        assert!((placement.scale - 1.0).abs() < 1e-9);
+
+        let gesture = Gesture::resize_text(
+            &context(),
+            Point::new(1160.0, 980.0),
+            TextTarget::Keystroke(KeystrokeId::from("key-1")),
+            Rect::new(100.0, 900.0, 200.0, 50.0),
+            1.0,
+            ResizeHandle::Se,
+        );
+        // Shift held: dragging mostly sideways still scales uniformly.
+        let update = gesture.update(Point::new(1360.0, 990.0), true);
+        let (_, placement) = update.text_placement.expect("chip resized");
+        assert!(
+            (placement.scale - 2.0).abs() < 1e-9,
+            "uniform scale from the dominant axis: {placement:?}"
+        );
     }
 
     #[test]

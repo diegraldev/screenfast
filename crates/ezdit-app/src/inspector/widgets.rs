@@ -305,6 +305,55 @@ pub fn tabs<S: Host>(
     group
 }
 
+/// A visual 3×3 (9-point) position grid: TL TC TR / ML C MR / BL BC BR.
+///
+/// `labels` are the nine accessible names in reading order; `selected` is the active
+/// cell index, if any (e.g. when per-item drag overrides mean no single global cell
+/// is in effect). Keys are `{namespace}/{index}` with index `0..9` in reading order.
+pub fn position_grid<S: Host>(
+    _state: &S,
+    namespace: &'static str,
+    labels: &[&'static str; 9],
+    selected: Option<usize>,
+    on_select: impl Fn(&mut S, usize) + 'static,
+) -> El {
+    let p = palette();
+    let on_select = Rc::new(on_select);
+    let mut grid = col().w_full().gap(2.0);
+    for row_index in 0..3 {
+        let mut row_el = row().w_full().gap(2.0);
+        for col_index in 0..3 {
+            let index = row_index * 3 + col_index;
+            let active = selected == Some(index);
+            let select = Rc::clone(&on_select);
+            row_el = row_el.child(
+                el().key(format!("{namespace}/{index}"))
+                    .role("radio")
+                    .label(labels[index])
+                    .checked(active)
+                    .focusable(true)
+                    .grow(1.0)
+                    .h(24.0)
+                    .radius(6.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(if active { p.steel_soft } else { p.sunken })
+                    .border(1.0, if active { p.steel.alpha(0.4) } else { p.line })
+                    .hover_fill(if active { p.steel_soft } else { p.hover })
+                    .motion(motion::CONTROL)
+                    .on_press(move |s: &mut S| select(s, index))
+                    .child(el().size(7.0, 7.0).radius(3.5).fill(if active {
+                        p.steel_bright
+                    } else {
+                        p.faint
+                    })),
+            );
+        }
+        grid = grid.child(row_el);
+    }
+    grid
+}
+
 /// An anchored select bound to the inspector's single open popup.
 pub fn select<S: Host>(
     state: &S,

@@ -155,20 +155,105 @@ pub enum CaptionFont {
     Mono,
 }
 
-/// Vertical caption placement.
+/// Caption placement on the 3×3 anchor grid.
+///
+/// The legacy `Top`/`Middle`/`Bottom` variants are the centred column of the grid
+/// (top-centre, centre, bottom-centre); the remaining variants address the corners and
+/// the middle-left/right cells. Serialized values stay additive, so older documents
+/// (`top`, `middle`, `bottom`) load unchanged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CaptionPosition {
-    /// Top third.
+    /// Top third, centred (legacy `top`).
     Top,
-    /// Middle third.
+    /// Middle third, centred (legacy `middle`).
     Middle,
-    /// Bottom third.
+    /// Bottom third, centred (legacy `bottom`).
     #[default]
     Bottom,
+    /// Top-left corner.
+    TopLeft,
+    /// Top-right corner.
+    TopRight,
+    /// Middle-left.
+    MiddleLeft,
+    /// Middle-right.
+    MiddleRight,
+    /// Bottom-left corner.
+    BottomLeft,
+    /// Bottom-right corner.
+    BottomRight,
 }
 
-/// Where the keystroke overlay sits inside the frame.
+impl CaptionPosition {
+    /// The nine grid cells in reading order: TL, TC, TR, ML, C, MR, BL, BC, BR.
+    pub const ALL9: [Self; 9] = [
+        Self::TopLeft,
+        Self::Top,
+        Self::TopRight,
+        Self::MiddleLeft,
+        Self::Middle,
+        Self::MiddleRight,
+        Self::BottomLeft,
+        Self::Bottom,
+        Self::BottomRight,
+    ];
+
+    /// Index of this cell in [`Self::ALL9`].
+    #[must_use]
+    pub fn index9(self) -> usize {
+        Self::ALL9
+            .iter()
+            .position(|candidate| *candidate == self)
+            .unwrap_or(7)
+    }
+
+    /// Human-readable cell name for the 9-point grid.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top left",
+            Self::Top => "Top centre",
+            Self::TopRight => "Top right",
+            Self::MiddleLeft => "Middle left",
+            Self::Middle => "Centre",
+            Self::MiddleRight => "Middle right",
+            Self::BottomLeft => "Bottom left",
+            Self::Bottom => "Bottom centre",
+            Self::BottomRight => "Bottom right",
+        }
+    }
+
+    /// Normalized anchor point (`0..1`, origin top-left) this cell centres a block on.
+    #[must_use]
+    pub fn anchor(self) -> (f64, f64) {
+        let x = match self {
+            Self::TopLeft | Self::MiddleLeft | Self::BottomLeft => 0.0,
+            Self::Top | Self::Middle | Self::Bottom => 0.5,
+            Self::TopRight | Self::MiddleRight | Self::BottomRight => 1.0,
+        };
+        let y = match self {
+            Self::TopLeft | Self::Top | Self::TopRight => 0.0,
+            Self::MiddleLeft | Self::Middle | Self::MiddleRight => 0.5,
+            Self::BottomLeft | Self::Bottom | Self::BottomRight => 1.0,
+        };
+        (x, y)
+    }
+
+    /// Horizontal alignment: `0.0` left, `0.5` centre, `1.0` right.
+    #[must_use]
+    pub fn align_x(self) -> f64 {
+        self.anchor().0
+    }
+
+    /// Vertical row: `0.0` top, `0.5` middle, `1.0` bottom.
+    #[must_use]
+    pub fn align_y(self) -> f64 {
+        self.anchor().1
+    }
+}
+
+/// Where the keystroke overlay sits inside the frame, on the 3×3 anchor grid.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum KeystrokePosition {
@@ -183,6 +268,82 @@ pub enum KeystrokePosition {
     TopLeft,
     /// Top-right corner.
     TopRight,
+    /// Top centre.
+    TopCenter,
+    /// Middle-left.
+    MiddleLeft,
+    /// Centre.
+    MiddleCenter,
+    /// Middle-right.
+    MiddleRight,
+}
+
+impl KeystrokePosition {
+    /// The nine grid cells in reading order: TL, TC, TR, ML, C, MR, BL, BC, BR.
+    pub const ALL9: [Self; 9] = [
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::MiddleLeft,
+        Self::MiddleCenter,
+        Self::MiddleRight,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    /// Index of this cell in [`Self::ALL9`].
+    #[must_use]
+    pub fn index9(self) -> usize {
+        Self::ALL9
+            .iter()
+            .position(|candidate| *candidate == self)
+            .unwrap_or(7)
+    }
+
+    /// Human-readable cell name for the 9-point grid.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top left",
+            Self::TopCenter => "Top centre",
+            Self::TopRight => "Top right",
+            Self::MiddleLeft => "Middle left",
+            Self::MiddleCenter => "Centre",
+            Self::MiddleRight => "Middle right",
+            Self::BottomLeft => "Bottom left",
+            Self::BottomCenter => "Bottom centre",
+            Self::BottomRight => "Bottom right",
+        }
+    }
+
+    /// Normalized anchor point (`0..1`, origin top-left) this cell anchors to.
+    #[must_use]
+    pub fn anchor(self) -> (f64, f64) {
+        let x = match self {
+            Self::TopLeft | Self::MiddleLeft | Self::BottomLeft => 0.0,
+            Self::TopCenter | Self::MiddleCenter | Self::BottomCenter => 0.5,
+            Self::TopRight | Self::MiddleRight | Self::BottomRight => 1.0,
+        };
+        let y = match self {
+            Self::TopLeft | Self::TopCenter | Self::TopRight => 0.0,
+            Self::MiddleLeft | Self::MiddleCenter | Self::MiddleRight => 0.5,
+            Self::BottomLeft | Self::BottomCenter | Self::BottomRight => 1.0,
+        };
+        (x, y)
+    }
+
+    /// Horizontal alignment: `0.0` left, `0.5` centre, `1.0` right.
+    #[must_use]
+    pub fn align_x(self) -> f64 {
+        self.anchor().0
+    }
+
+    /// Vertical row: `0.0` top, `0.5` middle, `1.0` bottom.
+    #[must_use]
+    pub fn align_y(self) -> f64 {
+        self.anchor().1
+    }
 }
 
 /// How an auto-zoom block picks its focus point.
@@ -596,6 +757,83 @@ impl Default for CaptionStyle {
     }
 }
 
+/// A per-item placement override for a caption or keystroke chip, set by dragging the
+/// item on the preview canvas.
+///
+/// `x`/`y` are the item's centre as a normalized canvas point (`0..1`); `scale` is a
+/// uniform size multiplier over the item's styled size. The override is stored in the
+/// item's preserved-unknown-fields map (`placementX`, `placementY`, `placementScale`)
+/// so documents round-trip it without a schema-version bump, and picking a global
+/// 9-point anchor clears every override (see `ops::set_all_caption_positions`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextPlacement {
+    /// Normalized centre X (`0..1` across the canvas).
+    pub x: f64,
+    /// Normalized centre Y (`0..1` down the canvas).
+    pub y: f64,
+    /// Uniform size multiplier over the styled size (`>= 0.1`).
+    pub scale: f64,
+}
+
+/// Extra-map key holding a [`TextPlacement`] centre X.
+pub const PLACEMENT_X_KEY: &str = "placementX";
+/// Extra-map key holding a [`TextPlacement`] centre Y.
+pub const PLACEMENT_Y_KEY: &str = "placementY";
+/// Extra-map key holding a [`TextPlacement`] scale.
+pub const PLACEMENT_SCALE_KEY: &str = "placementScale";
+
+fn placement_from_extra(extra: &Extra) -> Option<TextPlacement> {
+    let x = extra.get(PLACEMENT_X_KEY)?.as_f64()?;
+    let y = extra.get(PLACEMENT_Y_KEY)?.as_f64()?;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let scale = extra
+        .get(PLACEMENT_SCALE_KEY)
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(1.0);
+    Some(TextPlacement {
+        x: x.clamp(0.0, 1.0),
+        y: y.clamp(0.0, 1.0),
+        scale: scale.clamp(0.1, 8.0),
+    })
+}
+
+fn placement_into_extra(extra: &mut Extra, placement: Option<TextPlacement>) {
+    match placement {
+        Some(placement) => {
+            let clamp01 = |value: f64, fallback: f64| {
+                if value.is_finite() {
+                    value.clamp(0.0, 1.0)
+                } else {
+                    fallback
+                }
+            };
+            extra.insert(
+                PLACEMENT_X_KEY.to_owned(),
+                Value::from(clamp01(placement.x, 0.5)),
+            );
+            extra.insert(
+                PLACEMENT_Y_KEY.to_owned(),
+                Value::from(clamp01(placement.y, 0.5)),
+            );
+            let scale = if placement.scale.is_finite() && placement.scale > 0.0 {
+                placement.scale.clamp(0.1, 8.0)
+            } else {
+                1.0
+            };
+            extra.insert(PLACEMENT_SCALE_KEY.to_owned(), Value::from(scale));
+        }
+        None => {
+            extra.remove(PLACEMENT_X_KEY);
+            extra.remove(PLACEMENT_Y_KEY);
+            extra.remove(PLACEMENT_SCALE_KEY);
+        }
+    }
+}
+
 /// A timed caption block.
 #[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -612,6 +850,22 @@ pub struct Caption {
     /// Unknown fields preserved for round-tripping.
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+impl Caption {
+    /// The per-item placement override set by dragging this caption on the preview,
+    /// if any. A global 9-point pick clears it.
+    #[must_use]
+    pub fn placement(&self) -> Option<TextPlacement> {
+        placement_from_extra(&self.extra)
+    }
+
+    /// Returns this caption with the given placement override (`None` clears it).
+    #[must_use]
+    pub fn with_placement(mut self, placement: Option<TextPlacement>) -> Self {
+        placement_into_extra(&mut self.extra, placement);
+        self
+    }
 }
 
 /// Overlay presentation for keystroke chips.
@@ -671,6 +925,22 @@ pub struct KeystrokeChip {
     /// Unknown fields preserved for round-tripping.
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+impl KeystrokeChip {
+    /// The per-item placement override set by dragging this chip on the preview,
+    /// if any. A global 9-point pick clears it.
+    #[must_use]
+    pub fn placement(&self) -> Option<TextPlacement> {
+        placement_from_extra(&self.extra)
+    }
+
+    /// Returns this chip with the given placement override (`None` clears it).
+    #[must_use]
+    pub fn with_placement(mut self, placement: Option<TextPlacement>) -> Self {
+        placement_into_extra(&mut self.extra, placement);
+        self
+    }
 }
 
 /// Zoom block focus.
