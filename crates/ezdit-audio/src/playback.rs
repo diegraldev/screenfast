@@ -231,6 +231,7 @@ impl PlaybackEngine {
             gain_key: String::new(),
             active: Vec::new(),
             slot_end: [0.0; MAX_BUFFER_SLOTS],
+            buffer_slots: std::collections::HashMap::new(),
         };
         let handle = thread::Builder::new()
             .name("ezdit-audio-playback".to_owned())
@@ -350,6 +351,12 @@ struct Worker {
     gain_key: String,
     active: Vec<ActiveClip>,
     slot_end: [f64; MAX_BUFFER_SLOTS],
+    /// Decoded buffers already loaded for this chunk, keyed by
+    /// `(asset id, source_start bits, source_end bits)`. Generated SFX clicks
+    /// all decode the same 25 ms of the same asset; sharing one slot (and one
+    /// decode) keeps a click-heavy chunk from exhausting the mixer's slots
+    /// and evicting sounds that have not played yet.
+    buffer_slots: std::collections::HashMap<(String, u64, u64), u16>,
 }
 
 impl Worker {
@@ -443,6 +450,7 @@ impl Worker {
         let _ = self.commands.push(MixerCommand::Reset);
         self.active.clear();
         self.slot_end = [0.0; MAX_BUFFER_SLOTS];
+        self.buffer_slots.clear();
         self.ahead.reset(time);
         self.clock.start(time);
         self.decode_due();
@@ -527,32 +535,46 @@ impl Worker {
 
         let plan = plan_audio_window(&project, start, chunk_seconds);
         for planned in &plan.clips {
-            let slot = self.allocate_slot(start, planned.end);
-            match self
-                .source
-                .decode(&planned.asset_id, planned.source_start, planned.source_end)
-            {
-                Ok(buffer) => {
-                    if buffer.samples.is_empty() {
-                        continue;
-                    }
-                    let _ =
-                        self.commands
-                            .push(MixerCommand::LoadBuffer(crate::mixer::LoadedBuffer {
+            // Identical decodes (every click is source [0, 0.025) of the same
+            // asset) share a slot: load once, then point each segment at it.
+            let key = (
+                planned.asset_id.as_str().to_owned(),
+                planned.source_start.to_bits(),
+                planned.source_end.to_bits(),
+            );
+            let slot = if let Some(slot) = self.buffer_slots.get(&key) {
+                *slot
+            } else {
+                let slot = self.allocate_slot(start, planned.end);
+                match self.source.decode(
+                    &planned.asset_id,
+                    planned.source_start,
+                    planned.source_end,
+                ) {
+                    Ok(buffer) => {
+                        if buffer.samples.is_empty() {
+                            continue;
+                        }
+                        drop(self.commands.push(MixerCommand::LoadBuffer(
+                            crate::mixer::LoadedBuffer {
                                 slot,
                                 start: planned.source_start,
                                 buffer,
-                            }));
+                            },
+                        )));
+                        self.buffer_slots.insert(key, slot);
+                        slot
+                    }
+                    Err(error) => {
+                        warn!(
+                            clip = %planned.clip_name,
+                            %error,
+                            "could not decode audio for playback; the clip will be silent"
+                        );
+                        continue;
+                    }
                 }
-                Err(error) => {
-                    warn!(
-                        clip = %planned.clip_name,
-                        %error,
-                        "could not decode audio for playback; the clip will be silent"
-                    );
-                    continue;
-                }
-            }
+            };
 
             let id = chunk_segment_id(&planned.clip_id, start);
             let segment = MixerSegment::from_planned_with_id(planned, slot, id);

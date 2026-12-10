@@ -14,8 +14,9 @@ use ezdit_model::{AssetId, Clip, ClipEffects, ClipKind, Track, TrackKind, Transf
 pub const SFX_CLICK_ASSET_ID: &str = "sfx-click";
 /// Deterministic media id for the bundled typing bed.
 pub const SFX_TYPING_ASSET_ID: &str = "sfx-typing";
-/// Playable length of the bundled click, seconds.
-pub const SFX_CLICK_SECONDS: f64 = 0.07;
+/// Playable length of the bundled click, seconds. Matches `click.wav`; the
+/// audible transient decays inside the first ~20 ms.
+pub const SFX_CLICK_SECONDS: f64 = 0.025;
 /// Playable length of the bundled typing bed, seconds.
 pub const SFX_TYPING_BED_SECONDS: f64 = 2.6;
 
@@ -386,6 +387,14 @@ fn sfx_clip(
     source_in: f64,
     volume: f64,
 ) -> Clip {
+    // Clicks keep their tactile attack nearly intact: a 5 ms ramp would
+    // soften the sub-millisecond snap that makes it a click. Typing beds
+    // start mid-bed, so they keep the gentler crossfade-style ramps.
+    let (fade_in, fade_out) = if media_id == SFX_CLICK_ASSET_ID {
+        (0.001, 0.003)
+    } else {
+        (0.005, 0.005)
+    };
     Clip {
         id: ezdit_core::ClipId::from(id),
         name,
@@ -397,8 +406,8 @@ fn sfx_clip(
         transform: Transform::default(),
         keyframes: ezdit_model::ClipKeyframes::default(),
         volume,
-        fade_in: 0.005,
-        fade_out: 0.005,
+        fade_in,
+        fade_out,
         video_fade_in: 0.0,
         video_fade_out: 0.0,
         crossfade: None,

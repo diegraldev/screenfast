@@ -253,6 +253,12 @@ impl App {
             f64::from(project.canvas.height),
         );
         preview.set_media_engine(Arc::clone(&media_engine));
+        // Materialise the embedded click/typing beds and register them with
+        // the engine. Playback/export also decode the embedded bytes
+        // directly, so SFX stay audible even if this prep fails.
+        if let Err(error) = engines::ensure_bundled_sfx_registered(&media_engine, &app_data) {
+            tracing::warn!(%error, "bundled SFX sounds could not be prepared on disk");
+        }
         let settings = load_settings(&app_data);
         let save_enabled = settings.0;
         let shell_settings = settings.1;

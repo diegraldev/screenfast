@@ -11,12 +11,195 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ezdit_audio::{AudioError, AudioSource};
+use ezdit_autoedit::{
+    SFX_CLICK_ASSET_ID, SFX_CLICK_SECONDS, SFX_TYPING_ASSET_ID, SFX_TYPING_BED_SECONDS,
+};
 use ezdit_core::AssetId;
 use ezdit_export::ExportMedia;
 use ezdit_media::{
     AudioBuffer as MediaAudioBuffer, AudioDecodeOptions, FrameLease, FramePixels, MediaEngine,
     MediaProvider as MediaEngineProvider,
 };
+use ezdit_model::{AssetMetadata, MediaKind};
+
+/// The bundled click sound, embedded so SFX playback never depends on the
+/// process working directory or on files inside a project bundle.
+const CLICK_WAV: &[u8] = include_bytes!("../../../assets/sounds/click.wav");
+/// The bundled typing bed, embedded for the same reason as [`CLICK_WAV`].
+const TYPING_WAV: &[u8] = include_bytes!("../../../assets/sounds/typing.wav");
+
+/// The embedded WAV bytes for a bundled SFX asset id, when the id is one.
+#[must_use]
+pub fn bundled_sfx_wav(asset: &AssetId) -> Option<&'static [u8]> {
+    match asset.as_str() {
+        SFX_CLICK_ASSET_ID => Some(CLICK_WAV),
+        SFX_TYPING_ASSET_ID => Some(TYPING_WAV),
+        _ => None,
+    }
+}
+
+/// One decoded bundled sound: interleaved f32 frames at `sample_rate`.
+struct BundledWav {
+    sample_rate: u32,
+    channels: u16,
+    samples: Vec<f32>,
+}
+
+/// Parses a 16-bit PCM WAV (the bundled sounds are mono 22.05 kHz).
+fn parse_bundled_wav(bytes: &[u8]) -> Option<BundledWav> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut format: Option<(u16, u32)> = None;
+    let mut data: Option<&[u8]> = None;
+    let mut offset = 12_usize;
+    while offset + 8 <= bytes.len() {
+        let chunk = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let body = bytes.get(offset + 8..(offset + 8).saturating_add(size))?;
+        match chunk {
+            b"fmt " if body.len() >= 16 => {
+                let audio_format = u16::from_le_bytes([body[0], body[1]]);
+                let channels = u16::from_le_bytes([body[2], body[3]]);
+                let sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                let bits = u16::from_le_bytes([body[14], body[15]]);
+                if audio_format == 1 && bits == 16 && (1..=2).contains(&channels) {
+                    format = Some((channels, sample_rate));
+                }
+            }
+            b"data" => data = Some(body),
+            _ => {}
+        }
+        offset += 8 + size + (size % 2);
+    }
+    let (channels, sample_rate) = format?;
+    let data = data?;
+    let frames = data.len() / (2 * usize::from(channels));
+    let mut samples = Vec::with_capacity(frames * usize::from(channels));
+    for frame in data[..frames * 2 * usize::from(channels)].as_chunks::<2>().0 {
+        let value = i16::from_le_bytes([frame[0], frame[1]]);
+        samples.push(f32::from(value) / 32_768.0);
+    }
+    Some(BundledWav {
+        sample_rate,
+        channels,
+        samples,
+    })
+}
+
+/// Decodes `[start, end)` source seconds of a bundled SFX asset from the
+/// embedded WAV, padded with silence past the end of the sound.
+///
+/// Returns `None` for ordinary assets, which decode through the media engine
+/// as before. This is what makes preview and export audible for SFX clips in
+/// any project: the clips reference `sfx-click` / `sfx-typing`, assets that
+/// intentionally have no file in the project bundle.
+pub fn decode_bundled_sfx(
+    asset: &AssetId,
+    start: f64,
+    end: f64,
+) -> Option<Result<ezdit_audio::AudioBuffer, AudioError>> {
+    let bytes = bundled_sfx_wav(asset)?;
+    let Some(wav) = parse_bundled_wav(bytes) else {
+        return Some(Err(AudioError::Decode {
+            message: "the bundled click/typing sound in this build is damaged; \
+                      reinstall ScreenFast or regenerate it with `cargo xtask generate-sfx`"
+                .to_owned(),
+        }));
+    };
+    let channels = usize::from(wav.channels.max(1));
+    let rate = f64::from(wav.sample_rate.max(1));
+    let start = if start.is_finite() {
+        start.max(0.0)
+    } else {
+        0.0
+    };
+    let end = if end.is_finite() {
+        end.max(start)
+    } else {
+        start
+    };
+    let first = ((start * rate).floor() as usize).min(usize::MAX / channels);
+    let wanted = ((end - start) * rate).ceil() as usize;
+    let available = wav.samples.len() / channels;
+    let mut samples = vec![0.0_f32; wanted.saturating_mul(channels)];
+    if first < available {
+        let count = wanted.min(available - first);
+        samples[..count * channels]
+            .copy_from_slice(&wav.samples[first * channels..(first + count) * channels]);
+    }
+    Some(Ok(ezdit_audio::AudioBuffer {
+        sample_rate: wav.sample_rate,
+        channels: wav.channels,
+        samples,
+    }))
+}
+
+/// Writes the embedded click/typing WAVs under `base_dir/sfx/` (only when the
+/// on-disk copy differs) and registers them with the media engine, so every
+/// other engine consumer (waveforms, asset lookup) sees real files too.
+/// Playback and export do not depend on this succeeding: both decode the
+/// embedded bytes directly via [`decode_bundled_sfx`].
+///
+/// Returns how many bundled sounds were registered.
+pub fn ensure_bundled_sfx_registered(
+    engine: &MediaEngine,
+    base_dir: &Path,
+) -> Result<usize, String> {
+    let dir = base_dir.join("sfx");
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    let bundled = [
+        (
+            SFX_CLICK_ASSET_ID,
+            "click.wav",
+            CLICK_WAV,
+            SFX_CLICK_SECONDS,
+        ),
+        (
+            SFX_TYPING_ASSET_ID,
+            "typing.wav",
+            TYPING_WAV,
+            SFX_TYPING_BED_SECONDS,
+        ),
+    ];
+    let mut count = 0_usize;
+    for (id, name, bytes, duration) in bundled {
+        let path = dir.join(name);
+        let stale = std::fs::read(&path).map_or(true, |existing| existing != bytes);
+        if stale {
+            std::fs::write(&path, bytes)
+                .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+        }
+        let metadata = AssetMetadata {
+            kind: MediaKind::Audio,
+            duration,
+            width: 0,
+            height: 0,
+            fps: None,
+            video_codec: None,
+            audio_codec: Some("pcm_s16le".to_owned()),
+            has_video: false,
+            has_audio: true,
+            rotation: 0,
+            sample_rate: Some(22_050),
+            channels: Some(1),
+            bitrate: None,
+            file_size: bytes.len() as u64,
+            mime_type: "audio/wav".to_owned(),
+        };
+        engine
+            .register(AssetId::from(id), &path, metadata)
+            .map_err(|error| format!("could not register {name}: {error}"))?;
+        count += 1;
+    }
+    Ok(count)
+}
 
 /// Decodes audio for playback, captions and export through the media engine.
 pub struct EngineAudioSource {
@@ -38,6 +221,11 @@ impl AudioSource for EngineAudioSource {
         start: f64,
         end: f64,
     ) -> Result<ezdit_audio::AudioBuffer, AudioError> {
+        // Bundled SFX ids have no media file; serve them from the embedded
+        // WAVs so preview (and captions) hear clicks and typing anywhere.
+        if let Some(Ok(buffer)) = decode_bundled_sfx(asset, start, end) {
+            return Ok(buffer);
+        }
         let options = AudioDecodeOptions {
             start: Some(start.max(0.0)),
             end: Some(end.max(start.max(0.0))),
@@ -83,6 +271,22 @@ impl ExportMedia for EngineExportMedia {
         asset: &AssetId,
         options: &AudioDecodeOptions,
     ) -> Result<MediaAudioBuffer, ezdit_media::MediaError> {
+        // Same embedded fallback as preview, so exported files carry the
+        // click and typing sounds too.
+        let duration = match asset.as_str() {
+            SFX_CLICK_ASSET_ID => SFX_CLICK_SECONDS,
+            SFX_TYPING_ASSET_ID => SFX_TYPING_BED_SECONDS,
+            _ => 0.0,
+        };
+        if duration > 0.0
+            && let Some(Ok(buffer)) = decode_bundled_sfx(
+                asset,
+                options.start.unwrap_or(0.0),
+                options.end.unwrap_or(duration),
+            )
+        {
+            return Ok(buffer);
+        }
         self.engine.decode_audio(asset, options)
     }
 
@@ -225,5 +429,192 @@ mod tests {
             .decode(&AssetId::from("nope"), 0.0, 1.0)
             .expect_err("missing asset");
         assert!(error.to_string().contains("no longer"), "{error}");
+    }
+
+    #[test]
+    fn bundled_sfx_decode_from_embedded_bytes_without_registration() {
+        // A media engine with nothing registered, run from any working
+        // directory: SFX ids must still decode, because the bytes are in
+        // the binary. This is the preview-silence regression.
+        let engine = Arc::new(MediaEngine::new(Default::default()));
+        let source = EngineAudioSource::new(Arc::clone(&engine));
+
+        let click = source
+            .decode(&AssetId::from(SFX_CLICK_ASSET_ID), 0.0, SFX_CLICK_SECONDS)
+            .expect("click decodes");
+        assert_eq!(click.sample_rate, 22_050);
+        assert_eq!(click.channels, 1);
+        let click_peak = click
+            .samples
+            .iter()
+            .map(|sample| sample.abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (click_peak - 0.5).abs() < 0.02,
+            "click peak {click_peak} should sit at -6 dBFS"
+        );
+
+        // A window into the middle of the typing bed is audible, and a
+        // window past its end decodes as silence instead of failing.
+        let typing = source
+            .decode(&AssetId::from(SFX_TYPING_ASSET_ID), 1.0, 1.5)
+            .expect("typing decodes");
+        assert!(
+            typing.samples.iter().any(|sample| *sample != 0.0),
+            "typing bed must not be silent"
+        );
+        let past_end = source
+            .decode(&AssetId::from(SFX_TYPING_ASSET_ID), 99.0, 99.1)
+            .expect("past-the-end window decodes as padding");
+        assert!(past_end.samples.iter().all(|sample| *sample == 0.0));
+
+        // The export seam serves the same embedded sounds.
+        let export = EngineExportMedia::new(engine);
+        let exported = export
+            .decode_audio(
+                &AssetId::from(SFX_CLICK_ASSET_ID),
+                &AudioDecodeOptions {
+                    start: Some(0.0),
+                    end: Some(SFX_CLICK_SECONDS),
+                },
+            )
+            .expect("export click decodes");
+        assert!(
+            exported.samples.iter().any(|sample| *sample != 0.0),
+            "exported click must not be silent"
+        );
+    }
+
+    fn sfx_clip(
+        id: &str,
+        media: &str,
+        start: f64,
+        duration: f64,
+        source_in: f64,
+    ) -> ezdit_model::Clip {
+        ezdit_model::Clip {
+            id: ezdit_core::ClipId::from(id),
+            name: id.to_owned(),
+            kind: ezdit_model::ClipKind::Audio,
+            start,
+            duration,
+            source_in,
+            media_id: Some(AssetId::from(media)),
+            transform: Default::default(),
+            keyframes: Default::default(),
+            volume: 1.0,
+            fade_in: 0.001,
+            fade_out: 0.003,
+            video_fade_in: 0.0,
+            video_fade_out: 0.0,
+            crossfade: None,
+            muted: false,
+            effects: Default::default(),
+            shadow: None,
+            crop: None,
+            mask: None,
+            frame: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn sfx_project_mixdown_has_sound_at_the_cue_positions() {
+        use ezdit_core::{ProjectId, TrackId};
+        use ezdit_model::{Extra, Track, TrackKind};
+
+        // One click at 1 s, one typing bed at 2 s (starting 0.5 s into the
+        // bed): the exact shape `apply_sfx_from_telemetry` generates.
+        let mut project = ezdit_model::Project::blank(ProjectId::from("project"), "Project");
+        project.tracks = vec![
+            Track {
+                id: TrackId::from("track-sfx"),
+                kind: TrackKind::Audio,
+                name: "SFX".to_owned(),
+                muted: false,
+                locked: false,
+                clips: vec![sfx_clip(
+                    "click-0",
+                    SFX_CLICK_ASSET_ID,
+                    1.0,
+                    SFX_CLICK_SECONDS,
+                    0.0,
+                )],
+                extra: Extra::new(),
+            },
+            Track {
+                id: TrackId::from("track-sfx-keys"),
+                kind: TrackKind::Audio,
+                name: "SFX · keys".to_owned(),
+                muted: false,
+                locked: false,
+                clips: vec![sfx_clip("keys-0", SFX_TYPING_ASSET_ID, 2.0, 1.0, 0.5)],
+                extra: Extra::new(),
+            },
+        ];
+
+        let source = EngineAudioSource::new(Arc::new(MediaEngine::new(Default::default())));
+        let buffer =
+            ezdit_audio::render_mixdown(&project, &source, &ezdit_audio::MixdownOptions::default())
+                .expect("mixdown renders");
+        let rate = buffer.sample_rate as usize;
+        let peak_in = |from: f64, to: f64| -> f32 {
+            let lo = (from * rate as f64) as usize * 2;
+            let hi = ((to * rate as f64) as usize * 2).min(buffer.samples.len());
+            buffer.samples[lo..hi]
+                .iter()
+                .map(|sample| sample.abs())
+                .fold(0.0_f32, f32::max)
+        };
+
+        assert_eq!(
+            peak_in(0.0, 0.9),
+            0.0,
+            "nothing should sound before the first cue"
+        );
+        assert!(
+            peak_in(1.0, 1.03) > 0.05,
+            "click cue at 1s must produce non-zero samples"
+        );
+        assert!(
+            peak_in(2.0, 3.0) > 0.05,
+            "typing cue at 2s must produce non-zero samples"
+        );
+        assert_eq!(
+            peak_in(1.2, 1.9),
+            0.0,
+            "silence between cues must stay silent (cues are positioned, not smeared)"
+        );
+    }
+
+    #[test]
+    fn bundled_sfx_materialise_and_register_real_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "ezdit-sfx-materialise-{}-{stamp}",
+            std::process::id()
+        ));
+        let engine = MediaEngine::new(Default::default());
+        let count = ensure_bundled_sfx_registered(&engine, &base).expect("sfx prepared");
+        assert_eq!(count, 2);
+
+        for (id, name) in [
+            (SFX_CLICK_ASSET_ID, "click.wav"),
+            (SFX_TYPING_ASSET_ID, "typing.wav"),
+        ] {
+            let path = engine
+                .asset_path(&AssetId::from(id))
+                .expect("asset registered");
+            assert_eq!(path, base.join("sfx").join(name));
+            let on_disk = std::fs::read(&path).expect("materialised file");
+            assert_eq!(
+                on_disk.as_slice(),
+                bundled_sfx_wav(&AssetId::from(id)).expect("bundled")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

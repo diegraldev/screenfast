@@ -2,8 +2,16 @@
 
 | File         | Use                                  | Length | Rate           | Size   |
 | ------------ | ------------------------------------ | ------ | -------------- | ------ |
-| `click.wav`  | mouse-click SFX                      | 0.07 s | 22.05 kHz mono | 3.1 kB |
-| `typing.wav` | typing bed for grouped keystroke SFX | 2.6 s  | 22.05 kHz mono | 115 kB |
+| `click.wav`  | mouse-click SFX                      | 0.025 s | 22.05 kHz mono | 1.1 kB |
+| `typing.wav` | typing bed for grouped keystroke SFX | 2.6 s   | 22.05 kHz mono | 115 kB |
+
+The click is a minimalist micro-switch transient (sub-millisecond snap, damped
+2.4 kHz body, gentle 320 Hz housing thump) decaying inside ~20 ms. The typing
+bed is a soft lubed-board thock per keystroke (200–300 Hz fundamental, muted
+1.2–2.4 kHz keycap transient, ~45 ms decay). Both are normalised to -6 dBFS
+peak with no DC offset. The app embeds both files and resolves the
+`sfx-click` / `sfx-typing` asset ids from the binary, so SFX playback works
+from any working directory and in projects saved anywhere.
 
 ## Licence
 
