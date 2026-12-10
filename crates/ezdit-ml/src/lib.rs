@@ -27,8 +27,10 @@ pub use caption_layout::{
     CaptionLayout, CaptionLayoutOptions, group_caption_words, layout_captions, layout_lines,
 };
 pub use hex::{
-    HEX_ENV, HEX_STOPPED_EXIT_CODE, HexClient, HexError, HexModel, HexSegment, HexStatus,
-    HexTranscript, align_words_to_speech, detect_hex, hex_status, transcribe_file,
+    HEX_DOWNLOAD_URL, HEX_ENV, HEX_STOPPED_EXIT_CODE, HexClient, HexError, HexModel, HexSegment,
+    HexStatus, HexTextPipeline, HexTextReplacement, HexTranscript, HexVocabularyEntry,
+    align_words_to_speech, apply_text_pipeline, detect_hex, hex_status, hex_status_with_pipeline,
+    start_hex, transcribe_file,
 };
 pub use mask_smoother::{
     DEFAULT_MASK_SMOOTHING, MaskFrame, MaskSmoother, clamp01, feather_mask, mask_to_u8,

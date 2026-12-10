@@ -196,7 +196,8 @@ impl CaptionsState {
                 self.language_open = false;
             }
             Msg::GenerateAgain | Msg::Cancel => self.reset(),
-            Msg::Refresh => self.status = None,
+            Msg::Refresh | Msg::StartHex => self.status = None,
+            Msg::OpenHexDownload => {}
             Msg::Generate | Msg::Retry => self.working(),
         }
     }
@@ -213,8 +214,8 @@ impl CaptionsState {
     fn description(&self) -> Option<&'static str> {
         match self.phase {
             Phase::Setup => Some(
-                "Hex listens to the timeline on this device and lays word-level captions onto the \
-                 track. Nothing is uploaded.",
+                "ScreenFast uses Hex for local, GPU-accelerated transcription on this device \
+                 and lays word-level captions onto the track. Nothing is uploaded.",
             ),
             Phase::Working => Some("Mixing the audible clips, then asking Hex to transcribe them."),
             Phase::Done | Phase::Error => None,
@@ -233,6 +234,10 @@ pub enum Msg {
     SelectLanguage(usize),
     /// Probe Hex again after it was installed or configure it.
     Refresh,
+    /// Start the installed Hex (`hex start`) and re-probe it.
+    StartHex,
+    /// Open Hex's official download page in the browser.
+    OpenHexDownload,
     /// Transcribe the timeline with Hex.
     Generate,
     /// Abort the running stage.
@@ -268,7 +273,7 @@ pub fn view<S: 'static>(
         Phase::Setup => setup_body(state, close_language, &on),
         Phase::Working => working_body(state),
         Phase::Done => done_body(state),
-        Phase::Error => error_body(state),
+        Phase::Error => error_body(state, &on),
     };
     let mut content = col().w_full().gap(10.0);
     if let Some(description) = state.description() {
@@ -362,8 +367,12 @@ fn hex_status_card(state: &CaptionsState) -> El {
         Some(Err(HexError::NotFound)) => (
             "Not found",
             p.danger,
-            String::from("Hex"),
-            HexError::NotFound.to_string(),
+            String::from("ScreenFast transcribes with Hex"),
+            String::from(
+                "ScreenFast uses Hex for local, GPU-accelerated transcription, and Hex isn't \
+                 installed yet. Download Hex, open it once to install a speech model, then \
+                 press Check again.",
+            ),
         ),
         Some(Err(error)) => (
             "Unavailable",
@@ -373,7 +382,7 @@ fn hex_status_card(state: &CaptionsState) -> El {
         ),
         Some(Ok(status)) => {
             let badge = if !status.running {
-                "Installed"
+                "Stopped"
             } else if status.can_transcribe() {
                 "Connected"
             } else {
@@ -436,6 +445,60 @@ fn hex_status_card(state: &CaptionsState) -> El {
         )
 }
 
+/// Whether the Hex card needs a recovery action (download / start / re-check).
+fn hex_needs_action(state: &CaptionsState) -> bool {
+    match &state.status {
+        None => true,
+        Some(Err(_)) => true,
+        Some(Ok(status)) => !status.running || !status.can_transcribe(),
+    }
+}
+
+/// The recovery actions under the Hex card: download when missing, open when stopped.
+fn hex_actions<S: 'static>(
+    state: &CaptionsState,
+    on: &(impl Fn(&mut S, Msg) + Clone + 'static),
+) -> El {
+    let refresh = on.clone();
+    let start = on.clone();
+    let download = on.clone();
+    let mut actions = row().w_full().items_center().gap(8.0);
+    match &state.status {
+        Some(Err(HexError::NotFound)) => {
+            actions = actions.child(keyed(
+                "captions/hex-download",
+                ui::button_with_icon(
+                    &crate::icons::Download,
+                    "Download Hex",
+                    Variant::Primary,
+                    Size::Sm,
+                    move |s| download(s, Msg::OpenHexDownload),
+                ),
+            ));
+        }
+        Some(Ok(status)) if !status.running || !status.can_transcribe() => {
+            actions = actions.child(keyed(
+                "captions/hex-start",
+                ui::button_with_icon(
+                    &crate::icons::Play,
+                    "Open Hex",
+                    Variant::Primary,
+                    Size::Sm,
+                    move |s| start(s, Msg::StartHex),
+                ),
+            ));
+        }
+        _ => {}
+    }
+    actions = actions.child(keyed(
+        "captions/hex-refresh",
+        ui::button("Check again", Variant::Ghost, Size::Sm, move |s| {
+            refresh(s, Msg::Refresh)
+        }),
+    ));
+    actions
+}
+
 fn setup_body<S: 'static>(
     state: &CaptionsState,
     close_language: fn(&mut S),
@@ -453,29 +516,8 @@ fn setup_body<S: 'static>(
     }
 
     body = body.child(hex_status_card(state));
-
-    match &state.status {
-        Some(Err(HexError::NotFound)) => {
-            body = body.child(common::alert(
-                "Hex isn't installed. Install Hex 3.7 or later, open it once to install a \
-                 transcription model, then press Check again.",
-                p.warning,
-            ));
-        }
-        Some(Ok(status)) if !status.can_transcribe() => {
-            body = body.child(common::alert(
-                "Hex is installed but its transcription model is missing. Open Hex → Settings → \
-                 Model, install a model, then press Check again.",
-                p.warning,
-            ));
-        }
-        Some(Err(_)) => {
-            body = body.child(common::alert(
-                "Hex is installed but did not answer. Make sure it runs, then press Check again.",
-                p.warning,
-            ));
-        }
-        None | Some(Ok(_)) => {}
+    if hex_needs_action(state) {
+        body = body.child(hex_actions(state, on));
     }
 
     let options: Vec<&'static str> = LANGUAGES.iter().map(|language| language.1).collect();
@@ -616,7 +658,10 @@ fn done_body(state: &CaptionsState) -> El {
     body
 }
 
-fn error_body(state: &CaptionsState) -> El {
+fn error_body<S: 'static>(
+    state: &CaptionsState,
+    on: &(impl Fn(&mut S, Msg) + Clone + 'static),
+) -> El {
     let p = palette();
     let mut body = col().w_full().gap(10.0).child(common::alert(
         state
@@ -627,6 +672,9 @@ fn error_body(state: &CaptionsState) -> El {
     ));
     if state.status.is_some() {
         body = body.child(hex_status_card(state));
+        if hex_needs_action(state) {
+            body = body.child(hex_actions(state, on));
+        }
     }
     body.child(common::note(
         "Hex 3.7 or later must be installed with a transcription model. Open Hex once to finish \
@@ -640,7 +688,6 @@ fn footer<S: 'static>(
     on: &(impl Fn(&mut S, Msg) + Clone + 'static),
 ) -> El {
     let p = palette();
-    let refresh = on.clone();
     let generate = on.clone();
     let cancel = on.clone();
     let again = on.clone();
@@ -658,16 +705,9 @@ fn footer<S: 'static>(
                 close,
             ));
             if state.summary.is_some() {
-                if state.ready() {
-                    row_el = row_el.child(el().grow(1.0));
-                } else {
-                    row_el = row_el.child(el().grow(1.0)).child(keyed(
-                        "captions/hex-refresh",
-                        ui::button("Check again", Variant::Ghost, Size::Sm, move |s| {
-                            refresh(s, Msg::Refresh)
-                        }),
-                    ));
-                }
+                // Recovery actions (Download Hex / Open Hex / Check again) live under the
+                // Hex card; the footer only carries Generate when Hex can transcribe.
+                row_el = row_el.child(el().grow(1.0));
                 if state.ready() {
                     let label = generate_label(state);
                     row_el = row_el.child(keyed(
@@ -788,6 +828,12 @@ mod tests {
                 backend: Some(String::from("vulkan")),
                 device: Some(String::from("NVIDIA GeForce RTX 3070 Laptop GPU")),
             }),
+            vocabulary_count: Some(2),
+            labs: vec![
+                String::from("spoken-formatting"),
+                String::from("spoken-symbols"),
+                String::from("filler-words"),
+            ],
         }
     }
 
@@ -849,8 +895,42 @@ mod tests {
         );
         assert!(rt.find("dialog/Generate captions").is_some());
         assert!(rt.find("hex/status").is_some());
+        assert!(rt.find("captions/hex-download").is_some());
         assert!(rt.find("captions/hex-refresh").is_some());
         assert!(rt.find("captions/generate").is_none());
+    }
+
+    #[test]
+    fn stopped_hex_offers_open_hex_and_rechecks_after_tap() {
+        let mut stopped = hex_status();
+        stopped.running = false;
+        let mut rt = runtime(
+            Some(AudioSummary {
+                clips: 1,
+                duration: 8.0,
+            }),
+            Some(Ok(stopped)),
+        );
+        assert!(rt.find("captions/hex-start").is_some());
+        assert!(rt.find("captions/hex-refresh").is_some());
+        tap(&mut rt, "captions/hex-start");
+        assert!(rt.state.captions.status.is_none());
+        assert!(rt.find("captions/hex-refresh").is_some());
+        assert!(rt.find("captions/hex-start").is_none());
+    }
+
+    #[test]
+    fn running_hex_needs_no_recovery_actions() {
+        let rt = runtime(
+            Some(AudioSummary {
+                clips: 1,
+                duration: 8.0,
+            }),
+            Some(Ok(hex_status())),
+        );
+        assert!(rt.find("captions/hex-start").is_none());
+        assert!(rt.find("captions/hex-download").is_none());
+        assert!(rt.find("captions/generate").is_some());
     }
 
     #[test]

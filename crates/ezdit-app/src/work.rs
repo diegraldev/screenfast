@@ -7,6 +7,7 @@
 //! state; they send plain data back and `poll` applies it.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -531,7 +532,42 @@ pub fn spawn_reveal(path: PathBuf) {
 /// Detects Hex and reads its model/backend status on a worker.
 pub fn spawn_captions_hex_status(events: Sender<WorkerEvent>) {
     spawn_thread("ezdit-captions-hex-status", move || {
-        let _ = events.send(WorkerEvent::CaptionsHexStatus(ezdit_ml::hex_status()));
+        let _ = events.send(WorkerEvent::CaptionsHexStatus(
+            ezdit_ml::hex_status_with_pipeline(),
+        ));
+    });
+}
+
+/// Starts Hex (`hex start`) on a worker, then re-probes it so the card refreshes.
+pub fn spawn_captions_hex_start(events: Sender<WorkerEvent>) {
+    spawn_thread("ezdit-captions-hex-start", move || {
+        let result = ezdit_ml::start_hex().and_then(|()| ezdit_ml::hex_status_with_pipeline());
+        let _ = events.send(WorkerEvent::CaptionsHexStatus(result));
+    });
+}
+
+/// The program and arguments that open `url` in the default browser.
+#[must_use]
+pub fn open_url_command(url: &str) -> (&'static str, Vec<String>) {
+    if cfg!(target_os = "macos") {
+        ("open", vec![url.to_owned()])
+    } else if cfg!(windows) {
+        (
+            "rundll32",
+            vec!["url.dll,FileProtocolHandler".to_owned(), url.to_owned()],
+        )
+    } else {
+        ("xdg-open", vec![url.to_owned()])
+    }
+}
+
+/// Opens `url` in the default browser from a worker thread.
+pub fn spawn_open_url(url: &'static str) {
+    spawn_thread("ezdit-open-url", move || {
+        let (program, args) = open_url_command(url);
+        if let Err(error) = Command::new(program).args(&args).spawn() {
+            tracing::warn!(%error, url, "could not open url");
+        }
     });
 }
 
@@ -710,4 +746,24 @@ pub fn spawn_audio_engine(events: Sender<WorkerEvent>, engine: Arc<MediaEngine>)
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_url_command_targets_the_platform() {
+        let (program, args) = open_url_command("https://anoma.ly/hex");
+        if cfg!(target_os = "macos") {
+            assert_eq!(program, "open");
+            assert_eq!(args, vec![String::from("https://anoma.ly/hex")]);
+        } else if cfg!(windows) {
+            assert_eq!(program, "rundll32");
+            assert_eq!(args[1], "https://anoma.ly/hex");
+        } else {
+            assert_eq!(program, "xdg-open");
+            assert_eq!(args, vec![String::from("https://anoma.ly/hex")]);
+        }
+    }
 }

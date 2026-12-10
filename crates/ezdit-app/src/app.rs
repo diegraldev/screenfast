@@ -2062,6 +2062,14 @@ fn on_captions_msg(app: &mut App, msg: dialogs::captions::Msg) {
             app.captions_state.apply(msg);
             work::spawn_captions_hex_status(app.events_tx.clone());
         }
+        Msg::StartHex => {
+            app.captions_state.apply(msg);
+            work::spawn_captions_hex_start(app.events_tx.clone());
+        }
+        Msg::OpenHexDownload => {
+            app.captions_state.apply(msg);
+            work::spawn_open_url(ezdit_ml::HEX_DOWNLOAD_URL);
+        }
         Msg::Generate | Msg::Retry => {
             app.captions_state.apply(msg);
             app.captions_generation = app.captions_generation.wrapping_add(1);

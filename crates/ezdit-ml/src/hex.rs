@@ -8,6 +8,28 @@
 //! aligned to speech intervals detected on the mixed audio so captions follow the speaker instead
 //! of being spread uniformly over the clip. Newer Hex builds that report word or segment timings
 //! are used directly.
+//!
+//! # What `hex transcribe` does (and does not) process — Hex 3.7.0, inspected on-device
+//!
+//! `hex transcribe --help` promises: "Nothing is pasted, saved to History, or **processed**."
+//! Empirically that is the raw path: the selected model transcribes the file, but Hex's Output
+//! steps are skipped — there is no Global-mode replacement pass, no spoken-formatting /
+//! spoken-symbol pass and no filler-word removal in the reply. Hex's own settings say the same
+//! thing from the other side: `labs.api_processing` ("apps using the local API can ask for text
+//! with Global mode's replacements … applied (`process=global`)") is off by default, and the
+//! signature / dictation-style labs are explicitly "left alone" in raw, printed and API output.
+//! Whether the model itself gets a vocabulary bias prompt depends on the model (`hex model list`
+//! reports `"vocabulary": "bias"` for Fluid Speech Pro), but the "sounds like" → term swaps in
+//! `hex vocabulary list` are a dictation step, not part of the raw reply.
+//!
+//! ScreenFast therefore mirrors the readable parts of the dictation pipeline itself, gated on
+//! the settings Hex reports: vocabulary swaps ([`HexTextPipeline::vocabulary`], unless
+//! `vocabulary_boost` is `off`), Global-mode replacements
+//! (`dictation_processing.default_mode`), spoken formatting (`labs.spoken_formatting`), spoken
+//! symbols (`labs.spoken_symbols`) and filler cleanup (`labs.filler_words` /
+//! `clean_up_what_i_say`). Reading those settings needs the running daemon (control commands
+//! never launch Hex), so the fetch is best-effort: with Hex stopped, transcription still works
+//! and simply returns the raw model text.
 
 use std::fs;
 use std::io::Read;
@@ -28,6 +50,10 @@ use crate::{SpeechRange, Transcript, VadOptions};
 
 /// Environment variable that overrides the detected Hex binary. Mainly for tests and power users.
 pub const HEX_ENV: &str = "EZDIT_HEX_BIN";
+
+/// Official Hex download page. `pacman -Qi hex-bin` reports the project homepage
+/// (`https://github.com/anomalyco/hex`); this is the user-facing site the Hex app itself links to.
+pub const HEX_DOWNLOAD_URL: &str = "https://anoma.ly/hex";
 
 /// Exit code Hex uses for `hex status` when the background daemon is not running.
 ///
@@ -72,6 +98,12 @@ pub struct HexStatus {
     pub running: bool,
     /// The selected model, when Hex reported one.
     pub model: Option<HexModel>,
+    /// Number of custom-vocabulary terms, when a probe read them (needs the running daemon).
+    #[serde(default)]
+    pub vocabulary_count: Option<usize>,
+    /// Labs features Hex reports as on, e.g. `spoken-formatting`. Empty when stopped/unknown.
+    #[serde(default)]
+    pub labs: Vec<String>,
 }
 
 impl HexStatus {
@@ -102,7 +134,9 @@ impl HexStatus {
     pub fn detail(&self) -> String {
         if !self.running {
             return String::from(
-                "Hex is installed but its background daemon is stopped. Transcription still works.",
+                "Hex is installed but its background daemon is stopped. Start Hex to load your \
+                 vocabulary and formatting. Transcription still works in the meantime, with \
+                 the raw model text.",
             );
         }
         let Some(model) = &self.model else {
@@ -114,16 +148,57 @@ impl HexStatus {
                 model.name
             );
         }
-        match model.device.as_deref() {
+        let base = match model.device.as_deref() {
             Some(device) => format!("Model ready on {device}."),
             None => String::from("Model ready."),
+        };
+        match self.pipeline_detail() {
+            Some(pipeline) => format!("{base} {pipeline}"),
+            None => base,
+        }
+    }
+
+    /// One sentence on which parts of Hex's dictation pipeline ScreenFast will mirror.
+    ///
+    /// `None` until a probe has read the running daemon's labs / vocabulary.
+    #[must_use]
+    pub fn pipeline_detail(&self) -> Option<String> {
+        if !self.running {
+            return Some(String::from(
+                "Start Hex and your vocabulary and spoken formatting will be applied.",
+            ));
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(count) = self.vocabulary_count {
+            parts.push(format!(
+                "{count} vocabulary term{}",
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+        let mut features: Vec<&str> = Vec::new();
+        for (lab, label) in [
+            ("spoken-formatting", "spoken formatting"),
+            ("spoken-symbols", "spoken symbols"),
+            ("filler-words", "filler cleanup"),
+        ] {
+            if self.labs.iter().any(|active| active == lab) {
+                features.push(label);
+            }
+        }
+        if !features.is_empty() {
+            parts.push(features.join(", "));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("Your Hex pipeline applies: {}.", parts.join(" · ")))
         }
     }
 
     /// Whether Hex can accept a transcription request.
     ///
-    /// A stopped daemon is fine; `hex transcribe` starts it on demand. Only a model that Hex
-    /// reports as missing blocks generation.
+    /// A stopped daemon still transcribes (raw model text); the full pipeline needs Hex
+    /// running. Only a model that Hex reports as missing blocks generation.
     #[must_use]
     pub fn can_transcribe(&self) -> bool {
         self.model.as_ref().is_none_or(|model| model.installed)
@@ -187,6 +262,30 @@ impl HexTranscript {
         self
     }
 
+    /// Mirrors Hex's readable dictation pipeline (vocabulary, Global replacements, spoken
+    /// formatting/symbols, filler cleanup) onto the raw transcript.
+    ///
+    /// Plain-text replies (Hex 3.7.0) are rewritten before speech alignment, so aligned words
+    /// come from the processed text. Timed words keep their timings; multi-word matches merge.
+    #[must_use]
+    pub fn with_text_pipeline(mut self, pipeline: &HexTextPipeline) -> Self {
+        if pipeline.is_empty() {
+            return self;
+        }
+        self.text = apply_text_pipeline(&self.text, pipeline);
+        if !self.words.is_empty() {
+            self.words = apply_pipeline_to_words(std::mem::take(&mut self.words), pipeline);
+        }
+        for segment in &mut self.segments {
+            segment.text = apply_text_pipeline(&segment.text, pipeline);
+            if !segment.words.is_empty() {
+                let words = std::mem::take(&mut segment.words);
+                segment.words = apply_pipeline_to_words(words, pipeline);
+            }
+        }
+        self
+    }
+
     /// Converts the reply into ezdit's shared [`Transcript`] shape.
     #[must_use]
     pub fn into_transcript(self, fallback_duration: f64) -> Transcript {
@@ -200,13 +299,425 @@ impl HexTranscript {
     }
 }
 
+/// One custom-vocabulary term from `hex vocabulary list --json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexVocabularyEntry {
+    /// The term to write, e.g. `deepseek`.
+    pub term: String,
+    /// Spellings the model might hear instead, e.g. `deep six`.
+    #[serde(default)]
+    pub sounds_like: Vec<String>,
+}
+
+/// One Global-mode replacement (`matched_phrase` → `output`) from Hex settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexTextReplacement {
+    /// Phrase to find, matched case-insensitively at word boundaries.
+    pub matched_phrase: String,
+    /// Text written in its place.
+    pub output: String,
+}
+
+/// The readable parts of Hex's dictation pipeline, as reported by the running Hex.
+///
+/// `hex transcribe` returns raw model text (see the module docs), so ScreenFast applies this
+/// pipeline itself. Every flag mirrors the Hex setting of the same name; when Hex is stopped
+/// the settings cannot be read and transcription falls back to the raw text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HexTextPipeline {
+    /// Custom vocabulary (`hex vocabulary list`), applied unless `vocabulary_enabled` is off.
+    pub vocabulary: Vec<HexVocabularyEntry>,
+    /// Whether vocabulary swaps are on (`vocabulary_boost != "off"`).
+    pub vocabulary_enabled: bool,
+    /// Global-mode replacements from `dictation_processing.default_mode`.
+    pub replacements: Vec<HexTextReplacement>,
+    /// `labs.spoken_formatting`: "new line" / quotes become real characters.
+    pub spoken_formatting: bool,
+    /// `labs.spoken_symbols`: spoken "comma", "hashtag", … become symbols.
+    pub spoken_symbols: bool,
+    /// `labs.filler_words` or `clean_up_what_i_say`: "um"/"uh" are removed.
+    pub filler_words: bool,
+}
+
+impl HexTextPipeline {
+    /// Whether any rule is active.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        (!self.vocabulary_enabled || self.vocabulary.is_empty())
+            && self.replacements.is_empty()
+            && !self.spoken_formatting
+            && !self.spoken_symbols
+            && !self.filler_words
+    }
+
+    /// Number of vocabulary terms that will be applied.
+    #[must_use]
+    pub fn vocabulary_count(&self) -> usize {
+        if self.vocabulary_enabled {
+            self.vocabulary.len()
+        } else {
+            0
+        }
+    }
+}
+
+/// Applies `pipeline` to one piece of transcript text.
+///
+/// Order mirrors Hex's dictation steps: vocabulary swaps first (they fix mis-hearings), then
+/// Global-mode replacements, then filler removal and the spoken-symbol/formatting passes.
+/// Phrase matching is case-insensitive at word boundaries; a capitalised match capitalises a
+/// lower-case replacement, so sentence starts keep their capital.
+#[must_use]
+pub fn apply_text_pipeline(text: &str, pipeline: &HexTextPipeline) -> String {
+    if pipeline.is_empty() {
+        return text.to_owned();
+    }
+    let mut output = text.to_owned();
+    if pipeline.vocabulary_enabled {
+        for entry in sorted_phrases(&pipeline.vocabulary) {
+            output = replace_phrase_ci(&output, &entry.0, &entry.1);
+        }
+    }
+    for replacement in sorted_replacements(&pipeline.replacements) {
+        output = replace_phrase_ci(&output, &replacement.0, &replacement.1);
+    }
+    if pipeline.filler_words || pipeline.spoken_symbols || pipeline.spoken_formatting {
+        output = apply_token_pipeline(&output, pipeline);
+    }
+    output.trim().to_owned()
+}
+
+fn sorted_phrases(entries: &[HexVocabularyEntry]) -> Vec<(String, String)> {
+    let mut phrases: Vec<(String, String)> = entries
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .sounds_like
+                .iter()
+                .filter(|sounds| !sounds.trim().is_empty())
+                .filter(|sounds| !sounds.eq_ignore_ascii_case(&entry.term))
+                .map(|sounds| (sounds.trim().to_owned(), entry.term.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    phrases.sort_by_key(|left| std::cmp::Reverse(left.0.len()));
+    phrases
+}
+
+fn sorted_replacements(replacements: &[HexTextReplacement]) -> Vec<(String, String)> {
+    let mut phrases: Vec<(String, String)> = replacements
+        .iter()
+        .filter(|replacement| !replacement.matched_phrase.trim().is_empty())
+        .map(|replacement| {
+            (
+                replacement.matched_phrase.trim().to_owned(),
+                replacement.output.clone(),
+            )
+        })
+        .collect();
+    phrases.sort_by_key(|left| std::cmp::Reverse(left.0.len()));
+    phrases
+}
+
+/// Case-insensitive (ASCII) phrase replacement at word boundaries.
+fn replace_phrase_ci(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return text.to_owned();
+    }
+    let haystack = text.as_bytes();
+    let needle_lower = needle.to_ascii_lowercase();
+    let needle_bytes = needle_lower.as_bytes();
+    if needle_bytes.is_empty() || needle_bytes.len() > haystack.len() {
+        return text.to_owned();
+    }
+    let lower: Vec<u8> = haystack.iter().map(u8::to_ascii_lowercase).collect();
+    let is_word_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0_usize;
+    let mut index = 0_usize;
+    while index + needle_bytes.len() <= lower.len() {
+        let before_ok = index == 0 || !is_word_byte(haystack[index - 1]);
+        let after = index + needle_bytes.len();
+        let after_ok = after >= haystack.len() || !is_word_byte(haystack[after]);
+        if lower[index..after] == *needle_bytes && before_ok && after_ok {
+            output.push_str(&text[cursor..index]);
+            let matched = &text[index..after];
+            output.push_str(&adapt_capitalisation(matched, replacement));
+            cursor = after;
+            index = after;
+        } else {
+            index += 1;
+        }
+    }
+    output.push_str(&text[cursor..]);
+    output
+}
+
+fn adapt_capitalisation(matched: &str, replacement: &str) -> String {
+    let matched_capital = matched.chars().any(|c| c.is_alphabetic())
+        && matched
+            .chars()
+            .find(|c| c.is_alphabetic())
+            .is_some_and(|c| c.is_uppercase());
+    let mut chars = replacement.chars();
+    match (matched_capital, chars.next()) {
+        (true, Some(first)) if first.is_lowercase() => {
+            first.to_uppercase().collect::<String>() + chars.as_str()
+        }
+        _ => replacement.to_owned(),
+    }
+}
+
+fn token_core(token: &str) -> String {
+    token
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+        .to_lowercase()
+}
+
+const FILLER_WORDS: &[&str] = &["um", "uh", "uhh", "umm", "uhm", "er", "erm", "hmm"];
+
+fn spoken_symbol(core: &str) -> Option<&'static str> {
+    match core {
+        "comma" => Some(","),
+        "colon" => Some(":"),
+        "semicolon" => Some(";"),
+        "period" | "fullstop" => Some("."),
+        "hyphen" => Some("-"),
+        "underscore" => Some("_"),
+        _ => None,
+    }
+}
+
+/// Token pass for filler removal, spoken symbols and spoken formatting.
+fn apply_token_pipeline(text: &str, pipeline: &HexTextPipeline) -> String {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let cores: Vec<String> = tokens.iter().map(|token| token_core(token)).collect();
+    let mut output = String::new();
+    let mut needs_space = false;
+    let mut no_space_next = false;
+    let mut pending_prefix = "";
+
+    let push_word = |output: &mut String,
+                     needs_space: &mut bool,
+                     no_space_next: &mut bool,
+                     prefix: &str,
+                     word: &str| {
+        if *needs_space && !output.is_empty() && !output.ends_with('\n') && !*no_space_next {
+            output.push(' ');
+        }
+        output.push_str(prefix);
+        output.push_str(word);
+        *needs_space = true;
+        *no_space_next = false;
+    };
+    let attach = |output: &mut String, needs_space: &mut bool, symbol: &str| {
+        output.push_str(symbol);
+        *needs_space = true;
+    };
+
+    let mut index = 0_usize;
+    while index < tokens.len() {
+        let core = cores[index].as_str();
+        let next = cores.get(index + 1).map(String::as_str).unwrap_or_default();
+
+        // Two-word spoken commands first, so "new paragraph" is not read as "new" + "paragraph".
+        if pipeline.spoken_formatting {
+            match (core, next) {
+                ("new", "paragraph") => {
+                    output.push_str("\n\n");
+                    needs_space = false;
+                    no_space_next = false;
+                    index += 2;
+                    continue;
+                }
+                ("new", "line") => {
+                    output.push('\n');
+                    needs_space = false;
+                    no_space_next = false;
+                    index += 2;
+                    continue;
+                }
+                ("open", "quote" | "quotes") => {
+                    if needs_space && !output.is_empty() && !output.ends_with('\n') {
+                        output.push(' ');
+                    }
+                    output.push('"');
+                    needs_space = false;
+                    index += 2;
+                    continue;
+                }
+                ("close", "quote" | "quotes") => {
+                    output.push('"');
+                    needs_space = true;
+                    index += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if pipeline.spoken_symbols {
+            let pair_symbol = match (core, next) {
+                ("question", "mark") => Some("?"),
+                ("exclamation", "mark" | "point") => Some("!"),
+                ("full", "stop") => Some("."),
+                _ => None,
+            };
+            if let Some(symbol) = pair_symbol {
+                attach(&mut output, &mut needs_space, symbol);
+                index += 2;
+                continue;
+            }
+        }
+
+        if pipeline.filler_words && FILLER_WORDS.contains(&core) {
+            index += 1;
+            continue;
+        }
+        if pipeline.spoken_formatting && core == "newline" {
+            output.push('\n');
+            needs_space = false;
+            no_space_next = false;
+            index += 1;
+            continue;
+        }
+        if pipeline.spoken_symbols {
+            if core == "hashtag" {
+                pending_prefix = "#";
+                index += 1;
+                continue;
+            }
+            if let Some(symbol) = spoken_symbol(core) {
+                attach(&mut output, &mut needs_space, symbol);
+                if core == "hyphen" || core == "underscore" {
+                    no_space_next = true;
+                }
+                index += 1;
+                continue;
+            }
+        }
+
+        let prefix = std::mem::take(&mut pending_prefix);
+        push_word(
+            &mut output,
+            &mut needs_space,
+            &mut no_space_next,
+            prefix,
+            tokens[index],
+        );
+        index += 1;
+    }
+    output.trim().to_owned()
+}
+
+/// Applies the phrase/filler rules to timed words, keeping their timings.
+///
+/// Multi-word matches merge into one word spanning the matched range. Spoken
+/// punctuation words attach to the previous word. Multi-word formatting and
+/// prefix symbols (`hashtag`, new lines) only make sense in plain text — Hex
+/// 3.7.0 returns plain text, so the timed path is for newer builds.
+fn apply_pipeline_to_words(
+    words: Vec<CaptionWord>,
+    pipeline: &HexTextPipeline,
+) -> Vec<CaptionWord> {
+    let mut phrases: Vec<(Vec<String>, String)> = Vec::new();
+    if pipeline.vocabulary_enabled {
+        for (sounds, term) in sorted_phrases(&pipeline.vocabulary) {
+            phrases.push((sounds.split_whitespace().map(token_core).collect(), term));
+        }
+    }
+    for (matched, output) in sorted_replacements(&pipeline.replacements) {
+        phrases.push((matched.split_whitespace().map(token_core).collect(), output));
+    }
+    phrases.sort_by_key(|(needle, _)| std::cmp::Reverse(needle.len()));
+
+    let mut output: Vec<CaptionWord> = Vec::with_capacity(words.len());
+    let mut index = 0_usize;
+    while index < words.len() {
+        let core = token_core(&words[index].text);
+        if pipeline.filler_words && FILLER_WORDS.contains(&core.as_str()) {
+            index += 1;
+            continue;
+        }
+        if pipeline.spoken_symbols {
+            let pair_symbol = if words.get(index + 1).is_some_and(|next_word| {
+                matches!(
+                    (core.as_str(), token_core(&next_word.text).as_str()),
+                    ("question", "mark") | ("exclamation", "mark" | "point") | ("full", "stop")
+                )
+            }) {
+                Some(
+                    match (core.as_str(), token_core(&words[index + 1].text).as_str()) {
+                        ("question", _) => "?",
+                        ("exclamation", _) => "!",
+                        _ => ".",
+                    },
+                )
+            } else {
+                None
+            };
+            if let Some(symbol) = pair_symbol {
+                if let Some(previous) = output.last_mut() {
+                    previous.text.push_str(symbol);
+                }
+                index += 2;
+                continue;
+            }
+            if let Some(symbol) = spoken_symbol(&core)
+                && (symbol == "," || symbol == ":" || symbol == ";" || symbol == ".")
+            {
+                if let Some(previous) = output.last_mut() {
+                    previous.text.push_str(symbol);
+                }
+                index += 1;
+                continue;
+            }
+        }
+
+        let matched = phrases.iter().find(|(needle, _)| {
+            !needle.is_empty()
+                && index + needle.len() <= words.len()
+                && needle
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, part)| token_core(&words[index + offset].text) == *part)
+        });
+        if let Some((needle, replacement)) = matched {
+            let first = &words[index];
+            let last = &words[index + needle.len() - 1];
+            let suffix: String = last
+                .text
+                .chars()
+                .rev()
+                .take_while(|c| !c.is_alphanumeric() && *c != '\'')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            output.push(CaptionWord {
+                text: format!("{}{suffix}", adapt_capitalisation(&first.text, replacement)),
+                start: first.start,
+                end: last.end,
+            });
+            index += needle.len();
+            continue;
+        }
+
+        output.push(words[index].clone());
+        index += 1;
+    }
+    output
+}
+
 /// Hex integration errors. Every message is one actionable sentence for the UI.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum HexError {
     /// No `hex` executable was found on this machine.
     #[error(
-        "Hex isn't installed. Install Hex 3.7 or later from anoma.ly/hex, then reopen Generate \
-         captions."
+        "ScreenFast uses Hex for local, GPU-accelerated transcription, and Hex isn't installed \
+         yet. Download Hex 3.7 or later from https://anoma.ly/hex, open it once to install a \
+         speech model, then press Check again."
     )]
     NotFound,
 
@@ -303,6 +814,99 @@ impl HexClient {
         )
     }
 
+    /// Like [`Self::status`], plus the custom-vocabulary count when Hex is running.
+    ///
+    /// Best-effort: a failed vocabulary read leaves the count unknown instead of failing.
+    pub fn status_with_vocabulary(&self) -> Result<HexStatus, HexError> {
+        let mut status = self.status()?;
+        if status.running {
+            status.vocabulary_count = self.vocabulary().ok().map(|entries| entries.len());
+        }
+        Ok(status)
+    }
+
+    /// Starts Hex (`hex start`) and waits until it answers.
+    ///
+    /// This is the one control command that launches Hex. Call it from a worker thread:
+    /// first launch can take a few seconds while the model loads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HexError::Launch`] when the binary cannot run and [`HexError::Protocol`]
+    /// when Hex refuses to start.
+    pub fn start(&self) -> Result<(), HexError> {
+        let output = Command::new(&self.binary)
+            .args(["start", "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| HexError::Launch {
+                message: format!("could not run {}: {error}", self.binary.display()),
+            })?;
+        parse_start(
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+            output.status.code().unwrap_or(-1),
+        )
+    }
+
+    /// Reads the custom vocabulary (`hex vocabulary list --json`).
+    ///
+    /// Needs the running daemon; a stopped Hex answers with exit code 3.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HexError::Launch`] / [`HexError::Protocol`] like [`Self::status`].
+    pub fn vocabulary(&self) -> Result<Vec<HexVocabularyEntry>, HexError> {
+        let output = Command::new(&self.binary)
+            .args(["vocabulary", "list", "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| HexError::Launch {
+                message: format!("could not run {}: {error}", self.binary.display()),
+            })?;
+        parse_vocabulary(
+            &String::from_utf8_lossy(&output.stdout),
+            output.status.code().unwrap_or(-1),
+        )
+    }
+
+    /// Reads every persisted setting (`hex settings list --json`) as a key → value map.
+    ///
+    /// Needs the running daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HexError::Launch`] when the binary cannot run and [`HexError::Protocol`]
+    /// when Hex is stopped or its reply cannot be parsed.
+    pub fn settings(&self) -> Result<std::collections::BTreeMap<String, Value>, HexError> {
+        let output = Command::new(&self.binary)
+            .args(["settings", "list", "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| HexError::Launch {
+                message: format!("could not run {}: {error}", self.binary.display()),
+            })?;
+        parse_settings(
+            &String::from_utf8_lossy(&output.stdout),
+            output.status.code().unwrap_or(-1),
+        )
+    }
+
+    /// Builds the text pipeline from Hex's current settings and vocabulary.
+    ///
+    /// Best-effort by design: when Hex is stopped (or an older build lacks a key) the
+    /// affected rules stay off and transcription continues with the raw model text.
+    #[must_use]
+    pub fn text_pipeline(&self) -> HexTextPipeline {
+        let vocabulary = self.vocabulary().unwrap_or_default();
+        let settings = self.settings().unwrap_or_default();
+        let boost_on = settings
+            .get("vocabulary_boost")
+            .and_then(Value::as_str)
+            .is_none_or(|boost| boost != "off");
+        pipeline_from_parts(vocabulary, boost_on, &settings)
+    }
+
     /// Transcribes one audio or video file with `hex transcribe --json`.
     ///
     /// `language` and `model` are optional; `None` and `"auto"` let Hex use its saved settings.
@@ -353,11 +957,18 @@ impl HexClient {
         command.arg(path);
 
         let output = run_command(&mut command, cancel)?;
-        parse_transcribe(
+        let transcript = parse_transcribe(
             &String::from_utf8_lossy(&output.stdout),
             &String::from_utf8_lossy(&output.stderr),
             output.status.code().unwrap_or(-1),
-        )
+        )?;
+        // `hex transcribe` is the raw path (see module docs): mirror Hex's readable
+        // dictation pipeline on top, best-effort. A stopped daemon simply yields raw text.
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(HexError::Cancelled);
+        }
+        let pipeline = self.text_pipeline();
+        Ok(transcript.with_text_pipeline(&pipeline))
     }
 
     /// Writes 16 kHz mono samples to a temporary WAV and transcribes them.
@@ -416,6 +1027,24 @@ fn first_executable(candidates: impl IntoIterator<Item = PathBuf>) -> Option<Pat
 /// Returns [`HexError::NotFound`] when Hex is not installed and propagates [`HexClient::status`].
 pub fn hex_status() -> Result<HexStatus, HexError> {
     HexClient::detect()?.status()
+}
+
+/// Reads Hex status enriched with the vocabulary count, when Hex is running.
+///
+/// # Errors
+///
+/// Returns [`HexError::NotFound`] when Hex is not installed and propagates the status probe.
+pub fn hex_status_with_pipeline() -> Result<HexStatus, HexError> {
+    HexClient::detect()?.status_with_vocabulary()
+}
+
+/// Starts the detected Hex (`hex start`) and waits until it answers.
+///
+/// # Errors
+///
+/// Returns [`HexError::NotFound`] when Hex is not installed and propagates [`HexClient::start`].
+pub fn start_hex() -> Result<(), HexError> {
+    HexClient::detect()?.start()
 }
 
 /// Transcribes one file with the detected Hex installation.
@@ -602,6 +1231,159 @@ fn status_from_json(value: Option<&Value>, binary: &Path, running: bool) -> HexS
         model: value
             .and_then(|value| value.get("model"))
             .and_then(parse_model),
+        vocabulary_count: None,
+        labs: value
+            .and_then(|value| value.get("labs"))
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |labs| {
+                labs.iter()
+                    .filter_map(|lab| lab.as_str().map(str::to_owned))
+                    .collect()
+            }),
+    }
+}
+
+fn parse_start(stdout: &str, stderr: &str, exit_code: i32) -> Result<(), HexError> {
+    let value = serde_json::from_str::<Value>(stdout.trim()).ok();
+    if exit_code != 0 {
+        let message = value
+            .as_ref()
+            .and_then(|value| string_field(value, "message"))
+            .or_else(|| non_empty(stderr))
+            .or_else(|| non_empty(stdout))
+            .unwrap_or_else(|| format!("Hex exited with code {exit_code}."));
+        return Err(HexError::Launch { message });
+    }
+    if value
+        .as_ref()
+        .and_then(|value| value.get("status"))
+        .and_then(Value::as_str)
+        == Some("error")
+    {
+        return Err(HexError::Launch {
+            message: value
+                .as_ref()
+                .and_then(|value| string_field(value, "message"))
+                .unwrap_or_else(|| String::from("Hex reported an unknown start error.")),
+        });
+    }
+    Ok(())
+}
+
+fn parse_vocabulary(stdout: &str, exit_code: i32) -> Result<Vec<HexVocabularyEntry>, HexError> {
+    let value = serde_json::from_str::<Value>(stdout.trim()).ok();
+    if exit_code == HEX_STOPPED_EXIT_CODE {
+        return Err(HexError::Protocol {
+            message: String::from("Hex is not running, so its vocabulary cannot be read yet."),
+        });
+    }
+    if exit_code != 0 {
+        let message = value
+            .as_ref()
+            .and_then(|value| string_field(value, "message"))
+            .or_else(|| non_empty(stdout))
+            .unwrap_or_else(|| format!("Hex exited with code {exit_code}."));
+        return Err(HexError::Protocol { message });
+    }
+    let Some(value) = value else {
+        return Err(HexError::Protocol {
+            message: String::from("`hex vocabulary list --json` did not return JSON."),
+        });
+    };
+    if value.get("status").and_then(Value::as_str) == Some("error") {
+        return Err(HexError::Protocol {
+            message: string_field(&value, "message")
+                .unwrap_or_else(|| String::from("Hex reported an unknown vocabulary error.")),
+        });
+    }
+    let entries = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let term = string_field(entry, "term")?;
+                    let sounds_like = entry
+                        .get("sounds_like")
+                        .and_then(Value::as_array)
+                        .map_or_else(Vec::new, |sounds| {
+                            sounds
+                                .iter()
+                                .filter_map(|sound| sound.as_str().map(str::to_owned))
+                                .collect()
+                        });
+                    Some(HexVocabularyEntry { term, sounds_like })
+                })
+                .collect()
+        });
+    Ok(entries)
+}
+
+fn parse_settings(
+    stdout: &str,
+    exit_code: i32,
+) -> Result<std::collections::BTreeMap<String, Value>, HexError> {
+    let value = serde_json::from_str::<Value>(stdout.trim()).ok();
+    if exit_code == HEX_STOPPED_EXIT_CODE {
+        return Err(HexError::Protocol {
+            message: String::from("Hex is not running, so its settings cannot be read yet."),
+        });
+    }
+    if exit_code != 0 {
+        let message = value
+            .as_ref()
+            .and_then(|value| string_field(value, "message"))
+            .or_else(|| non_empty(stdout))
+            .unwrap_or_else(|| format!("Hex exited with code {exit_code}."));
+        return Err(HexError::Protocol { message });
+    }
+    let Some(value) = value else {
+        return Err(HexError::Protocol {
+            message: String::from("`hex settings list --json` did not return JSON."),
+        });
+    };
+    let mut settings = std::collections::BTreeMap::new();
+    if let Some(entries) = value.get("settings").and_then(Value::as_array) {
+        for entry in entries {
+            if let (Some(key), Some(setting_value)) =
+                (string_field(entry, "key"), entry.get("value"))
+            {
+                settings.insert(key, setting_value.clone());
+            }
+        }
+    }
+    Ok(settings)
+}
+
+fn pipeline_from_parts(
+    vocabulary: Vec<HexVocabularyEntry>,
+    vocabulary_enabled: bool,
+    settings: &std::collections::BTreeMap<String, Value>,
+) -> HexTextPipeline {
+    let flag = |key: &str| settings.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let replacements = settings
+        .get("dictation_processing.default_mode")
+        .and_then(|mode| mode.get("replacements"))
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |replacements| {
+            replacements
+                .iter()
+                .filter_map(|replacement| {
+                    Some(HexTextReplacement {
+                        matched_phrase: string_field(replacement, "matched_phrase")?,
+                        output: string_field(replacement, "output")?,
+                    })
+                })
+                .collect()
+        });
+    HexTextPipeline {
+        vocabulary,
+        vocabulary_enabled,
+        replacements,
+        spoken_formatting: flag("labs.spoken_formatting"),
+        spoken_symbols: flag("labs.spoken_symbols"),
+        filler_words: flag("labs.filler_words") || flag("clean_up_what_i_say"),
     }
 }
 
@@ -1277,6 +2059,187 @@ mod tests {
             u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
             6
         );
+    }
+
+    fn sample_pipeline() -> HexTextPipeline {
+        HexTextPipeline {
+            vocabulary: vec![
+                HexVocabularyEntry {
+                    term: String::from("deepseek"),
+                    sounds_like: vec![
+                        String::from("deep six"),
+                        String::from("dep sick"),
+                        String::from("dipsick"),
+                    ],
+                },
+                HexVocabularyEntry {
+                    term: String::from("t3"),
+                    sounds_like: vec![String::from("the three"), String::from("d3")],
+                },
+            ],
+            vocabulary_enabled: true,
+            replacements: vec![HexTextReplacement {
+                matched_phrase: String::from("excalibur"),
+                output: String::from("Excalidraw"),
+            }],
+            spoken_formatting: true,
+            spoken_symbols: true,
+            filler_words: true,
+        }
+    }
+
+    #[test]
+    fn vocabulary_and_replacements_swap_mishearings() {
+        let pipeline = sample_pipeline();
+        assert_eq!(
+            apply_text_pipeline("I asked deep six about the three and excalibur.", &pipeline),
+            "I asked deepseek about t3 and Excalidraw."
+        );
+        // Longest sounds-like wins and sentence-start capitalisation is kept.
+        assert_eq!(
+            apply_text_pipeline("Deep six is fast.", &pipeline),
+            "Deepseek is fast."
+        );
+        // Word boundaries: no swap inside a longer word.
+        assert_eq!(
+            apply_text_pipeline("pressthe threefold path", &pipeline),
+            "pressthe threefold path"
+        );
+    }
+
+    #[test]
+    fn vocabulary_is_skipped_when_boost_is_off() {
+        let mut pipeline = sample_pipeline();
+        pipeline.vocabulary_enabled = false;
+        assert_eq!(apply_text_pipeline("deep six", &pipeline), "deep six");
+    }
+
+    #[test]
+    fn filler_symbols_and_formatting_are_applied() {
+        let pipeline = sample_pipeline();
+        assert_eq!(
+            apply_text_pipeline("um hello comma world new line hashtag t3", &pipeline),
+            "hello, world\n#t3"
+        );
+        assert_eq!(
+            apply_text_pipeline("open quote hello there close quote", &pipeline),
+            "\"hello there\""
+        );
+        assert_eq!(
+            apply_text_pipeline(
+                "is that true question mark yes exclamation point",
+                &pipeline
+            ),
+            "is that true? yes!"
+        );
+        assert_eq!(
+            apply_text_pipeline("first part new paragraph second part", &pipeline),
+            "first part\n\nsecond part"
+        );
+    }
+
+    #[test]
+    fn disabled_token_rules_leave_text_alone() {
+        let mut pipeline = sample_pipeline();
+        pipeline.filler_words = false;
+        pipeline.spoken_symbols = false;
+        pipeline.spoken_formatting = false;
+        assert_eq!(
+            apply_text_pipeline("um hello comma world", &pipeline),
+            "um hello comma world"
+        );
+    }
+
+    #[test]
+    fn timed_words_merge_phrase_matches_and_drop_fillers() {
+        let pipeline = sample_pipeline();
+        let transcript = HexTranscript {
+            text: String::from("um deep six rocks"),
+            language: None,
+            model: None,
+            duration: None,
+            segments: Vec::new(),
+            words: vec![
+                CaptionWord {
+                    text: String::from("um"),
+                    start: 0.0,
+                    end: 0.1,
+                },
+                CaptionWord {
+                    text: String::from("deep"),
+                    start: 0.2,
+                    end: 0.4,
+                },
+                CaptionWord {
+                    text: String::from("six"),
+                    start: 0.4,
+                    end: 0.6,
+                },
+                CaptionWord {
+                    text: String::from("rocks"),
+                    start: 0.7,
+                    end: 1.0,
+                },
+            ],
+        }
+        .with_text_pipeline(&pipeline);
+        assert_eq!(transcript.text, "deepseek rocks");
+        assert_eq!(transcript.words.len(), 2);
+        assert_eq!(transcript.words[0].text, "deepseek");
+        assert_eq!(transcript.words[0].start, 0.2);
+        assert_eq!(transcript.words[0].end, 0.6);
+    }
+
+    #[test]
+    fn status_labs_and_pipeline_detail_are_reported() {
+        let mut status = parse_status(RUNNING_STATUS, 0, &binary()).expect("status");
+        status.labs = vec![
+            String::from("spoken-formatting"),
+            String::from("filler-words"),
+        ];
+        status.vocabulary_count = Some(2);
+        let detail = status.detail();
+        assert!(detail.contains("2 vocabulary terms"), "{detail}");
+        assert!(detail.contains("spoken formatting"), "{detail}");
+        assert!(detail.contains("filler cleanup"), "{detail}");
+    }
+
+    #[test]
+    fn vocabulary_settings_and_start_replies_parse() {
+        let entries = parse_vocabulary(
+            r#"{"version":6,"status":"vocabulary","entries":[{"term":"deepseek","sounds_like":["deep six"]}]}"#,
+            0,
+        )
+        .expect("vocabulary");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].term, "deepseek");
+        assert_eq!(entries[0].sounds_like, vec![String::from("deep six")]);
+
+        let stopped = parse_vocabulary("", HEX_STOPPED_EXIT_CODE).unwrap_err();
+        assert!(matches!(stopped, HexError::Protocol { .. }));
+
+        let settings = parse_settings(
+            r#"{"version":6,"status":"settings","settings":[{"key":"labs.filler_words","value":true},{"key":"vocabulary_boost","value":"normal"},{"key":"dictation_processing.default_mode","value":{"replacements":[{"matched_phrase":"excalibur","output":"Excalidraw"}]}}]}"#,
+            0,
+        )
+        .expect("settings");
+        let vocabulary = vec![HexVocabularyEntry {
+            term: String::from("t3"),
+            sounds_like: vec![String::from("the three")],
+        }];
+        let pipeline = pipeline_from_parts(vocabulary, true, &settings);
+        assert!(pipeline.filler_words);
+        assert_eq!(pipeline.replacements.len(), 1);
+        assert_eq!(pipeline.replacements[0].output, "Excalidraw");
+
+        parse_start(
+            r#"{"version":6,"status":"done","message":"Hex is already running"}"#,
+            "",
+            0,
+        )
+        .expect("start");
+        let error = parse_start("", "", 1).unwrap_err();
+        assert!(matches!(error, HexError::Launch { .. }));
     }
 
     #[test]
