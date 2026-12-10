@@ -963,8 +963,28 @@ fn shell_panels_and_overlays_compose_without_dead_ends() {
         "the bottom status bar is removed"
     );
 
+    // An empty project has nothing to export: the dialog stays shut until a clip lands.
     runtime.update(|state, _| state.open_export());
     runtime.frame(0.05);
+    assert!(
+        runtime.find("dialog/Export video").is_none(),
+        "export is guarded on an empty project"
+    );
+    runtime.update(|state, _| {
+        state.store.execute(
+            "Add clip",
+            Box::new(|project| {
+                if let Some(track) = project.tracks.first_mut() {
+                    track.clips.push(clip("clip", ClipKind::Screen, 0.0, 5.0));
+                    true
+                } else {
+                    false
+                }
+            }),
+        );
+        state.open_export();
+    });
+    runtime.frame(0.1);
     assert!(runtime.find("dialog/Export video").is_some());
     assert!(runtime.find("export/start").is_some());
 

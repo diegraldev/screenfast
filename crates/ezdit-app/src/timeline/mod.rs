@@ -31,7 +31,6 @@ use rune::{Color, El, KeyEvent, Phase, col, el, row, text};
 use crate::app::App;
 use crate::shell;
 use crate::theme::{metrics, palette};
-use crate::ui;
 
 use self::state::{Drag as Gesture, Edge, SegmentRef};
 
@@ -97,7 +96,7 @@ pub fn panel(app: &App) -> El {
         .role("region")
         .label("Timeline")
         .on_key(on_key)
-        .child(ui::splitter(
+        .child(shell::wide_splitter(
             "timeline-splitter",
             false,
             |s: &mut App, phase, dy| s.resize_panel(shell::Panel::Timeline, phase, dy),
@@ -194,8 +193,11 @@ fn body(app: &App) -> El {
     }
 
     // A subtle boundary at the end of the project content makes the right edge unambiguous.
+    // `duration()` floors at 1 s, so an empty project would otherwise draw a phantom
+    // end marker at t = 1.0 s over bare lanes.
     let duration = project.duration();
-    if duration > 0.0 {
+    let has_clips = project.clips().next().is_some();
+    if has_clips && duration > 0.0 {
         let x = app.timeline.x_for_time(duration) as f32;
         children.push(
             el().key("timeline/end-marker")
@@ -298,7 +300,9 @@ fn lane_layout(project: &Project, lanes: TimelineLaneVisibility, timeline_h: f32
         captions: if has_text { Some(true) } else { lanes.captions },
     };
     let layout = layout_tracks(&project.tracks, density, effective);
-    geometry::merge_sfx_rows(layout, &project.tracks)
+    // The AUDIO strip heads its group just like VIDEO heads the video group; the
+    // editor layout places it after the audio rows, so swap them here.
+    geometry::audio_strip_above_audio_rows(geometry::merge_sfx_rows(layout, &project.tracks))
 }
 
 /// Shared lane row with a fixed label column and the given block children.
@@ -365,18 +369,39 @@ fn commit(app: &mut App, label: &'static str, next: Project) {
     );
 }
 
-/// Splits every selected clip, or every clip under the playhead when nothing is selected.
-pub fn split_at_playhead(app: &mut App) {
-    let time = app.transport.time();
-    let project = app.store.project();
-    let candidates: Vec<ClipId> = if app.timeline.selected_clips.is_empty() {
+/// The clips a split would consider: the current selection, or every clip.
+fn split_candidates(app: &App, project: &Project) -> Vec<ClipId> {
+    if app.timeline.selected_clips.is_empty() {
         match &app.timeline.selection {
             Some(TimelineSelection::Clip(id)) => vec![ClipId::from(id.clone())],
             _ => project.clips().map(|clip| clip.id.clone()).collect(),
         }
     } else {
         app.timeline.selected_clips.iter().cloned().collect()
-    };
+    }
+}
+
+/// Whether Split has anything to do right now: a candidate clip straddles the playhead.
+#[must_use]
+pub fn can_split(app: &App) -> bool {
+    let project = app.store.project();
+    let candidates = split_candidates(app, project);
+    !splittable_clips_at_time(project, &candidates, app.transport.time()).is_empty()
+}
+
+/// Whether Delete has a selection to remove (clips, a block, or a blur).
+#[must_use]
+pub fn can_delete(app: &App) -> bool {
+    !app.timeline.selected_clips.is_empty()
+        || app.timeline.selected_blur.is_some()
+        || app.timeline.selection.is_some()
+}
+
+/// Splits every selected clip, or every clip under the playhead when nothing is selected.
+pub fn split_at_playhead(app: &mut App) {
+    let time = app.transport.time();
+    let project = app.store.project();
+    let candidates = split_candidates(app, project);
     let targets = splittable_clips_at_time(project, &candidates, time);
     if targets.is_empty() {
         app.toast_info("Nothing to split", "Move the playhead over a clip first.");
@@ -2572,6 +2597,70 @@ mod tests {
         assert!(
             (rt.state.timeline_h - manual).abs() < 0.5,
             "the manual height is preserved across frames"
+        );
+    }
+
+    #[test]
+    fn audio_strip_renders_above_the_audio_track() {
+        let mut rt = runtime(1440.0, 900.0);
+        tall_timeline(&mut rt);
+        let strip = rt.presented("timeline/strip/audio").expect("AUDIO strip").0;
+        let track = rt
+            .presented("timeline/track/track-narration")
+            .expect("narration track")
+            .0;
+        assert!(
+            strip[1] < track[1],
+            "AUDIO strip (y={}) sits above Audio rows (y={})",
+            strip[1],
+            track[1]
+        );
+        let video_strip = rt.presented("timeline/strip/video").expect("VIDEO strip").0;
+        let screen = rt
+            .presented("timeline/track/track-screen")
+            .expect("screen track")
+            .0;
+        assert!(
+            video_strip[1] < screen[1],
+            "VIDEO strip heads the video group"
+        );
+    }
+
+    #[test]
+    fn empty_project_hides_the_end_marker() {
+        let mut rt = runtime(1280.0, 800.0);
+        assert!(
+            rt.find("timeline/end-marker").is_some(),
+            "the demo project draws its end marker"
+        );
+        rt.update(|state, _| {
+            state.store = ezdit_model::Store::new(Project::blank(
+                ezdit_model::ProjectId::from("empty"),
+                "Untitled",
+            ));
+        });
+        rt.frame(0.05);
+        assert!(
+            rt.find("timeline/end-marker").is_none(),
+            "no phantom t=1.0s marker on an empty project"
+        );
+    }
+
+    #[test]
+    fn split_and_delete_enablement_follow_the_playhead_and_selection() {
+        let mut rt = runtime(1440.0, 900.0);
+        rt.update(|state, _| state.transport.seek(5.0));
+        assert!(can_split(&rt.state), "playhead inside a clip can split");
+        assert!(
+            !can_delete(&rt.state),
+            "nothing selected, nothing to delete"
+        );
+        click(&mut rt, "timeline/clip/clip-screen");
+        assert!(can_delete(&rt.state), "a selected clip can be deleted");
+        rt.update(|state, _| state.transport.seek(100.0));
+        assert!(
+            !can_split(&rt.state),
+            "playhead past every clip cannot split"
         );
     }
 }

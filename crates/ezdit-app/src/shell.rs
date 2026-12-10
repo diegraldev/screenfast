@@ -6,7 +6,7 @@
 //! splitters and transport bar). There is deliberately no bottom status bar.
 
 use rune::tok::TextStyle;
-use rune::{El, col, el, icon, row, text};
+use rune::{El, Phase, col, el, icon, row, text};
 
 use crate::app::App;
 use crate::icons;
@@ -16,12 +16,63 @@ use crate::ui::{self, Size, Variant};
 
 const PANEL_HEADER_H: f32 = 34.0;
 
+/// Hit thickness of every panel splitter in the shell (points).
+///
+/// The visible rule stays a crisp 1 pt line centred inside this target, so grabbing
+/// a panel edge never needs pixel-hunting. The timeline's auto-fit counts this
+/// height (see `timeline::geometry::TIMELINE_SPLITTER_HEIGHT`).
+pub const PANEL_SPLITTER_HIT: f32 = 10.0;
+
+/// A panel splitter with a [`PANEL_SPLITTER_HIT`] hit target and a 1 pt visible rule.
+///
+/// `vertical` is a vertical divider that drags horizontally.
+pub fn wide_splitter(
+    id: &'static str,
+    vertical: bool,
+    on_drag: impl Fn(&mut App, Phase, f32) + 'static,
+) -> El {
+    let p = palette();
+    let line = if vertical {
+        el().w(1.0).h_full().fill(p.line_strong)
+    } else {
+        el().h(1.0).w_full().fill(p.line_strong)
+    };
+    let mut e = el()
+        .key(id)
+        .role("separator")
+        .label("Resize panel")
+        .cursor(if vertical {
+            rune::Cursor::ResizeEw
+        } else {
+            rune::Cursor::ResizeNs
+        })
+        .hit()
+        .items_center()
+        .justify_center()
+        .hover_fill(p.line.alpha(0.35))
+        .press_fill(p.steel_soft)
+        .on_drag(move |s, d, _| {
+            let travel = if vertical { d.dx } else { d.dy };
+            on_drag(s, d.phase, travel);
+        })
+        .child(line);
+    e = if vertical {
+        e.w(PANEL_SPLITTER_HIT).h_full()
+    } else {
+        e.w_full().h(PANEL_SPLITTER_HIT)
+    };
+    e
+}
+
 /// The 48 pt header: project breadcrumb, save state, history, record and Export.
 pub fn header(app: &App) -> El {
     let p = palette();
     let project = app.store.project();
     let can_undo = app.store.can_undo();
     let can_redo = app.store.can_redo();
+    // Exporting an empty project would render a second of black video; the empty
+    // stage already offers Record/Import, so Export stays disabled until a clip lands.
+    let can_export = project.clips().next().is_some();
 
     let mut bar = row()
         .key("header")
@@ -110,13 +161,23 @@ pub fn header(app: &App) -> El {
         ))
         .child(divider())
         .child(record_button(app))
-        .child(ui::button_with_icon(
-            &icons::Download,
-            "Export",
-            Variant::Primary,
-            Size::Sm,
-            |s: &mut App| s.open_export(),
-        ));
+        .child(
+            ui::button_with_icon(
+                &icons::Download,
+                "Export",
+                Variant::Primary,
+                Size::Sm,
+                |s: &mut App| s.open_export(),
+            )
+            .key("header/export")
+            .disabled(!can_export)
+            .opacity(if can_export { 1.0 } else { 0.4 })
+            .help(if can_export {
+                "Export the project"
+            } else {
+                "Add a clip before exporting"
+            }),
+        );
     bar
 }
 
@@ -177,7 +238,7 @@ pub fn body(app: &App) -> El {
         .on_layout(|s: &mut App, rect: [f32; 4]| s.responsive_panel_width(rect[2]))
         .child(options_rail(app));
     if !app.collapse.media {
-        band = band.child(left_panel(app)).child(ui::splitter(
+        band = band.child(left_panel(app)).child(wide_splitter(
             "media-splitter",
             true,
             |s: &mut App, phase, dx| s.resize_panel(Panel::Media, phase, dx),
@@ -320,6 +381,7 @@ fn view_pill(
     label: &'static str,
     key: &'static str,
     active: bool,
+    enabled: bool,
     on_press: impl Fn(&mut App) + 'static,
 ) -> El {
     let p = palette();
@@ -327,6 +389,8 @@ fn view_pill(
         .role("button")
         .label(label)
         .focusable(true)
+        .disabled(!enabled)
+        .opacity(if enabled { 1.0 } else { 0.4 })
         .h(20.0)
         .px(7.0)
         .radius(5.0)
@@ -355,8 +419,19 @@ fn view_pill(
         )
 }
 
-fn preview_header(_app: &App) -> El {
+/// Whether a visual clip is live at `time` — the only moment Fill/Center have a
+/// canvas element to act on.
+fn has_visual_clip_at(app: &App, time: f64) -> bool {
+    app.store.project().clips().any(|clip| {
+        clip.kind != ezdit_model::ClipKind::Audio
+            && time >= clip.start
+            && time < clip.start + clip.duration
+    })
+}
+
+fn preview_header(app: &App) -> El {
     let p = palette();
+    let canvas_enabled = has_visual_clip_at(app, app.transport.time());
     row()
         .key("preview/header")
         .h(PANEL_HEADER_H)
@@ -378,13 +453,18 @@ fn preview_header(_app: &App) -> El {
             row()
                 .key("preview/zoom")
                 .gap(2.0)
-                .child(view_pill("Fill", "preview/fill", false, |s: &mut App| {
-                    s.preview_fill();
-                }))
+                .child(view_pill(
+                    "Fill",
+                    "preview/fill",
+                    false,
+                    canvas_enabled,
+                    |s: &mut App| s.preview_fill(),
+                ))
                 .child(view_pill(
                     "Center",
                     "preview/center",
                     false,
+                    canvas_enabled,
                     |s: &mut App| s.preview_center(),
                 )),
         )
@@ -408,6 +488,9 @@ fn transport_bar(app: &App) -> El {
         .key("transport")
         .h(34.0)
         .px(10.0)
+        // Extra right breathing room so the duration timecode never kisses the
+        // window edge at narrow widths.
+        .pr(18.0)
         .gap(8.0)
         .items_center()
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line)

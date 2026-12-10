@@ -125,6 +125,31 @@ pub fn merge_sfx_rows(mut layout: TrackLayout, tracks: &[Track]) -> TrackLayout 
     layout
 }
 
+/// Moves the `AUDIO` strip above the audio track rows, mirroring how the `VIDEO`
+/// strip already sits above the video rows.
+///
+/// The editor layout stacks the strip after the audio rows (`bottom_top`); this
+/// reorder swaps the strip height with the audio rows so the strip becomes the
+/// first row of the audio group. `captions_top` and `total_height` are unchanged:
+/// the strip and the rows merely trade places. The strip height is recovered as
+/// `captions_top - bottom_top`, which every merge step preserves.
+#[must_use]
+pub fn audio_strip_above_audio_rows(mut layout: TrackLayout) -> TrackLayout {
+    let strip_height = layout.captions_top - layout.bottom_top;
+    if strip_height <= 0.0 {
+        return layout;
+    }
+    let strip_top = layout.audio_top;
+    for row in &mut layout.rows {
+        if row.kind == TrackKind::Audio {
+            row.top += strip_height;
+        }
+    }
+    layout.bottom_top = strip_top;
+    layout.audio_top = strip_top + strip_height;
+    layout
+}
+
 /// The exact stacked lane height: layout rows plus any extra the unified TEXT lane
 /// needs beyond the captions row already counted in `layout.total_height`.
 ///
@@ -251,6 +276,10 @@ pub fn fade_drag_value(origin_fade: f64, dx: f32, pixels_per_second: f64, is_sta
 // Responsive auto-fit timeline height
 // ---------------------------------------------------------------------------------------------
 
+/// Height of the timeline panel's splitter hit target. This is height the panel
+/// spends before the toolbar, so the auto-fit must count it or the TEXT lane at
+/// the bottom edge is clipped by exactly this much.
+pub const TIMELINE_SPLITTER_HEIGHT: f64 = crate::shell::PANEL_SPLITTER_HIT as f64;
 /// Breathing room below the last lane when the timeline auto-fits the window.
 pub const TIMELINE_BREATHING: f64 = 8.0;
 /// The auto-fitted timeline never exceeds this fraction of the window height.
@@ -260,15 +289,18 @@ pub const TIMELINE_PREVIEW_RESERVE: f64 = 280.0;
 /// Floor for the auto-fitted timeline height.
 pub const TIMELINE_AUTO_MIN: f64 = 200.0;
 
-/// Height that shows every lane without vertical scrolling: toolbar + ruler + lane stack +
-/// breathing room, capped at the tighter of [`TIMELINE_WINDOW_FRACTION`] of the window and the
-/// window minus [`TIMELINE_PREVIEW_RESERVE`], then clamped to
+/// Height that shows every lane without vertical scrolling: splitter + toolbar + ruler +
+/// lane stack + breathing room, capped at the tighter of [`TIMELINE_WINDOW_FRACTION`] of the
+/// window and the window minus [`TIMELINE_PREVIEW_RESERVE`], then clamped to
 /// `[TIMELINE_AUTO_MIN, TIMELINE_MAX]`. A non-positive window height means "unknown", so the
 /// needed height wins.
 #[must_use]
 pub fn auto_timeline_height(content_height: f64, window_height: f32) -> f32 {
-    let needed =
-        TIMELINE_TOOLBAR_HEIGHT + RULER_HEIGHT + content_height.max(0.0) + TIMELINE_BREATHING;
+    let needed = TIMELINE_SPLITTER_HEIGHT
+        + TIMELINE_TOOLBAR_HEIGHT
+        + RULER_HEIGHT
+        + content_height.max(0.0)
+        + TIMELINE_BREATHING;
     let capped = if window_height.is_finite() && window_height > 0.0 {
         let window = f64::from(window_height);
         let ceiling = (window - TIMELINE_PREVIEW_RESERVE)
@@ -452,11 +484,66 @@ mod tests {
     }
 
     #[test]
+    fn audio_strip_sits_above_the_audio_rows() {
+        let tracks = [
+            Track {
+                id: ezdit_model::TrackId::from("v1"),
+                kind: TrackKind::Video,
+                name: "Video 1".to_owned(),
+                muted: false,
+                locked: false,
+                clips: Vec::new(),
+                extra: Default::default(),
+            },
+            Track {
+                id: ezdit_model::TrackId::from("a1"),
+                kind: TrackKind::Audio,
+                name: "Audio 1".to_owned(),
+                muted: false,
+                locked: false,
+                clips: Vec::new(),
+                extra: Default::default(),
+            },
+        ];
+        let layout = ezdit_editor::layout_tracks(
+            &tracks,
+            ezdit_editor::TimelineDensityName::Normal,
+            ezdit_editor::TimelineLaneVisibility::default(),
+        );
+        // The editor stacks the strip below the audio row; the reorder flips them.
+        assert!(
+            layout.bottom_top > layout.audio_top,
+            "strip starts below audio"
+        );
+        let reordered = audio_strip_above_audio_rows(layout.clone());
+        let audio_row = reordered
+            .rows
+            .iter()
+            .find(|row| row.track_id.as_str() == "a1")
+            .expect("audio row");
+        assert_eq!(
+            reordered.bottom_top, layout.audio_top,
+            "AUDIO strip takes the first audio row's place"
+        );
+        assert!(
+            audio_row.top >= reordered.bottom_top,
+            "Audio 1 renders below the AUDIO strip"
+        );
+        assert_eq!(
+            audio_row.top,
+            layout.audio_top + (layout.captions_top - layout.bottom_top),
+            "the audio row shifts down by exactly the strip height"
+        );
+        assert_eq!(reordered.captions_top, layout.captions_top);
+        assert_eq!(reordered.total_height, layout.total_height);
+    }
+
+    #[test]
     fn auto_height_fits_every_lane_until_the_window_cap() {
-        // Needed: 36 toolbar + 28 ruler + 262 lanes + 8 breathing = 334.
+        // Needed: 10 splitter + 36 toolbar + 28 ruler + 262 lanes + 8 breathing = 344.
         let fitted = auto_timeline_height(262.0, 900.0);
         assert!(
-            (fitted - 334.0).abs() < 0.01,
+            (fitted - 344.0).abs() < 0.01,
             "fits content exactly: {fitted}"
         );
         // Small window: capped so the preview keeps its reserve (500 - 280 = 220).

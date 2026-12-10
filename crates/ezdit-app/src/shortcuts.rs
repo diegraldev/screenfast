@@ -28,6 +28,8 @@ pub enum Action {
     Undo,
     /// Redo the next edit.
     Redo,
+    /// Flush autosave now.
+    Save,
     /// Import media.
     Import,
     /// Generate captions with Whisper.
@@ -77,6 +79,11 @@ pub fn action_for(event: &KeyEvent) -> Option<Action> {
         Key::Command('j') => Some(Action::ToggleTimeline),
         Key::Command('z') if mods.shift => Some(Action::Redo),
         Key::Command('z') => Some(Action::Undo),
+        Key::Command('y') if !mods.shift => Some(Action::Redo),
+        // Off macOS Ctrl+Y *is* `Command('y')`; on macOS it arrives as plain text
+        // with the Ctrl modifier, so accept that form too.
+        Key::Text(text) if text == "y" && mods.ctrl && !mods.cmd => Some(Action::Redo),
+        Key::Command('s') => Some(Action::Save),
         Key::Command('o') => Some(Action::Import),
         Key::Command('c') if mods.shift => Some(Action::Captions),
         Key::Command('v') if mods.shift => Some(Action::Voiceover),
@@ -118,11 +125,19 @@ pub fn cheatsheet() -> Vec<Shortcut> {
             action: "Import media",
         },
         Shortcut {
+            keys: label(&["Mod", "S"]),
+            action: "Save now",
+        },
+        Shortcut {
             keys: label(&["Mod", "Z"]),
             action: "Undo",
         },
         Shortcut {
             keys: label(&["Mod", "Shift", "Z"]),
+            action: "Redo",
+        },
+        Shortcut {
+            keys: label(&["Ctrl", "Y"]),
             action: "Redo",
         },
         Shortcut {
@@ -189,6 +204,23 @@ mod tests {
         assert_eq!(action_for(&event(Key::Command('k'))), Some(Action::Palette));
         assert_eq!(action_for(&event(Key::Command('e'))), Some(Action::Export));
         assert_eq!(action_for(&event(Key::Command('z'))), Some(Action::Undo));
+    }
+
+    #[test]
+    fn ctrl_y_and_mod_s() {
+        assert_eq!(action_for(&event(Key::Command('y'))), Some(Action::Redo));
+        assert_eq!(action_for(&event(Key::Command('s'))), Some(Action::Save));
+        let ctrl_y = KeyEvent {
+            key: Key::Text("y".into()),
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        };
+        assert_eq!(action_for(&ctrl_y), Some(Action::Redo));
+        // Plain "y" and "s" typing are not chords (the timeline owns bare "s").
+        assert_eq!(action_for(&event(Key::Text("y".into()))), None);
+        assert_eq!(action_for(&event(Key::Text("s".into()))), None);
     }
 
     #[test]

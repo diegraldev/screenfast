@@ -252,10 +252,14 @@ fn grid<S: MediaHost>(media: &MediaLibrary) -> El {
 fn empty_state<S: MediaHost>(media: &MediaLibrary) -> El {
     let p = palette();
     let filtered = !media.assets.is_empty();
+    // A truly empty library sits beside the stage's welcome hero, which already
+    // offers the big Record/Import actions — keep this bin's hint compact and
+    // quiet instead of shouting a second primary button at the same moment.
+    // A filtered-empty bin has no such hero, so it keeps the full-size state.
     col()
         .key("media/empty")
         .w_full()
-        .min_h(220.0)
+        .min_h(if filtered { 220.0 } else { 150.0 })
         .padding(12.0)
         .gap(7.0)
         .items_center()
@@ -297,7 +301,7 @@ fn empty_state<S: MediaHost>(media: &MediaLibrary) -> El {
             ui::button_with_icon(
                 &icons::Upload,
                 "Import media",
-                Variant::Primary,
+                Variant::Secondary,
                 Size::Sm,
                 |s: &mut S| s.media_mut().request_import(),
             )

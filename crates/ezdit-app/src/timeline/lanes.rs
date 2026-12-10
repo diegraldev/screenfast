@@ -27,6 +27,8 @@ use super::{
 /// this row only carries editing and zoom tools so the two bars never repeat each other.
 pub(super) fn toolbar(app: &App) -> El {
     let p = palette();
+    let can_split = super::can_split(app);
+    let can_delete = super::can_delete(app);
     row()
         .key("timeline/toolbar")
         .w_full()
@@ -42,7 +44,9 @@ pub(super) fn toolbar(app: &App) -> El {
                 Size::Sm,
                 |s: &mut App| super::split_at_playhead(s),
             )
-            .key("timeline/toolbar/split"),
+            .key("timeline/toolbar/split")
+            .disabled(!can_split)
+            .opacity(if can_split { 1.0 } else { 0.35 }),
         )
         .child(
             ui::icon_button(
@@ -51,7 +55,9 @@ pub(super) fn toolbar(app: &App) -> El {
                 Size::Sm,
                 |s: &mut App| super::delete_selected(s),
             )
-            .key("timeline/toolbar/delete"),
+            .key("timeline/toolbar/delete")
+            .disabled(!can_delete)
+            .opacity(if can_delete { 1.0 } else { 0.35 }),
         )
         .child(snap_toggle(app))
         .child(el().grow(1.0))

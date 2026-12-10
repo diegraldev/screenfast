@@ -95,6 +95,17 @@ pub struct Perf {
     pub frame_ms: f32,
     /// Whether the overlay is mounted.
     pub open: bool,
+    /// Clock of the last overlay refresh; the overlay redraws at ~4 Hz, not per poll.
+    pub last_refresh: f64,
+}
+
+/// Refresh interval for the perf overlay (~4 Hz).
+pub const PERF_REFRESH_SECS: f64 = 0.25;
+
+/// Whether the perf overlay is due a redraw at `clock` given its last refresh.
+#[must_use]
+pub fn perf_due(open: bool, last_refresh: f64, clock: f64) -> bool {
+    open && clock - last_refresh >= PERF_REFRESH_SECS
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -483,11 +494,16 @@ impl App {
     }
 
     /// Keeps the options panel generous on first layout, then respects the splitter.
+    ///
+    /// The automatic width never exceeds the default 360 pt, however wide the
+    /// window gets, so the preview stage keeps its breathing room on large
+    /// displays. Manual splitter drags may still widen the panel to
+    /// [`metrics::MEDIA_MAX`] (see [`Self::resize_panel`]).
     pub fn responsive_panel_width(&mut self, window_width: f32) {
         if !self.media_w_auto {
             return;
         }
-        let target = (window_width * 0.25).clamp(metrics::MEDIA_MIN, metrics::MEDIA_MAX);
+        let target = (window_width * 0.25).clamp(metrics::MEDIA_MIN, metrics::MEDIA_W);
         if (target - self.media_w).abs() > 0.5 {
             self.media_w = target;
         }
@@ -539,7 +555,17 @@ impl App {
     }
 
     /// Opens the export dialog and probes this machine's encoders.
+    ///
+    /// An empty project has nothing to render, so the dialog never opens for one
+    /// (the header button is disabled too; this guards the shortcut and palette).
     pub fn open_export(&mut self) {
+        if self.store.project().clips().next().is_none() {
+            self.toast_info(
+                "Nothing to export",
+                "Import or record a clip first, then export.",
+            );
+            return;
+        }
         self.export_open = true;
         self.export_state.duration = self.store.project().duration();
         self.export_state.open();
@@ -2940,7 +2966,11 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if app.toasts.tick(clock) {
         changed = true;
     }
-    if app.perf.open {
+    // The perf overlay only needs ~4 Hz: redrawing it on every poll tick forced a
+    // full view rebuild at display rate for a handful of numbers.
+    if perf_due(app.perf.open, app.perf.last_refresh, clock) {
+        app.perf.last_refresh = clock;
+        tx.wake_after(std::time::Duration::from_secs_f64(PERF_REFRESH_SECS));
         changed = true;
     }
     let dpr = f64::from(tx.scale());
@@ -2986,13 +3016,23 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         || app.project_menu_open
         || app.project_menu_state.open
         || app.open_select.is_some();
-    if !overlay && app.preview.handle_key(event, &mut app.store) {
+    // A focused text field (caption/keystroke editor, rename, dialog inputs) owns
+    // plain typing: Space must insert a space and "?" must type, never toggle
+    // playback or open the cheatsheet. Modifier chords (hence Save/Redo) still run.
+    let text_focused = tx.text_focused();
+    if !overlay && !text_focused && app.preview.handle_key(event, &mut app.store) {
         tx.request_poll();
         return true;
     }
     let Some(action) = shortcuts::action_for(event) else {
         return false;
     };
+    if text_focused
+        && (action == Action::TogglePlay
+            || (action == Action::Cheatsheet && matches!(event.key, rune::Key::Text(_))))
+    {
+        return false;
+    }
     if overlay && !matches!(action, Action::Dismiss | Action::Palette) {
         return false;
     }
@@ -3014,7 +3054,14 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         Action::ToggleMedia => app.toggle_media(),
         Action::ToggleInspector => app.toggle_inspector(),
         Action::ToggleTimeline => app.toggle_timeline(),
-        Action::TogglePerf => app.perf.open = !app.perf.open,
+        Action::TogglePerf => {
+            app.perf.open = !app.perf.open;
+            app.perf.last_refresh = app.last_clock;
+            if app.perf.open {
+                tx.wake_after(std::time::Duration::from_secs_f64(PERF_REFRESH_SECS));
+            }
+        }
+        Action::Save => app.save_now(),
         Action::Undo => app.undo(),
         Action::Redo => app.redo(),
         Action::Import => app.import_media(),
@@ -3117,6 +3164,38 @@ mod tests {
         let mut rt = Runtime::new(App::new(), view, (width, height), Env::new(true, 1.0));
         rt.frame(0.0);
         rt
+    }
+
+    #[test]
+    fn perf_overlay_refreshes_at_about_four_hertz() {
+        assert!(!perf_due(false, 0.0, 10.0), "closed overlay never redraws");
+        assert!(!perf_due(true, 1.0, 1.1), "too soon after the last refresh");
+        assert!(!perf_due(true, 1.0, 1.24), "just under the interval");
+        assert!(perf_due(true, 1.0, 1.25), "due at the interval");
+        assert!(perf_due(true, 1.0, 2.0), "due after the interval");
+    }
+
+    #[test]
+    fn auto_left_panel_width_caps_at_360_but_manual_drag_reaches_460() {
+        let mut app = App::new();
+        app.media_w_auto = true;
+        app.responsive_panel_width(1920.0);
+        assert_eq!(app.media_w, 360.0, "auto width never squeezes the stage");
+        // Manual drag (splitter press clears auto) still allows the full range.
+        app.resize_panel(shell::Panel::Media, Phase::Down, 0.0);
+        app.resize_panel(shell::Panel::Media, Phase::Move, 500.0);
+        assert_eq!(app.media_w, 460.0, "manual drag keeps the 460 pt ceiling");
+    }
+
+    #[test]
+    fn export_refuses_an_empty_project() {
+        let mut rt = runtime(1280.0, 800.0);
+        rt.update(|state, _| {
+            state.store = Store::new(Project::blank(ProjectId::from("empty"), "Untitled"));
+            state.open_export();
+        });
+        assert!(!rt.state.export_open, "no export dialog without clips");
+        assert!(!rt.state.export_state.open);
     }
 
     #[test]
