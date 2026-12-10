@@ -10,6 +10,7 @@
 //! instead of recompiling a copy of the modules.
 
 pub mod app;
+pub mod cli;
 pub mod command_palette;
 pub mod dialogs;
 pub mod engines;
