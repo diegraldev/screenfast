@@ -144,6 +144,30 @@ impl Nv12Pipeline {
         self.frame_bytes
     }
 
+    /// `(width, height)` this pipeline was built for.
+    #[must_use]
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Drops every in-flight slot so the pipeline can be reused after a failed
+    /// encode attempt (e.g. before retrying with the next encoder candidate).
+    /// Waits for the GPU first, so no map callback can fire into a reused slot.
+    pub fn reset(&mut self) {
+        let _ = self.wait_idle();
+        for slot in &mut self.slots {
+            if slot.in_flight
+                && slot.mapped.done.load(Ordering::SeqCst) == 1
+                && !slot.mapped.failed.load(Ordering::SeqCst)
+            {
+                slot.staging.unmap();
+            }
+            slot.in_flight = false;
+            slot.mapped.done.store(0, Ordering::SeqCst);
+            slot.mapped.failed.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// Index of a slot that is not in flight, if any.
     #[must_use]
     pub fn free_slot(&self) -> Option<usize> {

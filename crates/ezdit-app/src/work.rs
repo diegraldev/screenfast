@@ -15,8 +15,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use ezdit_audio::PlaybackEngine;
 use ezdit_core::{AssetId, ProjectId};
 use ezdit_export::{
-    CancelToken, CapabilityOptions, ExportCallbacks, ExportOptions, ExportProgress, ExportSettings,
-    ExportTarget, probe_capabilities,
+    CancelToken, CapabilityOptions, ExportCallbacks, ExportFormat, ExportOptions, ExportProgress,
+    ExportSettings, ExportTarget, probe_capabilities,
 };
 use ezdit_media::MediaEngine;
 use ezdit_ml::hex::{HexClient, HexError, HexStatus};
@@ -401,11 +401,17 @@ pub fn spawn_export_probe(
     options: CapabilityOptions,
 ) {
     spawn_thread("ezdit-export-probe", move || {
+        // The dialog needs every codec tile lit up, so it opts into the full scan;
+        // the export path itself probes lazily and stops at the first verified encoder.
+        let mut options = options;
+        options.full_probe = Some(true);
         let probed = probe_capabilities(&options);
         let mut capabilities = DialogCapabilities {
             h264: false,
             hevc: false,
             av1: false,
+            gif: false,
+            encoder_badge: "Software",
         };
         for candidate in &probed.candidates {
             if !candidate.video_supported {
@@ -415,8 +421,13 @@ pub fn spawn_export_probe(
                 "h264" => capabilities.h264 = true,
                 "hevc" => capabilities.hevc = true,
                 "av1" => capabilities.av1 = true,
+                "gif" => capabilities.gif = true,
                 _ => {}
             }
+        }
+        if let Some(chosen) = &probed.chosen {
+            capabilities.encoder_badge =
+                hardware_badge(&chosen.encoder, &chosen.hardware_acceleration);
         }
         let _ = events.send(WorkerEvent::ExportCapabilitiesReady {
             generation,
@@ -436,6 +447,28 @@ pub fn spawn_export(
     cancel: CancelToken,
 ) {
     spawn_thread("ezdit-export", move || {
+        let mut settings = settings;
+        // The GIF preset renames the output to `.gif`; honour that here so a GIF
+        // export stays a GIF even though the shell defaults the format to MP4.
+        let target_is_gif = settings
+            .filename
+            .as_deref()
+            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".gif"))
+            || matches!(
+                settings.target.as_ref(),
+                Some(ExportTarget::File { path }) if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+            );
+        if target_is_gif {
+            settings.format = Some(ExportFormat::Gif);
+        }
+        // Captions on by default when the project has any and no explicit choice
+        // was made (the dialog toggle writes an explicit Some(false) to opt out).
+        if settings.export_captions.is_none()
+            && !project.captions.is_empty()
+            && settings.format != Some(ExportFormat::Gif)
+        {
+            settings.export_captions = Some(true);
+        }
         if let Some(ExportTarget::File { path }) = settings.target.as_ref()
             && let Some(parent) = path.parent()
             && let Err(error) = std::fs::create_dir_all(parent)
@@ -474,6 +507,11 @@ pub fn spawn_export(
         };
         match ezdit_export::export_project(&project, &options, &callbacks) {
             Ok(result) => {
+                tracing::info!(
+                    probe_ms = result.timings.probe_ms,
+                    gpu_init_ms = result.timings.gpu_init_ms,
+                    "export finished"
+                );
                 let _ = events.send(WorkerEvent::ExportDone {
                     generation,
                     summary: ExportSummary {
@@ -498,12 +536,37 @@ pub fn spawn_export(
 
 fn codec_from_name(name: &str) -> Codec {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("hevc") || lower.contains("265") {
+    if lower.contains("gif") {
+        Codec::Gif
+    } else if lower.contains("hevc") || lower.contains("265") {
         Codec::Hevc
     } else if lower.contains("av1") {
         Codec::Av1
     } else {
         Codec::H264
+    }
+}
+
+/// Human-readable hardware badge for the export dialog, e.g. `"Hardware · NVENC"`.
+fn hardware_badge(encoder: &str, hardware_acceleration: &str) -> &'static str {
+    if hardware_acceleration != "prefer-hardware" {
+        return "Software";
+    }
+    let lower = encoder.to_ascii_lowercase();
+    if lower.contains("nvenc") {
+        "Hardware · NVENC"
+    } else if lower.contains("qsv") {
+        "Hardware · Quick Sync"
+    } else if lower.contains("vaapi") {
+        "Hardware · VAAPI"
+    } else if lower.contains("amf") {
+        "Hardware · AMD AMF"
+    } else if lower.contains("videotoolbox") {
+        "Hardware · VideoToolbox"
+    } else if lower.contains("vulkan") {
+        "Hardware · Vulkan"
+    } else {
+        "Hardware"
     }
 }
 
@@ -751,6 +814,26 @@ pub fn spawn_audio_engine(events: Sender<WorkerEvent>, engine: Arc<MediaEngine>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_badge_is_human_readable() {
+        assert_eq!(
+            hardware_badge("h264_nvenc", "prefer-hardware"),
+            "Hardware · NVENC"
+        );
+        assert_eq!(
+            hardware_badge("h264_qsv", "prefer-hardware"),
+            "Hardware · Quick Sync"
+        );
+        assert_eq!(hardware_badge("libx264", "prefer-software"), "Software");
+        assert_eq!(hardware_badge("gif", "prefer-software"), "Software");
+    }
+
+    #[test]
+    fn gif_results_map_to_the_gif_codec() {
+        assert_eq!(codec_from_name("gif"), Codec::Gif);
+        assert_eq!(codec_from_name("h264"), Codec::H264);
+    }
 
     #[test]
     fn open_url_command_targets_the_platform() {

@@ -23,20 +23,36 @@ pub enum Preset {
     Web,
     /// 1080×1920, 9:16, 60 fps for social crops.
     Vertical,
+    /// 1080×1080, 1:1, 60 fps square crop for feeds.
+    Square,
+    /// 1280×720, 16:9, 30 fps smaller/faster HD.
+    Hd720,
     /// 3840×2160, 16:9, 30 fps for archival masters.
     Archive,
+    /// Animated GIF capped at 720p / 15 fps for READMEs and social posts.
+    Gif,
 }
 
 impl Preset {
-    /// Every preset, in display order.
-    pub const ALL: [Self; 3] = [Self::Web, Self::Vertical, Self::Archive];
+    /// Every preset, in display order (rendered three per row).
+    pub const ALL: [Self; 6] = [
+        Self::Web,
+        Self::Vertical,
+        Self::Square,
+        Self::Hd720,
+        Self::Archive,
+        Self::Gif,
+    ];
 
     /// Short title on the tile.
     pub fn label(self) -> &'static str {
         match self {
             Self::Web => "1080p",
             Self::Vertical => "Vertical",
+            Self::Square => "Square",
+            Self::Hd720 => "720p",
             Self::Archive => "4K",
+            Self::Gif => "GIF",
         }
     }
 
@@ -45,7 +61,10 @@ impl Preset {
         match self {
             Self::Web => "16:9 · 60 fps",
             Self::Vertical => "9:16 · 60 fps",
+            Self::Square => "1:1 · 60 fps",
+            Self::Hd720 => "16:9 · 30 fps",
             Self::Archive => "16:9 · 30 fps",
+            Self::Gif => "≤720p · 15 fps · loop",
         }
     }
 
@@ -54,23 +73,42 @@ impl Preset {
         match self {
             Self::Web => (1920, 1080),
             Self::Vertical => (1080, 1920),
+            Self::Square => (1080, 1080),
+            Self::Hd720 => (1280, 720),
             Self::Archive => (3840, 2160),
+            Self::Gif => (1280, 720),
         }
     }
 
     /// Output frame rate.
     pub fn fps(self) -> u32 {
         match self {
-            Self::Web | Self::Vertical => 60,
-            Self::Archive => 30,
+            Self::Web | Self::Vertical | Self::Square => 60,
+            Self::Hd720 | Self::Archive => 30,
+            Self::Gif => 15,
         }
+    }
+
+    /// True for the animated-GIF preset.
+    #[must_use]
+    pub fn is_gif(self) -> bool {
+        self == Self::Gif
+    }
+
+    /// File extension this preset writes (the file name follows the preset).
+    #[must_use]
+    pub fn extension(self) -> &'static str {
+        if self.is_gif() { "gif" } else { "mp4" }
     }
 
     fn id(self) -> &'static str {
         match self {
             Self::Web => "web",
             Self::Vertical => "vertical",
+            Self::Square => "square",
+            Self::Hd720 => "720p",
             Self::Archive => "archive",
+            Self::Gif => "gif",
         }
     }
 }
@@ -85,10 +123,14 @@ pub enum Codec {
     Hevc,
     /// AV1: smallest files, newest hardware and players.
     Av1,
+    /// Animated GIF: not an encoder tile — it is chosen by the GIF preset and
+    /// reported back in [`Summary`] for GIF exports.
+    Gif,
 }
 
 impl Codec {
-    /// Every codec, best-compatibility first.
+    /// Every video codec tile, best-compatibility first. GIF has no tile; the
+    /// GIF preset selects it.
     pub const ALL: [Self; 3] = [Self::H264, Self::Hevc, Self::Av1];
 
     /// Display label.
@@ -97,6 +139,7 @@ impl Codec {
             Self::H264 => "H.264",
             Self::Hevc => "HEVC",
             Self::Av1 => "AV1",
+            Self::Gif => "GIF",
         }
     }
 
@@ -106,6 +149,7 @@ impl Codec {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
             Self::Av1 => "av1",
+            Self::Gif => "gif",
         }
     }
 
@@ -114,6 +158,7 @@ impl Codec {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
             Self::Av1 => "av1",
+            Self::Gif => "gif",
         }
     }
 }
@@ -127,6 +172,11 @@ pub struct Capabilities {
     pub hevc: bool,
     /// Whether AV1 is available.
     pub av1: bool,
+    /// Whether the native GIF encoder is available (present in any FFmpeg build).
+    pub gif: bool,
+    /// Human-readable hardware badge for the section header, e.g.
+    /// `"Hardware · NVENC"` or `"Software"`.
+    pub encoder_badge: &'static str,
 }
 
 impl Default for Capabilities {
@@ -135,6 +185,8 @@ impl Default for Capabilities {
             h264: true,
             hevc: false,
             av1: false,
+            gif: true,
+            encoder_badge: "Software",
         }
     }
 }
@@ -146,7 +198,15 @@ impl Capabilities {
             Codec::H264 => self.h264,
             Codec::Hevc => self.hevc,
             Codec::Av1 => self.av1,
+            Codec::Gif => self.gif,
         }
+    }
+
+    /// The hardware badge shown next to the Encoder heading, e.g.
+    /// `"Hardware · NVENC"` or `"Software"`.
+    #[must_use]
+    pub fn badge(self) -> &'static str {
+        self.encoder_badge
     }
 
     /// The codec to start on: H.264 when present, otherwise the first supported one.
@@ -282,6 +342,11 @@ pub struct ExportState {
     pub result: Option<Summary>,
     /// Last error, already user-readable.
     pub error: Option<String>,
+    /// Whether the project has captions (the `.srt` sidecar toggle is only
+    /// shown, enabled, when this is true). Set by the app when opening the card.
+    pub has_captions: bool,
+    /// Whether to also write a `<stem>.srt` sidecar next to the video.
+    pub export_captions: bool,
 }
 
 impl ExportState {
@@ -300,7 +365,37 @@ impl ExportState {
             progress: Progress::default(),
             result: None,
             error: None,
+            has_captions: false,
+            export_captions: true,
         }
+    }
+
+    /// Records whether the project has captions. The app calls this when opening
+    /// the card; hiding the toggle (and unticking it) follows when there are none.
+    pub fn set_has_captions(&mut self, has: bool) {
+        self.has_captions = has;
+        if !has {
+            self.export_captions = false;
+        }
+    }
+
+    /// True when the GIF preset is selected.
+    #[must_use]
+    pub fn is_gif(&self) -> bool {
+        self.preset.is_gif()
+    }
+
+    /// `"GIF"` for the GIF preset, otherwise `"MP4"`.
+    #[must_use]
+    pub fn format_name(&self) -> &'static str {
+        if self.is_gif() { "GIF" } else { "MP4" }
+    }
+
+    /// Whether an `.srt` sidecar should be written: captions exist, the toggle
+    /// is on, and the output is a video container (GIF has no caption track).
+    #[must_use]
+    pub fn wants_subtitles(&self) -> bool {
+        self.has_captions && self.export_captions && !self.is_gif()
     }
 
     /// Opens the card and re-arms the setup phase.
@@ -347,7 +442,22 @@ impl ExportState {
     /// [`Msg::ChooseOutput`] itself (worker, file manager, native picker).
     pub fn apply(&mut self, msg: Msg) {
         match msg {
-            Msg::SelectPreset(preset) => self.preset = preset,
+            Msg::SelectPreset(preset) => {
+                self.preset = preset;
+                if preset.is_gif() {
+                    self.codec = Codec::Gif;
+                } else if self.codec == Codec::Gif {
+                    self.codec = self.capabilities.preferred();
+                }
+                // The file name follows the preset: `.gif` for GIF, `.mp4` otherwise.
+                let name = with_extension(&self.filename.text.clone(), preset.extension());
+                self.filename = TextEdit::new(name);
+            }
+            Msg::ToggleCaptions(on) => {
+                if self.has_captions {
+                    self.export_captions = on;
+                }
+            }
             Msg::SelectQuality(quality) => self.quality = quality,
             Msg::SelectCodec(codec) => {
                 if self.capabilities.supports(codec) {
@@ -399,6 +509,8 @@ pub enum Msg {
     SelectPreset(Preset),
     /// Pick a quality.
     SelectQuality(Quality),
+    /// Toggle the `.srt` captions sidecar (ignored when the project has no captions).
+    ToggleCaptions(bool),
     /// Pick an encoder; ignored when the probe did not find it.
     SelectCodec(Codec),
     /// Start encoding the current settings.
@@ -449,6 +561,19 @@ pub fn default_filename(project_name: &str) -> String {
     }
 }
 
+/// Replaces a known video/GIF extension (case-insensitively) with `extension`.
+fn with_extension(name: &str, extension: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let stem = [".mp4", ".webm", ".mov", ".mkv", ".gif"]
+        .iter()
+        .find(|suffix| lower.ends_with(**suffix))
+        .map_or(trimmed, |suffix| &trimmed[..trimmed.len() - suffix.len()])
+        .trim_end();
+    let stem = if stem.is_empty() { "untitled" } else { stem };
+    format!("{stem}.{extension}")
+}
+
 /// Renders the card. `None` while closed.
 ///
 /// `edit` resolves the editable file name; `on` receives every [`Msg`], `close` dismisses.
@@ -479,17 +604,21 @@ fn setup_body<S: 'static>(
     let p = palette();
     let (width, height) = state.size();
 
-    let mut presets = row().w_full().gap(6.0);
-    for preset in Preset::ALL {
-        let handler = on.clone();
-        presets = presets.child(common::option_tile(
-            format!("export/preset/{}", preset.id()),
-            preset.label(),
-            preset.hint(),
-            preset == state.preset,
-            true,
-            move |s| handler(s, Msg::SelectPreset(preset)),
-        ));
+    let mut presets = col().w_full().gap(6.0);
+    for chunk in Preset::ALL.chunks(3) {
+        let mut preset_row = row().w_full().gap(6.0);
+        for &preset in chunk {
+            let handler = on.clone();
+            preset_row = preset_row.child(common::option_tile(
+                format!("export/preset/{}", preset.id()),
+                preset.label(),
+                preset.hint(),
+                preset == state.preset,
+                true,
+                move |s| handler(s, Msg::SelectPreset(preset)),
+            ));
+        }
+        presets = presets.child(preset_row);
     }
 
     let mut codecs = row().w_full().gap(6.0);
@@ -502,7 +631,7 @@ fn setup_body<S: 'static>(
             if supported {
                 "Available"
             } else {
-                "Not on this GPU"
+                "Unavailable on this device"
             },
             codec == state.codec,
             supported,
@@ -582,6 +711,28 @@ fn setup_body<S: 'static>(
                 .on_edit(edit),
         );
 
+    let captions_toggle = on.clone();
+    let captions_row = if state.is_gif() {
+        text("GIF exports have no caption track — export MP4 for an .srt sidecar.")
+            .font(TextStyle::new(10.0, 430.0))
+            .color(p.faint)
+            .wrap()
+    } else if state.has_captions {
+        keyed(
+            "export/captions",
+            ui::toggle(
+                "Export captions (.srt)",
+                state.export_captions,
+                move |s, on| captions_toggle(s, Msg::ToggleCaptions(on)),
+            ),
+        )
+    } else {
+        text("No captions yet — add captions to export an .srt sidecar.")
+            .font(TextStyle::new(10.0, 430.0))
+            .color(p.faint)
+            .wrap()
+    };
+
     col()
         .w_full()
         .gap(12.0)
@@ -612,10 +763,11 @@ fn setup_body<S: 'static>(
                         )
                         .child(
                             text(format!(
-                                "{} · {}×{} · MP4 · {}",
+                                "{} · {}×{} · {} · {}",
                                 common::clock(state.duration),
                                 width,
                                 height,
+                                state.format_name(),
                                 state.codec.label()
                             ))
                             .font(TextStyle::new(10.0, 430.0))
@@ -633,15 +785,23 @@ fn setup_body<S: 'static>(
                 .items_center()
                 .child(common::section("Encoder"))
                 .child(
-                    text(format!(
-                        "{} probed on this device",
-                        state.capabilities.count()
-                    ))
+                    text(if state.is_gif() {
+                        "Software · palette GIF".to_owned()
+                    } else {
+                        state.capabilities.badge().to_owned()
+                    })
                     .font(TextStyle::new(9.5, 430.0))
                     .color(p.faint),
                 ),
         )
-        .child(codecs)
+        .child(if state.is_gif() {
+            common::note(
+                "Animated GIF: adaptive palette, Bayer dithering and an infinite loop. \
+                 Capped at 720p and 15 fps, with no audio track.",
+            )
+        } else {
+            codecs
+        })
         .child(
             row()
                 .w_full()
@@ -672,6 +832,7 @@ fn setup_body<S: 'static>(
                         ),
                 ),
         )
+        .child(captions_row)
         .child(common::field("File name", filename))
         .child(common::field("Output folder", path_row))
         .child(common::stat_row(vec![
@@ -825,13 +986,18 @@ fn footer<S: 'static>(
     let again = on.clone();
     let reveal = on.clone();
     let retry = on.clone();
+    let start_label = if state.is_gif() {
+        "Export GIF"
+    } else {
+        "Export MP4"
+    };
     match state.phase {
         Phase::Setup => row()
             .w_full()
             .items_center()
             .gap(8.0)
             .child(
-                text("MP4 · deterministic render")
+                text(format!("{} · deterministic render", state.format_name()))
                     .font(TextStyle::new(10.0, 430.0))
                     .color(p.faint)
                     .truncate(),
@@ -844,7 +1010,7 @@ fn footer<S: 'static>(
                 "export/start",
                 ui::button_with_icon(
                     &crate::icons::Download,
-                    "Export MP4",
+                    start_label,
                     Variant::Primary,
                     Size::Sm,
                     move |s| start(s, Msg::Start),
@@ -951,6 +1117,8 @@ mod tests {
                 h264: true,
                 hevc: true,
                 av1: false,
+                gif: true,
+                encoder_badge: "Hardware · NVENC",
             },
         );
         let mut state = Harness {
@@ -985,6 +1153,8 @@ mod tests {
                 h264: true,
                 hevc: true,
                 av1: false,
+                gif: true,
+                encoder_badge: "Hardware · NVENC",
             },
         );
         let bytes = state.estimate_bytes();
@@ -1002,14 +1172,29 @@ mod tests {
             h264: false,
             hevc: true,
             av1: false,
+            gif: true,
+            encoder_badge: "Software",
         };
         assert_eq!(hevc_only.preferred(), Codec::Hevc);
+        assert!(hevc_only.supports(Codec::Gif));
         let none = Capabilities {
             h264: false,
             hevc: false,
             av1: false,
+            gif: false,
+            encoder_badge: "Software",
         };
         assert_eq!(none.preferred(), Codec::H264);
+        assert!(!none.supports(Codec::Gif));
+        assert_eq!(none.badge(), "Software");
+        assert_eq!(
+            Capabilities {
+                encoder_badge: "Hardware · NVENC",
+                ..Capabilities::default()
+            }
+            .badge(),
+            "Hardware · NVENC"
+        );
     }
 
     #[test]
@@ -1019,7 +1204,10 @@ mod tests {
             "dialog/Export video",
             "export/preset/web",
             "export/preset/vertical",
+            "export/preset/square",
+            "export/preset/720p",
             "export/preset/archive",
+            "export/preset/gif",
             "export/codec/h264",
             "export/codec/hevc",
             "export/codec/av1",
@@ -1034,10 +1222,62 @@ mod tests {
         assert_eq!(rt.state.export.preset, Preset::Vertical);
         assert_eq!(rt.state.export.size(), (1080, 1920));
 
+        tap(&mut rt, "export/preset/square");
+        assert_eq!(rt.state.export.size(), (1080, 1080));
+        tap(&mut rt, "export/preset/720p");
+        assert_eq!(rt.state.export.size(), (1280, 720));
+
         tap(&mut rt, "export/codec/av1");
         assert_eq!(rt.state.export.codec, Codec::H264, "the probe rejected AV1");
         tap(&mut rt, "export/codec/hevc");
         assert_eq!(rt.state.export.codec, Codec::Hevc);
+
+        // The GIF preset selects the GIF codec and renames the file to `.gif`;
+        // going back to a video preset restores H.264 + `.mp4`.
+        tap(&mut rt, "export/preset/gif");
+        assert_eq!(rt.state.export.preset, Preset::Gif);
+        assert!(rt.state.export.is_gif());
+        assert_eq!(rt.state.export.codec, Codec::Gif);
+        assert_eq!(rt.state.export.size(), (1280, 720));
+        assert_eq!(rt.state.export.preset.fps(), 15);
+        assert!(
+            rt.state.export.filename.text.ends_with(".gif"),
+            "{}",
+            rt.state.export.filename.text
+        );
+        tap(&mut rt, "export/preset/web");
+        assert_eq!(rt.state.export.codec, Codec::H264);
+        assert!(
+            rt.state.export.filename.text.ends_with(".mp4"),
+            "{}",
+            rt.state.export.filename.text
+        );
+    }
+
+    #[test]
+    fn captions_toggle_only_when_the_project_has_captions() {
+        let mut rt = runtime();
+        // No captions: no toggle, and the message cannot switch it on.
+        assert!(rt.find("export/captions").is_none());
+        rt.state.export.apply(Msg::ToggleCaptions(true));
+        assert!(!rt.state.export.wants_subtitles());
+
+        rt.update(|s, _| s.export.set_has_captions(true));
+        rt.frame(0.2);
+        assert!(rt.find("export/captions").is_some(), "toggle is laid out");
+        assert!(rt.find("toggle/Export captions (.srt)").is_some());
+        // Default is on once captions exist.
+        assert!(rt.state.export.export_captions);
+        assert!(rt.state.export.wants_subtitles());
+
+        tap(&mut rt, "toggle/Export captions (.srt)");
+        assert!(!rt.state.export.export_captions);
+        assert!(!rt.state.export.wants_subtitles());
+
+        // GIF exports never want a sidecar.
+        rt.state.export.apply(Msg::ToggleCaptions(true));
+        rt.state.export.apply(Msg::SelectPreset(Preset::Gif));
+        assert!(!rt.state.export.wants_subtitles());
     }
 
     #[test]

@@ -92,6 +92,9 @@ impl VideoEncoder {
             ExportContainer::Webm => {
                 command.args(["-f", "webm"]);
             }
+            ExportContainer::Gif => {
+                command.args(["-f", "gif"]);
+            }
         }
         command.arg(output);
         command

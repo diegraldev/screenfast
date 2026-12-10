@@ -16,6 +16,7 @@ pub mod frames;
 pub mod gpu;
 pub mod plan;
 pub mod sink;
+pub mod subtitles;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -37,21 +38,25 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use capabilities::{
-    CodecCandidateSpec, parse_encoder_list, plan_codec_candidates, probe_capabilities,
-    reset_capability_cache, select_supported_plan,
+    CodecCandidateSpec, discover_vaapi_device, parse_encoder_list, plan_codec_candidates,
+    probe_capabilities, reset_capability_cache, select_supported_plan, select_vaapi_device,
 };
 pub use frames::{ExportFrameSource, FrameRequest, collect_scene_requests, frame_request_key};
 pub use gpu::Nv12Pipeline;
 pub use plan::{
-    CropBox, CropSampler, ExportPlan, ExportRangePlan, ExportSize, ResolvedAudioSettings,
-    apply_codec_selection, aspect_ratio, build_auto_reframe, capability_options,
-    container_from_filename, create_crop_sampler, create_crop_sampler_for_aspect,
-    create_export_reframe, ensure_export_extension, estimate_export_bytes, estimate_video_bitrate,
-    export_filename, frame_count, has_audible_audio, normalize_fps, plan_export,
-    resolve_audio_settings, resolve_export_range, resolve_export_size, resolve_video_bitrate,
-    round_dimension,
+    CropBox, CropSampler, ExportPlan, ExportRangePlan, ExportSize, GIF_MAX_FPS, GIF_MAX_LONG_EDGE,
+    ResolvedAudioSettings, apply_codec_selection, aspect_ratio, build_auto_reframe, cap_gif_size,
+    capability_options, container_from_filename, create_crop_sampler,
+    create_crop_sampler_for_aspect, create_export_reframe, ensure_export_extension,
+    estimate_export_bytes, estimate_video_bitrate, export_filename, frame_count, has_audible_audio,
+    normalize_fps, plan_export, resolve_audio_settings, resolve_export_range, resolve_export_size,
+    resolve_video_bitrate, round_dimension,
 };
 pub use sink::{OutputPlan, resolve_output, sanitize_filename};
+pub use subtitles::{
+    SubtitleCue, format_srt_timestamp, format_vtt_timestamp, project_captions, srt_sidecar_path,
+    to_srt, to_vtt, write_srt_sidecar,
+};
 
 /// Container the shell asks for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +69,8 @@ pub enum ExportFormat {
     Mp4,
     /// WebM.
     Webm,
+    /// Animated GIF (palette-optimised, ≤15 fps, ≤720p long edge, no audio).
+    Gif,
 }
 
 /// The container actually written.
@@ -74,6 +81,8 @@ pub enum ExportContainer {
     Mp4,
     /// WebM.
     Webm,
+    /// Animated GIF.
+    Gif,
 }
 
 /// Output shape.
@@ -215,6 +224,9 @@ pub struct ExportSettings {
     pub reframe: Option<ReframeChoice>,
     pub target: Option<ExportTarget>,
     pub filename: Option<String>,
+    /// Also write a `<stem>.srt` subtitle sidecar next to the video. `None` = off
+    /// (the app worker defaults it on when the project has captions).
+    pub export_captions: Option<bool>,
 }
 
 /// Reframe choice: centre crop, auto zoom, or explicit keyframes.
@@ -383,6 +395,12 @@ pub struct ExportTimings {
     pub encode_wait_ms: u64,
     pub audio_ms: u64,
     pub finalize_ms: u64,
+    /// Encoder probing time (near-zero on a capability-cache hit).
+    #[serde(default)]
+    pub probe_ms: u64,
+    /// Offscreen GPU init time (near-zero when the cached context is reused).
+    #[serde(default)]
+    pub gpu_init_ms: u64,
 }
 
 /// The finished file.
@@ -407,6 +425,9 @@ pub struct ExportResult {
     pub warnings: Vec<String>,
     /// True when the file lives in a scratch directory and may be deleted by [`Self::cleanup`].
     pub temporary: bool,
+    /// Path of the `.srt` sidecar, when captions were exported alongside the video.
+    #[serde(default)]
+    pub subtitle_path: Option<PathBuf>,
 }
 
 impl ExportResult {
@@ -445,6 +466,10 @@ pub struct ExportCapabilities {
     pub chosen: Option<ProbedCodecPlan>,
     pub candidates: Vec<ProbedCodecPlan>,
     pub notes: Vec<String>,
+    /// Ordered encoders to retry with when the chosen one fails to spawn or encode
+    /// (same codec's remaining encoders first, then later candidates, down to software).
+    #[serde(default)]
+    pub fallbacks: Vec<ProbedCodecPlan>,
 }
 
 /// Options for capability probing.
@@ -464,6 +489,11 @@ pub struct CapabilityOptions {
     pub audio_sample_rate: Option<u32>,
     pub audio_channels: Option<u16>,
     pub key_frame_interval: Option<f64>,
+    /// Probe every candidate instead of stopping at the first verified one.
+    /// `None`/`Some(false)` = lazy (export path); the dialog probe passes `Some(true)`
+    /// so every codec tile can be lit up from one scan.
+    #[serde(default)]
+    pub full_probe: Option<bool>,
 }
 
 /// Export errors.
@@ -563,6 +593,113 @@ fn unique_warnings<'a>(callbacks: &'a ExportCallbacks<'_>) -> impl FnMut(&str) +
     }
 }
 
+/// Cached offscreen GPU resources, reused across exports in one process.
+///
+/// Creating the adapter/device and compiling the compositor's shader pipelines costs
+/// ~2.8 s; consecutive exports (e.g. "Export another") should not pay it again. The
+/// target + NV12 pipeline are keyed by size because the pipeline's bind groups are
+/// created against one target view; the context + compositor are size-independent
+/// (the compositor is simply resized).
+struct CachedExportGpu {
+    context: GpuContext,
+    compositor: Compositor,
+    target: Option<OffscreenTarget>,
+    pipeline: Option<Nv12Pipeline>,
+}
+
+fn export_gpu_cache() -> &'static std::sync::Mutex<Option<CachedExportGpu>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedExportGpu>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Drops the cached offscreen GPU context. Tests call this between scenarios.
+pub fn reset_export_gpu_cache() {
+    if let Ok(mut slot) = export_gpu_cache().lock() {
+        *slot = None;
+    }
+}
+
+/// RAII handle to a [`CachedExportGpu`]: taken out of the cache on acquire and put
+/// back on drop (unless marked discarded after a GPU-side failure), so every exit
+/// path of `export_project` restores it without manual bookkeeping.
+struct ExportGpuGuard {
+    entry: Option<CachedExportGpu>,
+    discard: bool,
+}
+
+impl ExportGpuGuard {
+    fn acquire(width: u32, height: u32) -> Result<Self, ExportError> {
+        let entry = match export_gpu_cache().lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => None,
+        };
+        let entry = match entry {
+            Some(entry) => entry,
+            None => {
+                let context = GpuContext::new().map_err(ExportError::render)?;
+                let (device, queue) = context.parts();
+                CachedExportGpu {
+                    context,
+                    compositor: Compositor::new(device, queue),
+                    target: None,
+                    pipeline: None,
+                }
+            }
+        };
+        let mut guard = Self {
+            entry: Some(entry),
+            discard: false,
+        };
+        let entry = guard.entry.as_mut().ok_or_else(|| ExportError::Setup {
+            message: "The export GPU cache was empty.".to_owned(),
+        })?;
+        entry
+            .compositor
+            .resize(width, height)
+            .map_err(ExportError::render)?;
+        let sized = entry
+            .target
+            .as_ref()
+            .is_some_and(|target| target.width == width && target.height == height)
+            && entry
+                .pipeline
+                .as_ref()
+                .is_some_and(|pipeline| pipeline.size() == (width, height));
+        if !sized {
+            entry.target = None;
+            entry.pipeline = None;
+            let (device, queue) = entry.context.parts();
+            let target =
+                OffscreenTarget::new(&device, width, height, wgpu::TextureFormat::Rgba8Unorm)
+                    .map_err(ExportError::render)?;
+            let pipeline = Nv12Pipeline::new(&device, &queue, &target.view, width, height)?;
+            entry.pipeline = Some(pipeline);
+            entry.target = Some(target);
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for ExportGpuGuard {
+    fn drop(&mut self) {
+        if self.discard {
+            return;
+        }
+        let Some(mut entry) = self.entry.take() else {
+            return;
+        };
+        if let Some(pipeline) = entry.pipeline.as_mut() {
+            pipeline.reset();
+        }
+        if let Ok(mut slot) = export_gpu_cache().lock()
+            && slot.is_none()
+        {
+            *slot = Some(entry);
+        }
+    }
+}
+
 /// Runs a complete export.
 pub fn export_project(
     project: &ezdit_model::Project,
@@ -574,14 +711,25 @@ pub fn export_project(
     check_cancel(options)?;
 
     let base_plan = plan_export(project, &options.settings)?;
+    let mut timings = ExportTimings::default();
+    let mut warnings: Vec<String> = Vec::new();
+    let probe_started = Instant::now();
     let capabilities = probe_capabilities(&capability_options(&base_plan, &options.settings));
+    timings.probe_ms = millis(probe_started);
+    tracing::info!(probe_ms = timings.probe_ms, "export encoder probe finished");
     let Some(selection) = capabilities.chosen.clone() else {
         return Err(capabilities::unsupported_error(&capabilities));
     };
-    let plan = apply_codec_selection(&base_plan, &selection);
+    let mut plan = apply_codec_selection(&base_plan, &selection);
     if plan.video_codec.is_none() {
         return Err(ExportError::NoEncoder);
     }
+    // Attempt chain: the probed encoder first, then every fallback candidate down to
+    // software. A spawn/first-frame/encode failure retries with the next candidate
+    // instead of hard-failing the export.
+    let chain: Vec<ProbedCodecPlan> = std::iter::once(selection)
+        .chain(capabilities.fallbacks.iter().cloned())
+        .collect();
     let audio_settings = resolve_audio_settings(&options.settings);
 
     let filename = options.settings.filename.as_deref().map_or_else(
@@ -610,8 +758,6 @@ pub fn export_project(
         callbacks,
     );
 
-    let mut timings = ExportTimings::default();
-    let mut warnings = Vec::new();
     let mut audio_frames = 0_u64;
     let audio_total_frames = if plan.audio {
         audio_frame_count(plan.duration, f64::from(plan.audio_sample_rate))
@@ -654,88 +800,178 @@ pub fn export_project(
         None
     };
 
-    // 2. GPU pipeline and encoder.
+    // 2. GPU pipeline (cached across exports) and the encoder attempt loop.
     if let Some(on_phase) = callbacks.on_phase {
         on_phase(ExportPhase::Video);
     }
-    let gpu = GpuContext::new().map_err(ExportError::render)?;
-    let (device, queue) = gpu.parts();
-    let target = OffscreenTarget::new(
-        &device,
-        plan.width,
-        plan.height,
-        wgpu::TextureFormat::Rgba8Unorm,
-    )
-    .map_err(ExportError::render)?;
-    let mut pipeline = Nv12Pipeline::new(&device, &queue, &target.view, plan.width, plan.height)?;
-    let mut compositor = Compositor::new(device.clone(), queue.clone());
-    compositor
-        .resize(plan.width, plan.height)
-        .map_err(ExportError::render)?;
+    let gpu_init_started = Instant::now();
+    let mut guard = match ExportGpuGuard::acquire(plan.width, plan.height) {
+        Ok(guard) => guard,
+        Err(error) => {
+            if let Some(path) = audio_path.as_ref() {
+                sink::remove_quiet(path);
+            }
+            return Err(error);
+        }
+    };
+    timings.gpu_init_ms = millis(gpu_init_started);
+    tracing::info!(
+        probe_ms = timings.probe_ms,
+        gpu_init_ms = timings.gpu_init_ms,
+        "export startup ready"
+    );
     let mut builder = SceneBuilder::new(project.canvas.width.max(1), project.canvas.height.max(1));
     let mut source = ExportFrameSource::new(options.media);
-
-    let audio_track = audio_path.as_ref().map(|path| encoder::AudioTrack {
-        path,
-        sample_rate: plan.audio_sample_rate,
-        channels: plan.audio_channels,
-        bitrate: plan.audio_bitrate,
-    });
-    let encoder = encoder::VideoEncoder::spawn(
-        &selection,
-        &plan,
-        audio_track.as_ref(),
-        &part,
-        plan::resolve_key_frame_interval(&options.settings, &plan),
-    )?;
-
-    let render_result = render_video(
-        project,
-        options,
-        &plan,
-        &mut compositor,
-        &mut builder,
-        &mut source,
-        &mut pipeline,
-        &target,
-        &encoder,
-        &part,
-        started,
-        &mut warn,
-        callbacks,
-        &mut timings,
-        &mut warnings,
-    );
-
-    if let Err(error) = render_result {
-        encoder.abort();
-        source.clear();
-        sink::remove_quiet(&part);
+    let Some(cached) = guard.entry.as_mut() else {
         if let Some(path) = audio_path.as_ref() {
             sink::remove_quiet(path);
         }
-        return Err(error);
+        return Err(ExportError::Setup {
+            message: "The export GPU cache was empty.".to_owned(),
+        });
+    };
+    let CachedExportGpu {
+        compositor,
+        target,
+        pipeline,
+        ..
+    } = cached;
+    let (Some(render_target), Some(pipeline)) = (target.as_ref(), pipeline.as_mut()) else {
+        if let Some(path) = audio_path.as_ref() {
+            sink::remove_quiet(path);
+        }
+        return Err(ExportError::Setup {
+            message: "The export GPU pipeline was not prepared.".to_owned(),
+        });
+    };
+
+    let mut last_error: Option<ExportError> = None;
+    let mut discard_gpu = false;
+    let mut succeeded = false;
+    for (attempt, attempt_selection) in chain.iter().enumerate() {
+        if let Err(error) = check_cancel(options) {
+            last_error = Some(error);
+            break;
+        }
+        let mut attempt_plan = apply_codec_selection(&base_plan, attempt_selection);
+        // The mixdown scratch file was rendered at the chosen plan's sample rate;
+        // keep declaring that rate for fallback containers (ffmpeg resamples).
+        attempt_plan.audio_sample_rate = plan.audio_sample_rate;
+        let audio_track = audio_path.as_ref().map(|path| encoder::AudioTrack {
+            path,
+            sample_rate: attempt_plan.audio_sample_rate,
+            channels: attempt_plan.audio_channels,
+            bitrate: attempt_plan.audio_bitrate,
+        });
+        let encoder = match encoder::VideoEncoder::spawn(
+            attempt_selection,
+            &attempt_plan,
+            audio_track.as_ref(),
+            &part,
+            plan::resolve_key_frame_interval(&options.settings, &attempt_plan),
+        ) {
+            Ok(encoder) => encoder,
+            Err(error) => {
+                let next = chain
+                    .get(attempt + 1)
+                    .map_or("none", |plan| plan.encoder.as_str());
+                let message = format!(
+                    "Encoder {} could not start ({error}); trying {next}.",
+                    attempt_selection.encoder
+                );
+                warn(&message);
+                warnings.push(message);
+                last_error = Some(error);
+                sink::remove_quiet(&part);
+                continue;
+            }
+        };
+        let render_result = render_video(
+            project,
+            options,
+            &attempt_plan,
+            compositor,
+            &mut builder,
+            &mut source,
+            pipeline,
+            render_target,
+            &encoder,
+            &part,
+            started,
+            &mut warn,
+            callbacks,
+            &mut timings,
+            &mut warnings,
+        );
+        if let Err(error) = render_result {
+            encoder.abort();
+            source.clear();
+            sink::remove_quiet(&part);
+            if matches!(error, ExportError::Setup { .. }) {
+                discard_gpu = true;
+            }
+            let retryable = matches!(error, ExportError::Encode { .. });
+            let detail = error.to_string();
+            last_error = Some(error);
+            if retryable && attempt + 1 < chain.len() {
+                let next = chain[attempt + 1].encoder.clone();
+                let message = format!(
+                    "Encoder {} failed ({detail}); trying {next}.",
+                    attempt_selection.encoder
+                );
+                warn(&message);
+                warnings.push(message);
+                pipeline.reset();
+                continue;
+            }
+            break;
+        }
+        if let Err(error) = check_cancel(options) {
+            encoder.abort();
+            sink::remove_quiet(&part);
+            last_error = Some(error);
+            break;
+        }
+        match encoder.finish() {
+            Ok(()) => {
+                plan = attempt_plan;
+                succeeded = true;
+                break;
+            }
+            Err(error) => {
+                sink::remove_quiet(&part);
+                let detail = error.to_string();
+                last_error = Some(error);
+                if attempt + 1 < chain.len() {
+                    let next = chain[attempt + 1].encoder.clone();
+                    let message = format!(
+                        "Encoder {} failed ({detail}); trying {next}.",
+                        attempt_selection.encoder
+                    );
+                    warn(&message);
+                    warnings.push(message);
+                    pipeline.reset();
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    if !succeeded {
+        if discard_gpu {
+            guard.discard = true;
+        }
+        if let Some(path) = audio_path.as_ref() {
+            sink::remove_quiet(path);
+        }
+        return Err(last_error.unwrap_or(ExportError::NoEncoder));
     }
 
     if let Some(on_phase) = callbacks.on_phase {
         on_phase(ExportPhase::Finalizing);
     }
     let finalize_started = Instant::now();
-    if check_cancel(options).is_err() {
-        encoder.abort();
-        sink::remove_quiet(&part);
-        if let Some(path) = audio_path.as_ref() {
-            sink::remove_quiet(path);
-        }
-        return Err(ExportError::Cancelled);
-    }
-    if let Err(error) = encoder.finish() {
-        sink::remove_quiet(&part);
-        if let Some(path) = audio_path.as_ref() {
-            sink::remove_quiet(path);
-        }
-        return Err(error);
-    }
     if let Err(error) = sink::atomic_replace(&part, &final_path) {
         sink::remove_quiet(&part);
         if let Some(path) = audio_path.as_ref() {
@@ -748,6 +984,21 @@ pub fn export_project(
     }
     timings.finalize_ms = millis(finalize_started);
     timings.total_ms = millis(started);
+
+    // Optional SRT sidecar next to the finished video. A failure here never
+    // fails the export: the video is already on disk.
+    let mut subtitle_path: Option<PathBuf> = None;
+    if options.settings.export_captions.unwrap_or(false) && plan.container != ExportContainer::Gif {
+        match subtitles::write_srt_sidecar(&project.captions, plan.start, plan.end, &final_path) {
+            Ok(Some(path)) => subtitle_path = Some(path),
+            Ok(None) => {}
+            Err(error) => {
+                let message = format!("Captions sidecar could not be written: {error}");
+                warn(&message);
+                warnings.push(message);
+            }
+        }
+    }
 
     let bytes = std::fs::metadata(&final_path).map_or(0, |metadata| metadata.len());
     let finished_frames = plan.frames;
@@ -772,6 +1023,7 @@ pub fn export_project(
         timings,
         warnings,
         temporary: output.temporary,
+        subtitle_path,
     };
     emit_progress(
         &plan,
@@ -1233,6 +1485,7 @@ fn mime_type(container: ExportContainer) -> &'static str {
     match container {
         ExportContainer::Mp4 => "video/mp4",
         ExportContainer::Webm => "video/webm",
+        ExportContainer::Gif => "image/gif",
     }
 }
 

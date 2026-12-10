@@ -28,7 +28,9 @@ pub struct CodecCandidateSpec {
 }
 
 /// Ordered candidates. `auto` prefers MP4 H.264/AAC, then HEVC, then the WebM/AV1 fallbacks.
-const CANDIDATES: [CodecCandidateSpec; 5] = [
+/// GIF is last: it is only ever chosen when explicitly requested (or as a last resort is never
+/// used — see the fallback builder, which skips it unless it is the chosen candidate).
+const CANDIDATES: [CodecCandidateSpec; 6] = [
     CodecCandidateSpec {
         container: ExportContainer::Mp4,
         video_codec: "h264",
@@ -59,6 +61,12 @@ const CANDIDATES: [CodecCandidateSpec; 5] = [
         audio_codec: Some("aac"),
         label: "MP4 · AV1 + AAC",
     },
+    CodecCandidateSpec {
+        container: ExportContainer::Gif,
+        video_codec: "gif",
+        audio_codec: None,
+        label: "GIF · palette",
+    },
 ];
 
 const DEFAULT_WIDTH: u32 = 1920;
@@ -84,9 +92,10 @@ pub fn plan_codec_candidates(format: Option<ExportFormat>, audio: bool) -> Vec<P
     CANDIDATES
         .iter()
         .filter(|candidate| match preferred {
-            ExportFormat::Auto => true,
+            ExportFormat::Auto => candidate.container != ExportContainer::Gif,
             ExportFormat::Mp4 => candidate.container == ExportContainer::Mp4,
             ExportFormat::Webm => candidate.container == ExportContainer::Webm,
+            ExportFormat::Gif => candidate.container == ExportContainer::Gif,
         })
         .map(|candidate| {
             let audio_codec = if audio { candidate.audio_codec } else { None };
@@ -129,6 +138,7 @@ fn container_name(container: ExportContainer) -> &'static str {
     match container {
         ExportContainer::Mp4 => "MP4",
         ExportContainer::Webm => "WEBM",
+        ExportContainer::Gif => "GIF",
     }
 }
 
@@ -195,7 +205,10 @@ fn hardware_names(codec: &str) -> &'static [&'static str] {
 
 fn software_names(codec: &str) -> &'static [&'static str] {
     match codec {
-        "h264" => &["libopenh264"],
+        // libx264 matters on distro FFmpeg builds (Arch/Ubuntu/Fedora) that ship it
+        // without Cisco's libopenh264: without this candidate "prefer software"
+        // silently fell through to the slow software AV1 encoders.
+        "h264" => &["libopenh264", "libx264"],
         // FFmpeg has no LGPL software HEVC encoder (libx265 is GPL).
         "hevc" => &[],
         "vp9" => &["libvpx-vp9"],
@@ -220,6 +233,53 @@ fn hardware_candidates(
         out.extend(software_names(codec).iter().map(|name| (*name, false)));
     }
     out
+}
+
+/// Picks the VAAPI render node for the first Intel (`0x8086`) or AMD (`0x1002`) GPU in
+/// `nodes` (render-node name, vendor id), sorted by node name. Pure for testing.
+#[must_use]
+pub fn select_vaapi_device(nodes: &[(String, String)]) -> Option<std::path::PathBuf> {
+    let mut sorted: Vec<&(String, String)> = nodes.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted
+        .iter()
+        .find(|(name, vendor)| {
+            name.starts_with("renderD")
+                && matches!(
+                    vendor.trim().to_ascii_lowercase().as_str(),
+                    "0x8086" | "0x1002"
+                )
+        })
+        .map(|(name, _)| std::path::PathBuf::from(format!("/dev/dri/{name}")))
+}
+
+/// Discovers the Linux VAAPI render device from `/sys/class/drm/renderD*/device/vendor`
+/// instead of assuming `/dev/dri/renderD128` (wrong on multi-GPU machines where the
+/// Intel/AMD iGPU is `renderD129`+). Falls back to `renderD128` when sysfs has no
+/// Intel/AMD node (containers, hybrid NVIDIA-only setups).
+#[must_use]
+pub fn discover_vaapi_device() -> std::path::PathBuf {
+    static CACHE: OnceLock<std::path::PathBuf> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut nodes = Vec::new();
+            if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with("renderD") {
+                        continue;
+                    }
+                    if let Ok(vendor) =
+                        std::fs::read_to_string(entry.path().join("device").join("vendor"))
+                    {
+                        nodes.push((name, vendor));
+                    }
+                }
+            }
+            select_vaapi_device(&nodes)
+                .unwrap_or_else(|| std::path::PathBuf::from("/dev/dri/renderD128"))
+        })
+        .clone()
 }
 
 /// Encoder arguments shared by probing and the real encode.
@@ -283,6 +343,32 @@ pub(crate) fn encoder_args(
             "-pix_fmt".into(),
             "yuv420p".into(),
         ],
+        "libx264" => vec![
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "medium".into(),
+            "-b:v".into(),
+            bitrate.to_string(),
+            "-g".into(),
+            gop.to_string(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+        ],
+        // Two-pass-in-one palette: generate an adaptive palette from the diff stats,
+        // then map through it with Bayer dithering. Frame rate/size caps live in the
+        // export plan (≤15 fps, ≤720p long edge); `-loop 0` loops forever.
+        "gif" => vec![
+            "-filter_complex".into(),
+            format!(
+                "fps={fps},split[s][p];[p]palettegen=stats_mode=diff[p];\
+                 [s][p]paletteuse=dither=bayer:bayer_scale=5[out]"
+            ),
+            "-map".into(),
+            "[out]".into(),
+            "-loop".into(),
+            "0".into(),
+        ],
         "libvpx-vp9" => vec![
             "-c:v".into(),
             "libvpx-vp9".into(),
@@ -329,7 +415,10 @@ pub(crate) fn encoder_args(
         ],
     };
     let pre_input = if name.ends_with("_vaapi") {
-        vec!["-vaapi_device".to_owned(), "/dev/dri/renderD128".to_owned()]
+        vec![
+            "-vaapi_device".to_owned(),
+            discover_vaapi_device().to_string_lossy().into_owned(),
+        ]
     } else {
         Vec::new()
     };
@@ -384,7 +473,7 @@ fn probe_audio(codec: &str, sample_rate: u32, channels: u16, bitrate: u64) -> bo
 fn probe_key(options: &CapabilityOptions) -> String {
     let quantize = |value: Option<f64>| value.map(|v| (v * 1000.0).round() / 1000.0);
     format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         options.width,
         options.height,
         quantize(options.fps),
@@ -395,6 +484,7 @@ fn probe_key(options: &CapabilityOptions) -> String {
         options.audio,
         options.audio_bitrate,
         options.audio_sample_rate,
+        options.full_probe,
     )
 }
 
@@ -446,6 +536,70 @@ fn notes_for(
     notes
 }
 
+/// Builds the runtime fallback chain after `chosen`: first the chosen codec's remaining
+/// encoders (hardware → software, e.g. NVENC → libx264), then each later candidate's
+/// encoders in preference order. GIF is never a fallback for a video container (and a
+/// GIF export has no fallbacks). In full-probe mode only candidates that verified are
+/// included; in lazy mode later candidates were not probed, so every listed encoder is
+/// included and tried only if the chosen one actually fails at encode time.
+fn build_fallbacks(
+    candidates: &[ProbedCodecPlan],
+    chosen: Option<&ProbedCodecPlan>,
+    chosen_index: usize,
+    preference: ExportHardwarePreference,
+    available: &HashSet<String>,
+    full: bool,
+) -> Vec<ProbedCodecPlan> {
+    let Some(chosen) = chosen else {
+        return Vec::new();
+    };
+    let mut out: Vec<ProbedCodecPlan> = Vec::new();
+    let mut push_encoder = |base: &ProbedCodecPlan, name: &str, is_hardware: bool| {
+        let entry = out.iter().any(|plan| {
+            plan.container == base.container
+                && plan.video_codec == base.video_codec
+                && plan.encoder == name
+        });
+        if entry {
+            return;
+        }
+        let mut plan = base.clone();
+        plan.encoder = name.to_owned();
+        plan.hardware_acceleration = if is_hardware {
+            "prefer-hardware".to_owned()
+        } else {
+            "prefer-software".to_owned()
+        };
+        out.push(plan);
+    };
+    for (name, is_hardware) in hardware_candidates(&chosen.video_codec, preference) {
+        if name != chosen.encoder && available.contains(name) {
+            push_encoder(chosen, name, is_hardware);
+        }
+    }
+    if chosen.video_codec == "gif" {
+        return out;
+    }
+    for candidate in candidates.iter().skip(chosen_index.saturating_add(1)) {
+        if candidate.video_codec == "gif" || candidate.container == ExportContainer::Gif {
+            continue;
+        }
+        if full {
+            if !candidate.encoder.is_empty() {
+                let is_hardware = candidate.hardware_acceleration == "prefer-hardware";
+                push_encoder(candidate, &candidate.encoder.clone(), is_hardware);
+            }
+        } else {
+            for (name, is_hardware) in hardware_candidates(&candidate.video_codec, preference) {
+                if available.contains(name) {
+                    push_encoder(candidate, name, is_hardware);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn detect(options: &CapabilityOptions) -> ExportCapabilities {
     let width = crate::plan::round_dimension(f64::from(options.width.unwrap_or(DEFAULT_WIDTH)));
     let height = crate::plan::round_dimension(f64::from(options.height.unwrap_or(DEFAULT_HEIGHT)));
@@ -464,51 +618,106 @@ fn detect(options: &CapabilityOptions) -> ExportCapabilities {
         return ExportCapabilities {
             available: false,
             chosen: None,
+            fallbacks: Vec::new(),
             notes: notes_for(options, None, &candidates, false),
             candidates,
         };
     };
 
+    // Lazy by default: stop probing once a candidate verifies, instead of serially
+    // probing every unrelated codec (e.g. AV1) when exporting H.264 MP4. The export
+    // dialog's probe opts into a full scan (`full_probe`) to light up every tile.
+    let full = options.full_probe.unwrap_or(false);
     let specs = plan_codec_candidates(Some(format), audio);
     let mut candidates = Vec::with_capacity(specs.len());
-    for mut candidate in specs {
-        let probe_order = hardware_candidates(&candidate.video_codec, preference);
-        let mut video_supported = false;
-        let mut hardware = "no-preference".to_owned();
-        for (name, is_hardware) in probe_order {
-            if !available.contains(name) {
-                continue;
-            }
-            if probe_video(name, width, height, fps, bitrate) {
-                video_supported = true;
+    let mut chosen: Option<ProbedCodecPlan> = None;
+    let mut chosen_index = usize::MAX;
+    for (index, mut candidate) in specs.into_iter().enumerate() {
+        if chosen.is_some() && !full {
+            // Unprobed remainder (lazy mode): record the first encoder FFmpeg lists
+            // for this codec so the fallback builder can walk them without probing.
+            if candidate.video_codec != "gif"
+                && let Some((name, is_hardware)) =
+                    hardware_candidates(&candidate.video_codec, preference)
+                        .into_iter()
+                        .find(|(name, _)| available.contains(*name))
+            {
                 candidate.encoder = name.to_owned();
-                hardware = if is_hardware {
+                candidate.hardware_acceleration = if is_hardware {
                     "prefer-hardware".to_owned()
                 } else {
                     "prefer-software".to_owned()
                 };
-                break;
             }
+            candidates.push(candidate);
+            continue;
         }
-        let audio_supported = match candidate.audio_codec.as_deref() {
-            None => true,
-            Some(codec) => probe_audio(
-                codec,
-                if codec == "opus" { 48_000 } else { sample_rate },
-                channels,
-                audio_bitrate,
-            ),
-        };
-        candidate.video_supported = video_supported;
-        candidate.audio_supported = audio_supported;
-        candidate.hardware_acceleration = hardware;
+        if candidate.video_codec == "gif" {
+            // The native GIF encoder needs no black-frame probe: being listed by
+            // `ffmpeg -encoders` is sufficient, and the palette filter runs at
+            // encode time.
+            let listed = available.contains("gif");
+            candidate.encoder = if listed {
+                "gif".to_owned()
+            } else {
+                String::new()
+            };
+            candidate.video_supported = listed;
+            candidate.audio_supported = true;
+            candidate.hardware_acceleration = "prefer-software".to_owned();
+        } else {
+            let probe_order = hardware_candidates(&candidate.video_codec, preference);
+            let mut video_supported = false;
+            let mut hardware = "no-preference".to_owned();
+            for (name, is_hardware) in probe_order {
+                if !available.contains(name) {
+                    continue;
+                }
+                if probe_video(name, width, height, fps, bitrate) {
+                    video_supported = true;
+                    candidate.encoder = name.to_owned();
+                    hardware = if is_hardware {
+                        "prefer-hardware".to_owned()
+                    } else {
+                        "prefer-software".to_owned()
+                    };
+                    break;
+                }
+            }
+            let audio_supported = match candidate.audio_codec.as_deref() {
+                None => true,
+                Some(codec) => probe_audio(
+                    codec,
+                    if codec == "opus" { 48_000 } else { sample_rate },
+                    channels,
+                    audio_bitrate,
+                ),
+            };
+            candidate.video_supported = video_supported;
+            candidate.audio_supported = audio_supported;
+            candidate.hardware_acceleration = hardware;
+        }
+        let supported = candidate.video_supported
+            && (candidate.audio_codec.is_none() || candidate.audio_supported);
+        if supported && chosen.is_none() {
+            chosen = Some(candidate.clone());
+            chosen_index = index;
+        }
         candidates.push(candidate);
     }
-    let chosen = select_supported_plan(&candidates);
+    let fallbacks = build_fallbacks(
+        &candidates,
+        chosen.as_ref(),
+        chosen_index,
+        preference,
+        &available,
+        full,
+    );
     let notes = notes_for(options, chosen.as_ref(), &candidates, true);
     ExportCapabilities {
         available: chosen.is_some(),
         chosen,
+        fallbacks,
         candidates,
         notes,
     }
@@ -607,5 +816,92 @@ mod tests {
         let names = hardware_candidates("h264", ExportHardwarePreference::PreferSoftware);
         assert!(names.iter().all(|(_, hardware)| !hardware));
         assert!(names.iter().any(|(name, _)| *name == "libopenh264"));
+        // Distro FFmpeg builds ship libx264 without libopenh264; it must be a candidate
+        // (after libopenh264) so "prefer software" yields H.264, not slow AV1.
+        assert!(names.iter().any(|(name, _)| *name == "libx264"));
+        let position = |needle: &str| {
+            names
+                .iter()
+                .position(|(name, _)| *name == needle)
+                .expect("candidate present")
+        };
+        assert!(position("libopenh264") < position("libx264"));
+    }
+
+    fn nodes(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, vendor)| ((*name).to_owned(), (*vendor).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn vaapi_device_skips_nvidia_and_picks_intel_or_amd() {
+        // NVIDIA on renderD128, Intel iGPU on renderD129: must pick the Intel node.
+        let found = select_vaapi_device(&nodes(&[
+            ("renderD128", "0x10de"),
+            ("renderD129", "0x8086"),
+        ]));
+        assert_eq!(found, Some(std::path::PathBuf::from("/dev/dri/renderD129")));
+        // AMD APU.
+        let found = select_vaapi_device(&nodes(&[("renderD128", "0x1002\n")]));
+        assert_eq!(found, Some(std::path::PathBuf::from("/dev/dri/renderD128")));
+        // No Intel/AMD node: caller falls back to the historical default.
+        assert_eq!(
+            select_vaapi_device(&nodes(&[("renderD128", "0x10de")])),
+            None
+        );
+        assert_eq!(select_vaapi_device(&[]), None);
+    }
+
+    #[test]
+    fn gif_format_only_offers_the_gif_candidate() {
+        let candidates = plan_codec_candidates(Some(ExportFormat::Gif), true);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].container, ExportContainer::Gif);
+        assert_eq!(candidates[0].video_codec, "gif");
+        assert!(candidates[0].audio_codec.is_none());
+        // Auto never offers GIF.
+        assert!(
+            plan_codec_candidates(None, true)
+                .iter()
+                .all(|candidate| candidate.container != ExportContainer::Gif)
+        );
+    }
+
+    #[test]
+    fn fallback_chain_walks_encoders_down_to_software() {
+        let mut candidates = plan_codec_candidates(Some(ExportFormat::Mp4), true);
+        candidates[0].encoder = "h264_nvenc".to_owned();
+        candidates[0].video_supported = true;
+        candidates[0].audio_supported = true;
+        let available: HashSet<String> = ["h264_nvenc", "libx264", "aac"]
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        let fallbacks = build_fallbacks(
+            &candidates,
+            Some(&candidates[0].clone()),
+            0,
+            ExportHardwarePreference::Auto,
+            &available,
+            false,
+        );
+        let encoders: Vec<&str> = fallbacks.iter().map(|plan| plan.encoder.as_str()).collect();
+        assert!(encoders.contains(&"libx264"), "{encoders:?}");
+        assert!(!encoders.contains(&"h264_nvenc"));
+    }
+
+    #[test]
+    fn encoder_args_for_gif_uses_the_palette_filter() {
+        let args = encoder_args("gif", 1_000_000, 2.0, 15.0);
+        let joined = args.args.join(" ");
+        assert!(joined.contains("palettegen=stats_mode=diff"), "{joined}");
+        assert!(
+            joined.contains("paletteuse=dither=bayer:bayer_scale=5"),
+            "{joined}"
+        );
+        assert!(joined.contains("[out]"), "{joined}");
+        assert!(args.pre_input.is_empty());
     }
 }

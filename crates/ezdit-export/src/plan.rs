@@ -548,7 +548,28 @@ pub fn capability_options(plan: &ExportPlan, settings: &ExportSettings) -> Capab
         audio_sample_rate: Some(plan.audio_sample_rate),
         audio_channels: Some(plan.audio_channels),
         key_frame_interval: settings.key_frame_interval,
+        // Lazy probing: the export path only needs the first verified encoder.
+        full_probe: None,
     }
+}
+
+/// GIF exports are capped at 15 fps: crisp enough for demos, small enough for READMEs.
+pub const GIF_MAX_FPS: f64 = 15.0;
+/// GIF exports are capped at a 720p long edge (1280 px), whatever the preset asked for.
+pub const GIF_MAX_LONG_EDGE: u32 = 1280;
+
+/// Caps a size to the GIF long-edge limit, preserving aspect.
+#[must_use]
+pub fn cap_gif_size(width: u32, height: u32) -> (u32, u32) {
+    let long_edge = width.max(height);
+    if long_edge <= GIF_MAX_LONG_EDGE {
+        return (width, height);
+    }
+    let scale = f64::from(GIF_MAX_LONG_EDGE) / f64::from(long_edge);
+    (
+        round_dimension(f64::from(width) * scale),
+        round_dimension(f64::from(height) * scale),
+    )
 }
 
 /// Pure planning step used by the dialog and by [`crate::export_project`].
@@ -556,12 +577,31 @@ pub fn plan_export(
     project: &Project,
     settings: &ExportSettings,
 ) -> Result<ExportPlan, ExportError> {
+    let container = match settings.format {
+        Some(ExportFormat::Gif) => ExportContainer::Gif,
+        Some(ExportFormat::Webm) => ExportContainer::Webm,
+        _ => ExportContainer::Mp4,
+    };
+    let is_gif = container == ExportContainer::Gif;
     let size = resolve_export_size(project, settings);
+    let (width, height) = if is_gif {
+        cap_gif_size(size.width, size.height)
+    } else {
+        (size.width, size.height)
+    };
+    let size = ExportSize {
+        width,
+        height,
+        aspect: f64::from(width.max(1)) / f64::from(height.max(1)),
+    };
     let range = resolve_export_range(project, settings.range)?;
     let fps = normalize_fps(settings.fps, project.canvas.fps)?;
+    let fps = if is_gif { fps.min(GIF_MAX_FPS) } else { fps };
     let frames = frame_count(range.duration, fps);
     let audio_settings = resolve_audio_settings(settings);
-    let audio = audio_settings.enabled && has_audible_audio(project, range.start, range.end);
+    // A GIF has no audio track.
+    let audio =
+        !is_gif && audio_settings.enabled && has_audible_audio(project, range.start, range.end);
     let video_bitrate = resolve_video_bitrate(
         settings.bitrate,
         size.width,
@@ -573,10 +613,6 @@ pub fn plan_export(
         create_export_reframe(project, size.width, size.height, settings.reframe.as_ref());
     let mut crop_sampler = create_crop_sampler_for_aspect(project, size.aspect, reframe.as_deref());
     let crop = crop_sampler.sample(range.start);
-    let container = match settings.format {
-        Some(ExportFormat::Webm) => ExportContainer::Webm,
-        _ => ExportContainer::Mp4,
-    };
 
     Ok(ExportPlan {
         width: size.width,
@@ -651,6 +687,7 @@ pub fn export_filename(project_name: &str, container: ExportContainer) -> String
     let extension = match container {
         ExportContainer::Mp4 => "mp4",
         ExportContainer::Webm => "webm",
+        ExportContainer::Gif => "gif",
     };
     format!("{base}.{extension}")
 }
@@ -661,8 +698,9 @@ pub fn ensure_export_extension(name: &str, container: ExportContainer) -> String
     let extension = match container {
         ExportContainer::Mp4 => ".mp4",
         ExportContainer::Webm => ".webm",
+        ExportContainer::Gif => ".gif",
     };
-    let known = [".mp4", ".webm", ".mov", ".mkv"]
+    let known = [".mp4", ".webm", ".mov", ".mkv", ".gif"]
         .iter()
         .any(|suffix| name.to_ascii_lowercase().ends_with(suffix));
     let base = if known {
@@ -676,8 +714,11 @@ pub fn ensure_export_extension(name: &str, container: ExportContainer) -> String
 /// Container implied by a filename.
 #[must_use]
 pub fn container_from_filename(filename: &str) -> ExportContainer {
-    if filename.to_ascii_lowercase().ends_with(".webm") {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".webm") {
         ExportContainer::Webm
+    } else if lower.ends_with(".gif") {
+        ExportContainer::Gif
     } else {
         ExportContainer::Mp4
     }
@@ -831,6 +872,40 @@ mod tests {
         assert!(!frames.is_empty());
         let middle = frames.get(frames.len() / 2).expect("middle frame");
         assert!(middle.cx < 0.5);
+    }
+
+    #[test]
+    fn gif_plan_caps_fps_size_and_drops_audio() {
+        let mut project = project();
+        project.tracks = vec![ezdit_model::Track {
+            id: ezdit_core::TrackId::from("t"),
+            kind: ezdit_model::TrackKind::Video,
+            name: "v".to_owned(),
+            muted: false,
+            locked: false,
+            clips: vec![clip("c", 0.0, 2.0)],
+            extra: ezdit_model::Extra::new(),
+        }];
+        let settings = ExportSettings {
+            width: Some(3840),
+            height: Some(2160),
+            fps: Some(60.0),
+            format: Some(ExportFormat::Gif),
+            audio: Some(true),
+            ..ExportSettings::default()
+        };
+        let plan = plan_export(&project, &settings).expect("gif plan");
+        assert_eq!(plan.container, ExportContainer::Gif);
+        assert_eq!(plan.fps, GIF_MAX_FPS);
+        assert_eq!((plan.width, plan.height), (1280, 720));
+        assert!(!plan.audio);
+        assert_eq!(cap_gif_size(320, 180), (320, 180));
+        assert_eq!(container_from_filename("clip.GIF"), ExportContainer::Gif);
+        assert_eq!(export_filename("Demo", ExportContainer::Gif), "Demo.gif");
+        assert_eq!(
+            ensure_export_extension("clip.mp4", ExportContainer::Gif),
+            "clip.gif"
+        );
     }
 
     fn clip(id: &str, start: f64, duration: f64) -> ezdit_model::Clip {

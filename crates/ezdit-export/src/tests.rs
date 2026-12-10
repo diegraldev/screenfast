@@ -250,6 +250,124 @@ fn golden_project_exports_and_matches_ffprobe() {
 }
 
 #[test]
+fn gif_export_produces_a_valid_gif_file() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg is not on PATH");
+        return;
+    }
+    let project = project();
+    let media = TestMedia::new(320, 180);
+    let path = std::env::temp_dir()
+        .join("ezdit-export-tests")
+        .join(format!("gif-{}.gif", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let settings = ExportSettings {
+        width: Some(320),
+        height: Some(180),
+        // 60 fps in, GIF cap keeps 15 fps out.
+        fps: Some(60.0),
+        range: Some(crate::ExportRange {
+            start: Some(0.0),
+            end: Some(1.0),
+        }),
+        format: Some(crate::ExportFormat::Gif),
+        target: Some(ExportTarget::File { path: path.clone() }),
+        ..ExportSettings::default()
+    };
+    let options = ExportOptions {
+        settings,
+        media: &media,
+        matte_source: None,
+        cursor: None,
+        cancel: None,
+        scratch_dir: None,
+    };
+    let result = match export_project(&project, &options, &ExportCallbacks::default()) {
+        Ok(result) => result,
+        Err(ExportError::Unsupported { message }) => {
+            eprintln!("skipping: no GIF encoder available ({message})");
+            return;
+        }
+        Err(error) => panic!("gif export failed: {error}"),
+    };
+    assert_eq!(result.container, crate::ExportContainer::Gif);
+    assert_eq!(result.codec, "gif");
+    assert_eq!(result.fps, 15.0);
+    assert!(result.bytes > 0);
+    let header = std::fs::read(&path).expect("read gif");
+    assert!(
+        header.starts_with(b"GIF89a") || header.starts_with(b"GIF87a"),
+        "not a GIF: {:?}",
+        &header[..header.len().min(6)]
+    );
+    result.cleanup().expect("cleanup");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn srt_sidecar_is_written_alongside_the_video() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg is not on PATH");
+        return;
+    }
+    let mut project = project();
+    project.captions = vec![ezdit_model::Caption {
+        id: ezdit_core::CaptionId::from("cap-1"),
+        start: 0.1,
+        end: 0.6,
+        text: "Hello export".to_owned(),
+        words: Vec::new(),
+        style: None,
+        extra: Extra::new(),
+    }];
+    let media = TestMedia::new(320, 180);
+    let path = temp_output("sidecar");
+    let _ = std::fs::remove_file(&path);
+    let settings = ExportSettings {
+        width: Some(320),
+        height: Some(180),
+        fps: Some(10.0),
+        range: Some(crate::ExportRange {
+            start: Some(0.0),
+            end: Some(1.0),
+        }),
+        format: Some(crate::ExportFormat::Mp4),
+        hardware_acceleration: Some(crate::ExportHardwarePreference::PreferSoftware),
+        export_captions: Some(true),
+        target: Some(ExportTarget::File { path: path.clone() }),
+        ..ExportSettings::default()
+    };
+    let options = ExportOptions {
+        settings,
+        media: &media,
+        matte_source: None,
+        cursor: None,
+        cancel: None,
+        scratch_dir: None,
+    };
+    let result = match export_project(&project, &options, &ExportCallbacks::default()) {
+        Ok(result) => result,
+        Err(ExportError::Unsupported { message }) => {
+            eprintln!("skipping: no software encoder available ({message})");
+            return;
+        }
+        Err(error) => panic!("export failed: {error}"),
+    };
+    let srt_path = result
+        .subtitle_path
+        .clone()
+        .expect("subtitle sidecar path recorded");
+    assert_eq!(srt_path, crate::srt_sidecar_path(&path));
+    let contents = std::fs::read_to_string(&srt_path).expect("read srt");
+    assert_eq!(
+        contents,
+        "1\n00:00:00,100 --> 00:00:00,600\nHello export\n\n"
+    );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&srt_path);
+}
+
+#[test]
 fn scratch_targets_are_removed_by_cleanup() {
     let directory = std::env::temp_dir().join("ezdit-export-scratch-tests");
     let plan = crate::resolve_output(Some(&ExportTarget::Auto), "clip.mp4", Some(&directory))
