@@ -9,7 +9,8 @@ use crate::RenderError;
 use crate::text::{RasterImage, TextFace, TextQuad, TextRasterizer, TextSurface, parse_color};
 use ezdit_model::{Caption, CaptionFont};
 use ezdit_scene::{
-    CaptionLayoutOptions, active_word_index, caption_fade_alpha, layout_caption_blocks,
+    CaptionLayoutOptions, caption_fade_alpha, highlighted_word_index, layout_caption_blocks,
+    resolve_caption_style,
 };
 
 /// Caption text is rasterised at the displayed (target) resolution, capped like a 1080p master.
@@ -135,7 +136,10 @@ impl CaptionPass {
             if time < caption.start || time >= caption.end {
                 continue;
             }
-            let word = active_word_index(caption, time);
+            // The Highlight-current-word toggle gates karaoke at the source:
+            // with it off there is no active word to paint (or fingerprint).
+            let resolved = resolve_caption_style(caption, canvas_width, scale);
+            let word = highlighted_word_index(caption, time, resolved.highlight_word);
             self.active_words.push(word);
             self.fingerprints.push(caption_fingerprint(caption, word));
             opacity = opacity.min(caption_fade_alpha(caption, time, 0.12));
@@ -202,7 +206,9 @@ impl CaptionPass {
                     .rasterizer
                     .middle_baseline(face, style.size, line_center);
                 for token in &line.tokens {
-                    let highlighted = token.word_index >= 0 && token.word_index == active_word;
+                    let highlighted = style.highlight_word
+                        && token.word_index >= 0
+                        && token.word_index == active_word;
                     let color = if highlighted {
                         theme.active_word
                     } else {
@@ -335,6 +341,32 @@ mod tests {
         let theme = CaptionTheme::default();
         assert!((theme.active_word[2] - 201.0 / 255.0).abs() < 1e-5);
         assert!((theme.plate[3] - 0.78).abs() < 1e-5);
+    }
+
+    #[test]
+    fn highlight_toggle_changes_the_fingerprint_and_the_highlighted_word() {
+        use ezdit_scene::highlighted_word_index;
+        let mut styled = caption("c", 0.0, 2.0, "hello world");
+        styled.style = Some(ezdit_model::CaptionStyle {
+            highlight_word: true,
+            ..ezdit_model::CaptionStyle::default()
+        });
+        let on = caption_fingerprint(&styled, highlighted_word_index(&styled, 0.5, true));
+        styled.style = Some(ezdit_model::CaptionStyle {
+            highlight_word: false,
+            ..ezdit_model::CaptionStyle::default()
+        });
+        let off = caption_fingerprint(&styled, highlighted_word_index(&styled, 0.5, false));
+        assert_ne!(on, off, "toggling the highlight re-rasterises the caption");
+        styled.style = Some(ezdit_model::CaptionStyle {
+            highlight_word: true,
+            ..ezdit_model::CaptionStyle::default()
+        });
+        let back_on = caption_fingerprint(&styled, highlighted_word_index(&styled, 0.5, true));
+        assert_eq!(
+            on, back_on,
+            "toggling back on restores the highlighted paint"
+        );
     }
 
     #[test]

@@ -738,12 +738,17 @@ pub struct CaptionStyle {
     pub size: f64,
     #[serde(default)]
     pub position: CaptionPosition,
-    #[serde(default)]
+    #[serde(default = "default_highlight_word")]
     pub highlight_word: bool,
 }
 
 const fn default_caption_size() -> f64 {
     48.0
+}
+
+/// Karaoke word highlighting is on unless a style explicitly turns it off.
+const fn default_highlight_word() -> bool {
+    true
 }
 
 impl Default for CaptionStyle {
@@ -752,7 +757,7 @@ impl Default for CaptionStyle {
             font: CaptionFont::Sans,
             size: default_caption_size(),
             position: CaptionPosition::Bottom,
-            highlight_word: false,
+            highlight_word: true,
         }
     }
 }
@@ -1265,6 +1270,24 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caption_highlight_defaults_on_and_respects_an_explicit_off() {
+        assert!(
+            CaptionStyle::default().highlight_word,
+            "default style highlights"
+        );
+        let defaulted: CaptionStyle =
+            serde_json::from_value(serde_json::json!({})).expect("empty style parses");
+        assert!(
+            defaulted.highlight_word,
+            "a style payload without the field highlights"
+        );
+        let off: CaptionStyle =
+            serde_json::from_value(serde_json::json!({ "highlightWord": false }))
+                .expect("explicit off parses");
+        assert!(!off.highlight_word, "an explicit false stays off");
+    }
 
     #[test]
     fn optional_fields_are_omitted() {

@@ -140,10 +140,12 @@ enum Kind {
     BlurMove {
         id: BlurBlockId,
         origin: BlurBlock,
+        origin_rect: Rect,
     },
     BlurResize {
         id: BlurBlockId,
         origin: BlurBlock,
+        origin_rect: Rect,
         handle: ResizeHandle,
     },
     TextMove {
@@ -278,7 +280,16 @@ impl Gesture {
     #[must_use]
     pub fn move_blur(context: &GestureContext, start: Point, origin: BlurBlock) -> Self {
         let id = origin.id.clone();
-        Self::new(Kind::BlurMove { id, origin }, context, start)
+        let origin_rect = blur_project_rect(&origin, context.canvas);
+        Self::new(
+            Kind::BlurMove {
+                id,
+                origin,
+                origin_rect,
+            },
+            context,
+            start,
+        )
     }
 
     /// Starts moving a caption or keystroke chip by its project-space rect.
@@ -332,7 +343,17 @@ impl Gesture {
         handle: ResizeHandle,
     ) -> Self {
         let id = origin.id.clone();
-        Self::new(Kind::BlurResize { id, origin, handle }, context, start)
+        let origin_rect = blur_project_rect(&origin, context.canvas);
+        Self::new(
+            Kind::BlurResize {
+                id,
+                origin,
+                origin_rect,
+                handle,
+            },
+            context,
+            start,
+        )
     }
 
     fn new(kind: Kind, context: &GestureContext, start: Point) -> Self {
@@ -493,41 +514,42 @@ impl Gesture {
                     ..Update::default()
                 }
             }
-            Kind::BlurMove { id, origin } => {
+            Kind::BlurMove {
+                id,
+                origin,
+                origin_rect,
+            } => {
                 let dx = world.x - self.start.x;
                 let dy = world.y - self.start.y;
-                let mut next = origin.clone();
-                next.x += dx;
-                next.y += dy;
-                let correction = clamp_rect(
-                    Rect::new(next.x, next.y, next.width, next.height),
-                    self.canvas,
+                let mut rect = Rect::new(
+                    origin_rect.x + dx,
+                    origin_rect.y + dy,
+                    origin_rect.width,
+                    origin_rect.height,
                 );
-                next.x += correction.x;
-                next.y += correction.y;
-                next.id = id.clone();
+                let correction = clamp_rect(rect, self.canvas);
+                rect.x += correction.x;
+                rect.y += correction.y;
                 Update {
-                    blur: Some(next),
+                    blur: Some(blur_block_from_rect(origin, id, rect, self.canvas)),
                     ..Update::default()
                 }
             }
-            Kind::BlurResize { id, origin, handle } => {
+            Kind::BlurResize {
+                id,
+                origin,
+                origin_rect,
+                handle,
+            } => {
                 let delta = Point::new(world.x - self.start.x, world.y - self.start.y);
-                let mut next = origin.clone();
-                let origin_rect = Rect::new(origin.x, origin.y, origin.width, origin.height);
                 // Shift (or the Lock-ratio toggle) keeps the block's aspect ratio.
                 let rect = if keep_aspect {
-                    resize_rect_keep_aspect(origin_rect, *handle, delta, MIN_BLUR)
+                    resize_rect_keep_aspect(*origin_rect, *handle, delta, MIN_BLUR)
                 } else {
-                    resize_rect(origin_rect, *handle, delta, MIN_BLUR)
+                    resize_rect(*origin_rect, *handle, delta, MIN_BLUR)
                 };
-                next.x = rect.x;
-                next.y = rect.y;
-                next.width = rect.width;
-                next.height = rect.height;
-                next.id = id.clone();
                 Update {
-                    blur: Some(next),
+                    blur: Some(blur_block_from_rect(origin, id, rect, self.canvas)),
                     ..Update::default()
                 }
             }
@@ -718,6 +740,53 @@ pub fn resize_rect_keep_aspect(
         rect.y + rect.height / 2.0 - height / 2.0
     };
     Rect::new(x, y, width, height)
+}
+
+/// A blur block's axis-aligned rect in project pixels.
+///
+/// `BlurBlock` authors its geometry normalized: `x`/`y` are the block centre as a
+/// fraction of the canvas and `width`/`height` are fractions of the canvas size
+/// (see `ezdit_scene::blur::write_blur_sample`, which the compositor and exporter
+/// use). The preview works in project pixels, so every hit-test, draw and drag
+/// must convert through this helper — treating the stored fractions as pixels
+/// puts the overlay box at the canvas origin at sub-pixel size, where it can
+/// never be clicked.
+#[must_use]
+pub fn blur_project_rect(block: &BlurBlock, canvas: Size) -> Rect {
+    let width = block.width * canvas.width;
+    let height = block.height * canvas.height;
+    Rect::new(
+        block.x * canvas.width - width / 2.0,
+        block.y * canvas.height - height / 2.0,
+        width,
+        height,
+    )
+}
+
+/// Writes a project-pixel `rect` back into a blur block's normalized geometry,
+/// keeping every other field (timing, strength, follow, …) from `origin`.
+#[must_use]
+pub fn blur_block_from_rect(
+    origin: &BlurBlock,
+    id: &BlurBlockId,
+    rect: Rect,
+    canvas: Size,
+) -> BlurBlock {
+    let canvas_width = canvas.width.max(1.0);
+    let canvas_height = canvas.height.max(1.0);
+    let mut next = origin.clone();
+    next.x = ((rect.x + rect.width / 2.0) / canvas_width).clamp(0.0, 1.0);
+    next.y = ((rect.y + rect.height / 2.0) / canvas_height).clamp(0.0, 1.0);
+    next.width = (rect.width / canvas_width).clamp(
+        ezdit_scene::blur::MIN_BLUR_SIZE,
+        ezdit_scene::blur::MAX_BLUR_SIZE,
+    );
+    next.height = (rect.height / canvas_height).clamp(
+        ezdit_scene::blur::MIN_BLUR_SIZE,
+        ezdit_scene::blur::MAX_BLUR_SIZE,
+    );
+    next.id = id.clone();
+    next
 }
 
 fn clamp_rect(rect: Rect, canvas: Size) -> Point {
@@ -1024,14 +1093,16 @@ mod tests {
 
     #[test]
     fn blur_blocks_move_and_resize_with_a_minimum() {
+        // Blur geometry is normalized: centre (250, 200) px on a 1920×1080 canvas,
+        // 300×200 px extents.
         let block = BlurBlock {
             id: BlurBlockId::from("blur-1"),
             start: 0.0,
             duration: 1.0,
-            x: 100.0,
-            y: 100.0,
-            width: 300.0,
-            height: 200.0,
+            x: 250.0 / 1920.0,
+            y: 200.0 / 1080.0,
+            width: 300.0 / 1920.0,
+            height: 200.0 / 1080.0,
             rotation: 0.0,
             strength: 1.0,
             feather: 0.1,
@@ -1040,10 +1111,27 @@ mod tests {
             fade: None,
             extra: Default::default(),
         };
-        let gesture = Gesture::move_blur(&context(), Point::new(100.0, 100.0), block.clone());
-        let update = gesture.update(Point::new(150.0, 130.0), false);
+        let canvas = Size::new(1920.0, 1080.0);
+        let authored = blur_project_rect(&block, canvas);
+        assert!(
+            (authored.x - 100.0).abs() < 1e-6
+                && (authored.y - 100.0).abs() < 1e-6
+                && (authored.width - 300.0).abs() < 1e-6
+                && (authored.height - 200.0).abs() < 1e-6,
+            "normalized geometry converts to the authored pixel rect: {authored:?}"
+        );
+        let gesture = Gesture::move_blur(&context(), Point::new(250.0, 200.0), block.clone());
+        let update = gesture.update(Point::new(300.0, 230.0), false);
         let moved = update.blur.expect("blur moved");
-        assert_eq!((moved.x, moved.y), (150.0, 130.0));
+        let moved_rect = blur_project_rect(&moved, canvas);
+        assert!(
+            (moved_rect.x - 150.0).abs() < 1e-6 && (moved_rect.y - 130.0).abs() < 1e-6,
+            "moved by the drag delta in pixels: {moved_rect:?}"
+        );
+        assert!(
+            moved.x > block.x && moved.y > block.y,
+            "stored centre follows the drag: {moved:?}"
+        );
 
         let gesture = Gesture::resize_blur(
             &context(),
@@ -1053,7 +1141,13 @@ mod tests {
         );
         let update = gesture.update(Point::new(-900.0, -900.0), false);
         let resized = update.blur.expect("blur resized");
-        assert!(resized.width >= MIN_BLUR);
-        assert!(resized.height >= MIN_BLUR);
+        let resized_rect = blur_project_rect(&resized, canvas);
+        assert!(resized_rect.width >= MIN_BLUR);
+        assert!(resized_rect.height >= MIN_BLUR);
+        assert!(
+            resized.width >= ezdit_scene::blur::MIN_BLUR_SIZE
+                && resized.height >= ezdit_scene::blur::MIN_BLUR_SIZE,
+            "stored fractions never drop below the scene minimum: {resized:?}"
+        );
     }
 }

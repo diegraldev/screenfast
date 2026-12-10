@@ -79,7 +79,7 @@ pub fn resolve_caption_style(caption: &Caption) -> CaptionStyle {
         font: CaptionFont::Sans,
         size: DEFAULT_CAPTION_SIZE,
         position: CaptionPosition::Bottom,
-        highlight_word: false,
+        highlight_word: true,
     };
     if let Some(custom) = &caption.style {
         style.font = custom.font;
@@ -602,6 +602,10 @@ mod tests {
         let style = resolve_caption_style(&caption());
         assert_eq!(style.size, DEFAULT_CAPTION_SIZE);
         assert_eq!(style.font, CaptionFont::Sans);
+        assert!(
+            style.highlight_word,
+            "the Highlight-current-word toggle shows ON by default"
+        );
     }
 
     #[test]

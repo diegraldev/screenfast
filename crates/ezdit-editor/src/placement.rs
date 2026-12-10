@@ -18,7 +18,10 @@ pub const IMAGE_CLIP_DURATION: f64 = 5.0;
 pub const AUDIO_CLIP_DURATION: f64 = 10.0;
 /// Default video clip length.
 pub const VIDEO_CLIP_DURATION: f64 = 10.0;
-const PADDING_FRACTION: f64 = 1.0 / 12.0;
+/// Inset left around a freshly placed clip, as a fraction of each canvas axis.
+/// 2.5% per side (48 px on a 1920-wide canvas) keeps a tasteful frame without
+/// shrinking recordings behind a wide band of background.
+const PADDING_FRACTION: f64 = 0.025;
 const WEBCAM_WIDTH_FRACTION: f64 = 0.2;
 const WEBCAM_MARGIN_FRACTION: f64 = 0.025;
 
@@ -388,6 +391,32 @@ pub fn insert_media_assets(
 mod tests {
     use super::*;
     use ezdit_core::ProjectId;
+
+    #[test]
+    fn a_new_video_clip_fills_the_canvas_with_a_tight_frame() {
+        let transform = default_transform(
+            ClipKind::Video,
+            &ezdit_model::Canvas {
+                width: 1920,
+                height: 1080,
+                fps: 60.0,
+            },
+            Some((1920, 1080)),
+        );
+        // 2.5% inset per side: 48 px horizontally, 27 px vertically.
+        assert!((transform.x - 48.0).abs() < 1e-6, "x={}", transform.x);
+        assert!((transform.y - 27.0).abs() < 1e-6, "y={}", transform.y);
+        assert!(
+            (transform.width - 1824.0).abs() < 1e-6,
+            "w={}",
+            transform.width
+        );
+        assert!(
+            (transform.height - 1026.0).abs() < 1e-6,
+            "h={}",
+            transform.height
+        );
+    }
 
     #[test]
     fn a_late_starting_source_is_placed_at_its_offset() {

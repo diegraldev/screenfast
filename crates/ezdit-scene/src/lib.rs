@@ -28,8 +28,8 @@ pub use captions::{
     CAPTION_FONT_MONO, CAPTION_FONT_SANS, CAPTION_FONT_SERIF, CAPTION_REFERENCE_WIDTH,
     CaptionBlock, CaptionLayoutOptions, CaptionLine, CaptionMeasure, CaptionToken,
     ResolvedCaptionStyle, active_word_index, caption_at, caption_block_font, caption_fade_alpha,
-    caption_font, captions_at, captions_opacity_at, layout_caption_blocks, layout_caption_lines,
-    resolve_caption_style,
+    caption_font, captions_at, captions_opacity_at, highlighted_word_index, layout_caption_blocks,
+    layout_caption_lines, resolve_caption_style,
 };
 pub use keystrokes::{
     DEFAULT_KEYSTROKE_OPACITY, DEFAULT_KEYSTROKE_THEME, KEYSTROKE_FONT_STACK,

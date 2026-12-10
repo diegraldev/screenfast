@@ -40,7 +40,7 @@ impl Default for ResolvedCaptionStyle {
             font: CaptionFont::Sans,
             size: DEFAULT_CAPTION_SIZE,
             position: CaptionPosition::Bottom,
-            highlight_word: false,
+            highlight_word: true,
             font_family: CAPTION_FONT_SANS,
             font_weight: 600,
         }
@@ -79,7 +79,7 @@ pub fn resolve_caption_style(
         font: CaptionFont::Sans,
         size: DEFAULT_CAPTION_SIZE,
         position: CaptionPosition::Bottom,
-        highlight_word: false,
+        highlight_word: true,
     });
     let width_scale = reference_width.max(0.01) / CAPTION_REFERENCE_WIDTH;
     let user_scale = crate::math::clamp(scale, 0.1, 4.0);
@@ -211,6 +211,19 @@ pub fn active_word_index(caption: &Caption, time: f64) -> i32 {
         }
     }
     -1
+}
+
+/// Index of the word to paint in the karaoke highlight colour at `time`.
+///
+/// Returns `-1` when `highlight_word` is off, so a caption with the toggle
+/// disabled never paints an active word — in preview or export.
+#[must_use]
+pub fn highlighted_word_index(caption: &Caption, time: f64, highlight_word: bool) -> i32 {
+    if highlight_word {
+        active_word_index(caption, time)
+    } else {
+        -1
+    }
 }
 
 /// Entrance/exit alpha for one caption.
@@ -516,4 +529,78 @@ pub fn layout_caption_blocks(
 #[must_use]
 pub fn caption_block_font(block: &CaptionBlock) -> String {
     caption_font(&block.style)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ezdit_model::{CaptionId, CaptionStyle, CaptionWord, Extra};
+
+    fn caption(style: Option<CaptionStyle>) -> Caption {
+        Caption {
+            id: CaptionId::from("cap-1"),
+            start: 0.0,
+            end: 2.0,
+            text: "one two".to_owned(),
+            words: vec![
+                CaptionWord {
+                    text: "one".to_owned(),
+                    start: 0.0,
+                    end: 1.0,
+                },
+                CaptionWord {
+                    text: "two".to_owned(),
+                    start: 1.0,
+                    end: 2.0,
+                },
+            ],
+            style,
+            extra: Extra::new(),
+        }
+    }
+
+    #[test]
+    fn highlight_word_defaults_on_and_the_toggle_gates_the_active_word() {
+        assert!(
+            ResolvedCaptionStyle::default().highlight_word,
+            "the resolved default highlights"
+        );
+        let unstyled = caption(None);
+        let resolved = resolve_caption_style(&unstyled, 1920.0, 1.0);
+        assert!(resolved.highlight_word, "no style means highlight on");
+        assert_eq!(
+            highlighted_word_index(&unstyled, 0.5, resolved.highlight_word),
+            0,
+            "karaoke active word at 0.5 s"
+        );
+
+        let off = CaptionStyle {
+            highlight_word: false,
+            ..CaptionStyle::default()
+        };
+        let styled_off = caption(Some(off));
+        let resolved_off = resolve_caption_style(&styled_off, 1920.0, 1.0);
+        assert!(!resolved_off.highlight_word);
+        assert_eq!(
+            highlighted_word_index(&styled_off, 0.5, resolved_off.highlight_word),
+            -1,
+            "toggle off: no word is highlighted even mid-word"
+        );
+        assert_eq!(
+            highlighted_word_index(&styled_off, 1.5, resolved_off.highlight_word),
+            -1
+        );
+
+        let on = CaptionStyle {
+            highlight_word: true,
+            ..CaptionStyle::default()
+        };
+        let styled_on = caption(Some(on));
+        let resolved_on = resolve_caption_style(&styled_on, 1920.0, 1.0);
+        assert_eq!(
+            highlighted_word_index(&styled_on, 1.5, resolved_on.highlight_word),
+            1,
+            "toggle back on: karaoke highlighting resumes"
+        );
+    }
 }

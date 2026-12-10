@@ -95,7 +95,7 @@
         "font": "sans",
         "size": 63,
         "position": "bottom",
-        "highlightWord": false,
+        "highlightWord": true,
         "fontFamily": "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif",
         "fontWeight": 600
       }
@@ -178,7 +178,7 @@
               "width": 105
             },
             {
-              "text": "…",
+              "text": "\u2026",
               "start": 2.2,
               "end": 2.2,
               "wordIndex": -1,
@@ -229,7 +229,7 @@
             "font": "sans",
             "size": 42,
             "position": "bottom",
-            "highlightWord": false,
+            "highlightWord": true,
             "fontFamily": "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif",
             "fontWeight": 600
           },
@@ -301,7 +301,7 @@
             "font": "sans",
             "size": 42,
             "position": "bottom",
-            "highlightWord": false,
+            "highlightWord": true,
             "fontFamily": "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif",
             "fontWeight": 600
           },
@@ -373,7 +373,7 @@
             "font": "sans",
             "size": 42,
             "position": "bottom",
-            "highlightWord": false,
+            "highlightWord": true,
             "fontFamily": "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif",
             "fontWeight": 600
           },

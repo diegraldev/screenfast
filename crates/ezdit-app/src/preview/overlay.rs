@@ -17,7 +17,9 @@ use rune::tok::TextStyle;
 use rune::{Color, Cursor, Drag, El, Phase, el, row, text};
 
 use crate::app::App;
-use crate::preview::gesture::{Gesture, GestureContext, LayerHit, TextTarget, topmost_layer_hit};
+use crate::preview::gesture::{
+    Gesture, GestureContext, LayerHit, TextTarget, blur_project_rect, topmost_layer_hit,
+};
 use crate::preview::{
     apply_blur, apply_caption_placement, apply_crop, apply_keystroke_placement, apply_transforms,
 };
@@ -137,12 +139,8 @@ fn overlay(app: &App, frame: Rect, laid_out: bool) -> El {
 
     // Blur blocks sit under the selection chrome.
     for block in visible_blurs(project, time, app.preview.selected_blur.as_ref()) {
-        let screen = project_rect_to_screen(
-            Rect::new(block.x, block.y, block.width, block.height),
-            &camera,
-            canvas,
-            viewport,
-        );
+        let screen =
+            project_rect_to_screen(blur_project_rect(block, canvas), &camera, canvas, viewport);
         let selected = app.preview.selected_blur.as_ref() == Some(&block.id);
         let tone = if selected {
             p.steel_bright
@@ -757,12 +755,7 @@ fn begin(app: &mut App, point: Point) {
     let keystroke_layer = keystroke_rects(project, time, canvas);
     let blur_layer: Vec<(BlurBlockId, Rect)> = blurs
         .iter()
-        .map(|block| {
-            (
-                block.id.clone(),
-                Rect::new(block.x, block.y, block.width, block.height),
-            )
-        })
+        .map(|block| (block.id.clone(), blur_project_rect(block, canvas)))
         .collect();
     let clip_layer: Vec<(ClipId, ClipKind, Rect)> = clips
         .iter()
@@ -827,6 +820,20 @@ fn begin(app: &mut App, point: Point) {
             handle,
         ));
         return;
+    }
+
+    // Selected blur block: its resize handles win over everything below it,
+    // exactly like the selected caption/keystroke handles above.
+    if let Some(selected_id) = app.preview.selected_blur.clone()
+        && let Some(block) = blurs.iter().find(|block| block.id == selected_id)
+    {
+        let screen =
+            project_rect_to_screen(blur_project_rect(block, canvas), &camera, canvas, viewport);
+        if let Some(handle) = hit_resize(point, screen, block.rotation) {
+            app.store.begin_transaction("Resize blur");
+            app.preview.gesture = Some(Gesture::resize_blur(&ctx, world, block.clone(), handle));
+            return;
+        }
     }
 
     match topmost_layer_hit(
@@ -904,55 +911,29 @@ fn begin(app: &mut App, point: Point) {
             app.preview.request_render();
             return;
         }
-        // Blur and clip layers keep their dedicated handle-first paths below.
-        _ => {}
-    }
-
-    // Strict top-to-bottom layer hit-testing:
-    // 1. Active blur resize handles
-    // 2. Blur block bodies (always tested before video/webcam clips)
-    // 3. Selected clip resize/rotate/crop handles
-    // 4. Clip bodies
-    if let Some(selected_id) = app.preview.selected_blur.clone()
-        && let Some(block) = blurs.iter().find(|block| block.id == selected_id)
-    {
-        let screen = project_rect_to_screen(
-            Rect::new(block.x, block.y, block.width, block.height),
-            &camera,
-            canvas,
-            viewport,
-        );
-        if let Some(handle) = hit_resize(point, screen, block.rotation) {
-            app.store.begin_transaction("Resize blur");
-            app.preview.gesture = Some(Gesture::resize_blur(&ctx, world, block.clone(), handle));
-            return;
-        }
-    }
-
-    for block in blurs.iter().rev() {
-        let screen = project_rect_to_screen(
-            Rect::new(block.x, block.y, block.width, block.height),
-            &camera,
-            canvas,
-            viewport,
-        );
-        if inside(point, screen, block.rotation) {
-            app.store.begin_transaction("Move blur");
-            app.preview.selected_blur = Some(block.id.clone());
+        Some(LayerHit::Blur(id)) => {
+            let Some(block) = blurs.iter().find(|block| block.id == id).cloned() else {
+                return;
+            };
+            app.preview.selected_blur = Some(id.clone());
             app.preview.selected_caption = None;
             app.preview.selected_keystroke = None;
-            app.inspector_ui.selected_blur = Some(block.id.clone());
-            app.inspector_ui.selected_caption = None;
-            app.inspector_ui.selected_keystroke = None;
             app.preview.selection.clear();
             app.preview.crop_edit = false;
             app.store.select_clip(None);
+            app.inspector_ui.selected_blur = Some(block.id.clone());
+            app.inspector_ui.selected_caption = None;
+            app.inspector_ui.selected_keystroke = None;
             app.focus_left_tab();
-            app.preview.gesture = Some(Gesture::move_blur(&ctx, world, block.clone()));
+            app.store.begin_transaction("Move blur");
+            app.preview.gesture = Some(Gesture::move_blur(&ctx, world, block));
             app.preview.request_render();
             return;
         }
+        // Webcam and clip layers keep their dedicated handle-first paths below.
+        _ => {}
     }
+
     app.preview.selected_blur = None;
     app.preview.selected_caption = None;
     app.preview.selected_keystroke = None;
@@ -1551,15 +1532,17 @@ mod tests {
             s.store.execute(
                 "Add blur",
                 Box::new(|project| {
+                    // Normalized geometry: centre (600, 300) px, 400×200 px extents
+                    // on the 1920×1080 demo canvas — the same units the scene uses.
                     project.blurs = Some(vec![BlurBlock {
                         id: BlurBlockId::from("blur-1"),
                         start: 0.0,
                         duration: 4.0,
-                        x: 400.0,
-                        y: 200.0,
-                        width: 400.0,
-                        height: 200.0,
-                        strength: 12.0,
+                        x: 600.0 / 1920.0,
+                        y: 300.0 / 1080.0,
+                        width: 400.0 / 1920.0,
+                        height: 200.0 / 1080.0,
+                        strength: 0.85,
                         feather: 0.1,
                         radius: None,
                         follow: Default::default(),
@@ -1600,14 +1583,16 @@ mod tests {
             rt.state.preview.selected_blur,
             Some(BlurBlockId::from("blur-1"))
         );
+        let canvas = Size::new(1920.0, 1080.0);
         let moved = rt.state.store.project().blurs.as_ref().unwrap()[0].clone();
-        assert!(moved.x > 420.0, "blur moved right (x={})", moved.x);
-        assert!(moved.y > 210.0, "blur moved down (y={})", moved.y);
+        let moved_rect = blur_project_rect(&moved, canvas);
+        assert!(moved_rect.x > 420.0, "blur moved right (x={moved_rect:?})");
+        assert!(moved_rect.y > 210.0, "blur moved down (y={moved_rect:?})");
 
         // Drag the SE corner handle to resize it.
         let se = (
-            ox + (moved.x + moved.width) as f32 * scale,
-            oy + (moved.y + moved.height) as f32 * scale,
+            ox + (moved_rect.x + moved_rect.width) as f32 * scale,
+            oy + (moved_rect.y + moved_rect.height) as f32 * scale,
         );
         rt.pointer_down(se.0, se.1);
         rt.frame(0.10);
@@ -1617,13 +1602,10 @@ mod tests {
         rt.frame(0.14);
 
         let resized = rt.state.store.project().blurs.as_ref().unwrap()[0].clone();
+        let resized_rect = blur_project_rect(&resized, canvas);
         assert!(
-            resized.width < moved.width && resized.height < moved.height,
-            "blur resized from {}x{} to {}x{}",
-            moved.width,
-            moved.height,
-            resized.width,
-            resized.height
+            resized_rect.width < moved_rect.width && resized_rect.height < moved_rect.height,
+            "blur resized from {moved_rect:?} to {resized_rect:?}"
         );
     }
 
@@ -1647,15 +1629,16 @@ mod tests {
                         clip.transform.height = 1080.0;
                         clip.transform.scale = 1.0;
                     }
+                    // Normalized geometry: centre (700, 400) px, 400×200 px extents.
                     project.blurs = Some(vec![BlurBlock {
                         id: BlurBlockId::from("blur-top"),
                         start: 0.0,
                         duration: 4.0,
-                        x: 500.0,
-                        y: 300.0,
-                        width: 400.0,
-                        height: 200.0,
-                        strength: 12.0,
+                        x: 700.0 / 1920.0,
+                        y: 400.0 / 1080.0,
+                        width: 400.0 / 1920.0,
+                        height: 200.0 / 1080.0,
+                        strength: 0.85,
                         feather: 0.1,
                         radius: None,
                         follow: Default::default(),
@@ -1709,10 +1692,12 @@ mod tests {
         );
 
         // Dragging the SE corner immediately resizes the blur, not the video clip behind it.
+        let canvas = Size::new(1920.0, 1080.0);
         let before = rt.state.store.project().blurs.as_ref().unwrap()[0].clone();
+        let before_rect = blur_project_rect(&before, canvas);
         let se = (
-            ox + (before.x + before.width) as f32 * scale,
-            oy + (before.y + before.height) as f32 * scale,
+            ox + (before_rect.x + before_rect.width) as f32 * scale,
+            oy + (before_rect.y + before_rect.height) as f32 * scale,
         );
         rt.pointer_down(se.0, se.1);
         rt.frame(0.08);
@@ -1722,13 +1707,136 @@ mod tests {
         rt.frame(0.12);
 
         let after = rt.state.store.project().blurs.as_ref().unwrap()[0].clone();
+        let after_rect = blur_project_rect(&after, canvas);
         assert!(
-            after.width < before.width && after.height < before.height,
-            "blur resized from {}x{} to {}x{}",
-            before.width,
-            before.height,
-            after.width,
-            after.height
+            after_rect.width < before_rect.width && after_rect.height < before_rect.height,
+            "blur resized from {before_rect:?} to {after_rect:?}"
         );
+    }
+
+    #[test]
+    fn blur_over_fullscreen_video_click_drag_and_shift_resize_selects_blur_not_video() {
+        use ezdit_model::BlurBlockId;
+        let mut rt = runtime(1440.0, 900.0);
+        rt.update(|s, _| {
+            s.store.execute(
+                "Fullscreen video and blur",
+                Box::new(|project| {
+                    if let Some(clip) = project
+                        .tracks
+                        .iter_mut()
+                        .flat_map(|track| track.clips.iter_mut())
+                        .find(|clip| clip.id == ClipId::from("clip-screen"))
+                    {
+                        clip.transform.x = 0.0;
+                        clip.transform.y = 0.0;
+                        clip.transform.width = 1920.0;
+                        clip.transform.height = 1080.0;
+                        clip.transform.scale = 1.0;
+                    }
+                    project.blurs = Some(vec![BlurBlock {
+                        id: BlurBlockId::from("blur-drag"),
+                        start: 0.0,
+                        duration: 4.0,
+                        x: 700.0 / 1920.0,
+                        y: 400.0 / 1080.0,
+                        width: 400.0 / 1920.0,
+                        height: 200.0 / 1080.0,
+                        strength: 0.85,
+                        feather: 0.1,
+                        radius: None,
+                        follow: Default::default(),
+                        fade: None,
+                        rotation: 0.0,
+                        extra: Default::default(),
+                    }]);
+                    true
+                }),
+            );
+            let clip_id = ClipId::from("clip-screen");
+            s.store.select_clip(Some(clip_id.clone()));
+            s.preview.selection = vec![clip_id];
+        });
+        rt.frame(0.02);
+
+        let (rect, _) = rt
+            .presented("preview/overlay")
+            .expect("overlay is laid out");
+        let frame = canvas_frame_rect(&rt.state);
+        let view = rt.state.preview.view.effective();
+        let ox = rect[0] + (view.offset_x - frame.x) as f32;
+        let oy = rect[1] + (view.offset_y - frame.y) as f32;
+        let scale = view.scale as f32;
+        let canvas = Size::new(1920.0, 1080.0);
+        let clip_before = rt
+            .state
+            .store
+            .project()
+            .find_clip(&ClipId::from("clip-screen"))
+            .expect("fullscreen clip")
+            .transform;
+
+        // Click-drag the blur body on top of the fullscreen video.
+        let centre = (ox + 700.0 * scale, oy + 400.0 * scale);
+        rt.pointer_down(centre.0, centre.1);
+        rt.frame(0.04);
+        rt.pointer_move(centre.0 + 80.0 * scale, centre.1 + 40.0 * scale);
+        rt.frame(0.06);
+        rt.pointer_up(centre.0 + 80.0 * scale, centre.1 + 40.0 * scale);
+        rt.frame(0.08);
+
+        assert_eq!(
+            rt.state.preview.selected_blur,
+            Some(BlurBlockId::from("blur-drag")),
+            "the blur wins the click over the video underneath"
+        );
+        assert!(
+            rt.state.preview.selection.is_empty() && rt.state.store.selected_clip().is_none(),
+            "the video clip is not selected"
+        );
+        let moved = rt.state.store.project().blurs.as_ref().unwrap()[0].clone();
+        let moved_rect = blur_project_rect(&moved, canvas);
+        assert!(
+            (moved_rect.x - 580.0).abs() < 2.0 && (moved_rect.y - 340.0).abs() < 2.0,
+            "blur dragged to {moved_rect:?}, expected ~(580, 340)"
+        );
+
+        // Shift-lock (Lock-ratio toggle) SE resize keeps the 2:1 aspect.
+        rt.update(|s, _| s.preview.aspect_lock = true);
+        rt.frame(0.10);
+        let se = (
+            ox + (moved_rect.x + moved_rect.width) as f32 * scale,
+            oy + (moved_rect.y + moved_rect.height) as f32 * scale,
+        );
+        rt.pointer_down(se.0, se.1);
+        rt.frame(0.12);
+        rt.pointer_move(se.0 + 100.0 * scale, se.1 + 10.0 * scale);
+        rt.frame(0.14);
+        rt.pointer_up(se.0 + 100.0 * scale, se.1 + 10.0 * scale);
+        rt.frame(0.16);
+
+        let resized = rt.state.store.project().blurs.as_ref().unwrap()[0].clone();
+        let resized_rect = blur_project_rect(&resized, canvas);
+        assert!(
+            resized_rect.width > moved_rect.width + 50.0,
+            "blur grew sideways: {moved_rect:?} -> {resized_rect:?}"
+        );
+        let ratio = resized_rect.width / resized_rect.height.max(1.0);
+        assert!(
+            (ratio - 2.0).abs() < 0.05,
+            "Shift lock held the 2:1 aspect: ratio {ratio} ({resized_rect:?})"
+        );
+        let clip_after = rt
+            .state
+            .store
+            .project()
+            .find_clip(&ClipId::from("clip-screen"))
+            .expect("fullscreen clip")
+            .transform;
+        assert_eq!(
+            clip_after, clip_before,
+            "the video underneath is untouched by blur drags"
+        );
+        assert!(rt.state.store.can_undo(), "blur drags are undoable edits");
     }
 }
