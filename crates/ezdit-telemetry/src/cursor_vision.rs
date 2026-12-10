@@ -127,6 +127,28 @@ const POINTER: [&str; 16] = [
     "....XXXXXXXX....",
     "................",
 ];
+/// Thick-outline arrow matching the Bibata family (the default theme on many Arch/CachyOS
+/// installs): a 2 px black outline around the white fill instead of the 1 px outline every
+/// other template assumes. At capture downscale the thin templates score the real glyph at
+/// ~0.83, right at the erase-confidence floor, so detections came and went frame to frame.
+const BIBATA_ARROW: [&str; 16] = [
+    "XX..............",
+    "XXX.............",
+    "XX#X............",
+    "XX##X...........",
+    "XX###X..........",
+    "XX####X.........",
+    "XX#####X........",
+    "XX######X.......",
+    "XX#######X......",
+    "XX########X.....",
+    "XX#########X....",
+    "XX######XXXXXX..",
+    "XX####XX..XX....",
+    "XX###XX...XX....",
+    "XX##XX....XX....",
+    "XXX......XX.....",
+];
 const TEXT: [&str; 16] = [
     "X..X............",
     "X..X............",
@@ -150,6 +172,7 @@ fn art(base: BaseShape) -> &'static [&'static str; 16] {
     match base {
         "pointer" => &POINTER,
         "text" => &TEXT,
+        "bibata-arrow" => &BIBATA_ARROW,
         _ => &ARROW,
     }
 }
@@ -228,7 +251,7 @@ fn build_template(shape: CursorShape, base: BaseShape, scale: f64) -> Template {
 fn templates() -> &'static [Template] {
     static TEMPLATES: OnceLock<Vec<Template>> = OnceLock::new();
     TEMPLATES.get_or_init(|| {
-        let mut all = Vec::with_capacity(9);
+        let mut all = Vec::with_capacity(12);
         for shape in [CursorShape::Arrow, CursorShape::Pointer, CursorShape::Text] {
             let Some(base) = base_shape(shape) else {
                 continue;
@@ -236,6 +259,10 @@ fn templates() -> &'static [Template] {
             for scale in [0.75_f64, 1.0, 1.6] {
                 all.push(build_template(shape, base, scale));
             }
+        }
+        // The installed Bibata arrow (thick outline) as a fourth silhouette.
+        for scale in [0.75_f64, 1.0, 1.6] {
+            all.push(build_template(CursorShape::Arrow, "bibata-arrow", scale));
         }
         all
     })
@@ -260,36 +287,44 @@ pub fn build_cursor_mask(shape: CursorShape, size: usize) -> Vec<u8> {
 /// Downsamples RGBA to a grayscale working frame.
 #[must_use]
 pub fn to_gray(frame: &Frame, max_width: usize) -> GrayFrame {
-    if frame.width == 0 || frame.height == 0 {
+    to_gray_rgba(&frame.data, frame.width, frame.height, max_width)
+}
+
+/// Downsamples tightly packed RGBA bytes to a grayscale working frame.
+///
+/// The slice form lets the capture thread detect on a frame it already owns without cloning
+/// the pixels into a [`Frame`] first.
+#[must_use]
+pub fn to_gray_rgba(data: &[u8], width: usize, height: usize, max_width: usize) -> GrayFrame {
+    if width == 0 || height == 0 {
         return GrayFrame::default();
     }
-    let factor = frame.width.div_ceil(max_width.max(1)).max(1);
-    let width = frame.width / factor;
-    let height = frame.height / factor;
-    let mut data = vec![0.0_f32; width * height];
-    for y in 0..height {
-        for x in 0..width {
+    let factor = width.div_ceil(max_width.max(1)).max(1);
+    let work_width = width / factor;
+    let work_height = height / factor;
+    let mut gray = vec![0.0_f32; work_width * work_height];
+    for y in 0..work_height {
+        for x in 0..work_width {
             let mut total = 0.0_f64;
             let mut count = 0_u32;
             for oy in 0..factor {
                 let sy = y * factor + oy;
-                if sy >= frame.height {
+                if sy >= height {
                     break;
                 }
                 for ox in 0..factor {
                     let sx = x * factor + ox;
-                    if sx >= frame.width {
+                    if sx >= width {
                         break;
                     }
-                    let index = (sy * frame.width + sx) * 4;
-                    let channel = |offset: usize| {
-                        f64::from(frame.data.get(index + offset).copied().unwrap_or(0))
-                    };
+                    let index = (sy * width + sx) * 4;
+                    let channel =
+                        |offset: usize| f64::from(data.get(index + offset).copied().unwrap_or(0));
                     total += 0.299 * channel(0) + 0.587 * channel(1) + 0.114 * channel(2);
                     count += 1;
                 }
             }
-            data[y * width + x] = if count > 0 {
+            gray[y * work_width + x] = if count > 0 {
                 (total / f64::from(count)) as f32
             } else {
                 0.0
@@ -297,9 +332,9 @@ pub fn to_gray(frame: &Frame, max_width: usize) -> GrayFrame {
         }
     }
     GrayFrame {
-        data,
-        width,
-        height,
+        data: gray,
+        width: work_width,
+        height: work_height,
         factor,
     }
 }
@@ -561,7 +596,21 @@ impl CursorDetector {
 
     /// Runs detection on one frame, reusing the previous frame for motion candidates.
     pub fn detect(&mut self, frame: &Frame) -> Option<CursorDetection> {
-        let current = to_gray(frame, self.max_width);
+        self.detect_rgba(&frame.data, frame.width, frame.height)
+    }
+
+    /// Runs detection on tightly packed RGBA bytes without taking ownership of the pixels.
+    ///
+    /// The Linux capture thread erases the burned-in native cursor from the very frame it
+    /// detects it in, so it detects on the converted buffer in place instead of cloning it
+    /// into a [`Frame`] for a side thread.
+    pub fn detect_rgba(
+        &mut self,
+        data: &[u8],
+        width: usize,
+        height: usize,
+    ) -> Option<CursorDetection> {
+        let current = to_gray_rgba(data, width, height, self.max_width);
         if current.width < 32 || current.height < 32 {
             return None;
         }
@@ -735,6 +784,91 @@ mod tests {
             "confidence {}",
             detection.confidence
         );
+    }
+
+    /// The real Bibata-Modern-Ice `left_ptr` glyph at its nominal 24 px size (white fill,
+    /// 2 px black outline, hotspot `(5, 1)`), classified from the installed Xcursor theme:
+    /// `#` fill, `X` outline, `.` transparent.
+    const BIBATA_24: [&str; 24] = [
+        "........................",
+        ".....XX.................",
+        "....XXXXX...............",
+        "....X##XXX..............",
+        "...XX####XX.............",
+        "...XX#####XX............",
+        "...XX######XX...........",
+        "...XX#######XX..........",
+        "...XX########XXX........",
+        "...XX#########XXX.......",
+        "...XX##########XXX......",
+        "...XX###########XXX.....",
+        "...XX#############XX....",
+        "...XX##############X....",
+        "...XX##############XX...",
+        "...XX##############X....",
+        "...XX########XXXXXXX....",
+        "...XX######XXXXXXXX.....",
+        "...XX#####XX............",
+        "....X####XX.............",
+        "....XX##XX..............",
+        ".....XXXX...............",
+        "......XX................",
+        "........................",
+    ];
+
+    fn draw_bibata(frame: &mut Frame, left: usize, top: usize) {
+        for (row, line) in BIBATA_24.iter().enumerate() {
+            for (col, pixel) in line.bytes().enumerate() {
+                let value = match pixel {
+                    b'#' => 255_u8,
+                    b'X' => 0,
+                    _ => continue,
+                };
+                let index = ((top + row) * frame.width + left + col) * 4;
+                frame.data[index] = value;
+                frame.data[index + 1] = value;
+                frame.data[index + 2] = value;
+                frame.data[index + 3] = 255;
+            }
+        }
+    }
+
+    #[test]
+    fn detects_the_installed_bibata_cursor_at_capture_confidence() {
+        // Regression for the niri double cursor: the capture thread erases the native arrow
+        // with a detector floored at 0.8 confidence, and the Bibata-Modern-Ice cursor this
+        // machine actually runs (24 px, thick black outline) must clear that floor at real
+        // capture size — 1920x1080 downscaled to the 960 px working frame, where the glyph
+        // is 12 px and the thin-outline templates alone score it at only ~0.83. A dark
+        // background matches the recorded desktop this was measured on.
+        let mut frame = Frame {
+            data: vec![0_u8; 1920 * 1080 * 4],
+            width: 1920,
+            height: 1080,
+        };
+        for pixel in frame.data.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[24, 18, 36, 255]);
+        }
+        draw_bibata(&mut frame, 400, 240);
+        let mut detector = CursorDetector::new(CursorVisionOptions {
+            min_confidence: 0.8,
+            ..CursorVisionOptions::default()
+        });
+        let detection = detector
+            .detect_rgba(&frame.data, frame.width, frame.height)
+            .expect("Bibata arrow detection");
+        // Hotspot (5, 1) inside the 24 px glyph placed at (400, 240).
+        assert!(
+            (detection.x * 1920.0 - 405.0).abs() < 6.0,
+            "x {}",
+            detection.x * 1920.0
+        );
+        assert!(
+            (detection.y * 1080.0 - 241.0).abs() < 6.0,
+            "y {}",
+            detection.y * 1080.0
+        );
+        assert!(detection.confidence >= 0.8, "{}", detection.confidence);
     }
 
     #[test]

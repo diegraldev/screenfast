@@ -18,9 +18,10 @@ use crate::platform::linux::portal::PortalSource;
 use crate::platform::linux::system_audio::SystemAudioCapture;
 use crate::platform::linux::webcam::WebcamCapture;
 use crate::{
-    AudioCapture, AudioSink, CaptureBackend, CaptureError, CaptureRequest, CaptureSurface,
-    CaptureSurfaceInfo, Clock, FrameSink, SystemClock,
+    AssetKind, AudioCapture, AudioSink, CaptureBackend, CaptureError, CaptureRequest,
+    CaptureSurface, CaptureSurfaceInfo, Clock, FrameSink, SystemClock,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 
@@ -167,6 +168,30 @@ impl CaptureBackend for LinuxCaptureBackend {
                 message: "the screen capture stream was not prepared for this take.".to_owned(),
             });
         };
+        // Countdown frames were dropped; restart the cursor and frame origin at GO so
+        // telemetry timestamps line up with the first recorded frame. With a webcam in the
+        // take, GO is its first frame instead: the session's start gate opens at the slowest
+        // source's first frame, and the cursor origin must sit at that same instant or the
+        // vision/SPA samples land a warm-up's worth of seconds late against the media.
+        let begin_on_webcam = request.include_webcam;
+        let sink = if begin_on_webcam {
+            match self.screen.as_ref().map(|control| control.begin_sender()) {
+                Some(begin_tx) => {
+                    let fired = Arc::new(AtomicBool::new(false));
+                    let mut inner = sink;
+                    let wrapped: FrameSink = Box::new(move |frame| {
+                        if frame.kind == AssetKind::Webcam && !fired.swap(true, Ordering::SeqCst) {
+                            let _ = begin_tx.send(());
+                        }
+                        inner(frame);
+                    });
+                    wrapped
+                }
+                None => sink,
+            }
+        } else {
+            sink
+        };
         match shared.lock() {
             Ok(mut slot) => *slot = sink,
             Err(_) => {
@@ -175,9 +200,7 @@ impl CaptureBackend for LinuxCaptureBackend {
                 });
             }
         }
-        // Countdown frames were dropped; restart the cursor and frame origin at GO so telemetry
-        // timestamps line up with the first recorded frame.
-        if let Some(control) = self.screen.as_ref() {
+        if !begin_on_webcam && let Some(control) = self.screen.as_ref() {
             control.begin_recording();
         }
         info!("screen capture started");
@@ -192,6 +215,10 @@ impl CaptureBackend for LinuxCaptureBackend {
                 Ok(()) => info!("webcam capture started"),
                 Err(error) => {
                     warn!(%error, "webcam capture could not start; recording the screen only");
+                    // No webcam frame will ever fire the deferred origin reset.
+                    if let Some(control) = self.screen.as_ref() {
+                        control.begin_recording();
+                    }
                 }
             }
         }

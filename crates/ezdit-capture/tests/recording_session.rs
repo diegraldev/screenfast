@@ -208,7 +208,6 @@ fn fake_backend_take_produces_every_asset() {
         ezdit_capture::RecorderPhase::Recording
     );
     assert!(started.load(Ordering::SeqCst));
-    assert!(active.load(Ordering::SeqCst));
 
     {
         let mut sink_guard = guard(&sink);
@@ -233,6 +232,15 @@ fn fake_backend_take_produces_every_asset() {
             channels: 2,
             samples: vec![0.0, 0.1, 0.2, 0.3],
         });
+    }
+    // The audio chunk opened the start gate; continuous sources keep delivering, and the
+    // frames from here on are the ones that land in the files (warm-up frames are dropped).
+    {
+        let mut sink_guard = guard(&sink);
+        if let Some(sink) = sink_guard.as_mut() {
+            sink(frame(AssetKind::Screen, 50.2));
+            sink(frame(AssetKind::Webcam, 50.2));
+        }
     }
     session.sample_hud(HudRect {
         t: 0.0,
@@ -361,6 +369,13 @@ fn mic_capture_is_written_when_a_provider_is_injected() {
                 channels: 1,
                 samples: vec![0.25, -0.25, 0.5, -0.5, 1.0, -1.0],
             });
+        }
+    }
+    // The mic chunk opened the start gate; the next screen frame is the first written one.
+    {
+        let mut sink_guard = guard(&sink);
+        if let Some(sink) = sink_guard.as_mut() {
+            sink(frame(AssetKind::Screen, 10.1));
         }
     }
     let result = session.stop().expect("stop").expect("take");

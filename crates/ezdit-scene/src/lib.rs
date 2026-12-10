@@ -516,6 +516,52 @@ pub fn find_scene_layer<'a>(scene: &'a Scene, clip_id: &ClipId) -> Option<&'a Sc
         .find(|layer| &layer.id == clip_id)
 }
 
+/// Maps a normalized cursor point into scene (project) pixels for this frame.
+///
+/// `x`/`y` are normalized to the cursor's source clip (`0..=1` across the recorded screen).
+/// With a `clip_id` the point is mapped through that layer's placed rectangle — which
+/// already carries the clip transform, composition padding and the zoom/pan camera — and
+/// inverted through its crop, so the cursor tip stays glued to the exact screen pixel it
+/// was recorded over at any zoom. Layer rotation is applied about the layer centre, exactly
+/// as the layer shader rotates the textured quad.
+///
+/// Without a matching layer the point is treated as normalized canvas coordinates and
+/// mapped through the camera directly (the synthetic-cursor contract).
+#[must_use]
+pub fn cursor_scene_point(scene: &Scene, x: f64, y: f64, clip_id: Option<&ClipId>) -> (f64, f64) {
+    let x = x.clamp(0.0, 1.0);
+    let y = y.clamp(0.0, 1.0);
+    if let Some(layer) = clip_id.and_then(|id| find_scene_layer(scene, id)) {
+        // Invert the crop: the source point's fraction across the *placed* layer. (The
+        // forward `crop_x + x * crop_width` form treated `x` as already crop-local and
+        // drifted as soon as a clip was cropped.)
+        let u = if layer.crop_width > math::EPSILON {
+            (x - layer.crop_x) / layer.crop_width
+        } else {
+            x
+        };
+        let v = if layer.crop_height > math::EPSILON {
+            (y - layer.crop_y) / layer.crop_height
+        } else {
+            y
+        };
+        let dx = (u - 0.5) * layer.width;
+        let dy = (v - 0.5) * layer.height;
+        let (sin, cos) = layer.rotation.sin_cos();
+        return (
+            layer.x + layer.width * 0.5 + dx * cos - dy * sin,
+            layer.y + layer.height * 0.5 + dx * sin + dy * cos,
+        );
+    }
+    let camera = scene.camera;
+    (
+        f64::from(scene.width) * 0.5
+            + (x * f64::from(scene.width) - camera.center_x) * camera.scale,
+        f64::from(scene.height) * 0.5
+            + (y * f64::from(scene.height) - camera.center_y) * camera.scale,
+    )
+}
+
 /// Writes the placed rectangle of a rendered layer into `out`, for selection handles and
 /// snapping.
 ///
@@ -556,5 +602,181 @@ mod tests {
         assign_string(&mut target, "second");
         assert_eq!(target, "second");
         assert_eq!(target.capacity(), capacity);
+    }
+
+    fn screen_project(transform: ezdit_model::Transform) -> Project {
+        use ezdit_model::{
+            Canvas, Clip, ClipEffects, ClipKeyframes, ClipKind, ProjectId, Track, TrackKind,
+        };
+        Project {
+            version: ezdit_model::PROJECT_VERSION,
+            id: ProjectId::from("cursor-zoom"),
+            name: "Cursor zoom".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            canvas: Canvas {
+                width: 1920,
+                height: 1080,
+                fps: 60.0,
+            },
+            background: ezdit_model::Background::default(),
+            tracks: vec![Track {
+                id: "video".into(),
+                kind: TrackKind::Video,
+                name: "Video".into(),
+                muted: false,
+                locked: false,
+                clips: vec![Clip {
+                    id: ClipId::from("clip-screen"),
+                    name: "screen".into(),
+                    kind: ClipKind::Screen,
+                    start: 0.0,
+                    duration: 10.0,
+                    source_in: 0.0,
+                    media_id: None,
+                    transform,
+                    keyframes: ClipKeyframes::default(),
+                    volume: 1.0,
+                    fade_in: 0.0,
+                    fade_out: 0.0,
+                    video_fade_in: 0.0,
+                    video_fade_out: 0.0,
+                    crossfade: None,
+                    muted: false,
+                    effects: ClipEffects {
+                        cursor: true,
+                        ..ClipEffects::default()
+                    },
+                    shadow: None,
+                    crop: None,
+                    mask: None,
+                    frame: None,
+                    extra: serde_json::Map::new(),
+                }],
+                extra: serde_json::Map::new(),
+            }],
+            captions: Vec::new(),
+            zooms: None,
+            blurs: None,
+            keystrokes: None,
+            keystroke_style: None,
+            assets: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    fn full_transform() -> ezdit_model::Transform {
+        ezdit_model::Transform {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            scale: 1.0,
+            rotation: 0.0,
+            opacity: 1.0,
+            radius: 0.0,
+        }
+    }
+
+    fn zoom_camera(scale: f64, center_x: f64, center_y: f64) -> BuildSceneOptions {
+        BuildSceneOptions {
+            camera: Some(Camera {
+                scale,
+                center_x,
+                center_y,
+                ..Camera::identity()
+            }),
+            use_keyframe_camera: false,
+            spotlight: None,
+        }
+    }
+
+    #[test]
+    fn cursor_tip_lands_at_viewport_centre_when_zoom_centres_on_the_click() {
+        // The required case: a click at normalized screen point (0.25, 0.75) under a 2.0x
+        // zoom centred on that same point must render the cursor tip at the exact centre
+        // of the zoomed viewport — the zoomed pixel (0.25, 0.75) sits there.
+        let project = screen_project(full_transform());
+        let scene = build_scene(&project, 5.0, &zoom_camera(2.0, 480.0, 810.0));
+        let layer = find_scene_layer(&scene, &ClipId::from("clip-screen")).expect("screen layer");
+        assert!(
+            (layer.width - 3840.0).abs() < 1e-9 && (layer.height - 2160.0).abs() < 1e-9,
+            "zoomed layer {layer:?}"
+        );
+        let (px, py) = cursor_scene_point(&scene, 0.25, 0.75, Some(&ClipId::from("clip-screen")));
+        assert!(
+            (px - 960.0).abs() < 0.5 && (py - 540.0).abs() < 0.5,
+            "cursor tip ({px}, {py}) must land at the viewport centre (960, 540)"
+        );
+    }
+
+    #[test]
+    fn cursor_follows_the_placed_layer_under_zoom_not_the_canvas() {
+        // A recorded screen clip sits placed and scaled inside the canvas (the shape the
+        // recorder import produces). The cursor must follow that layer's pixels, not the
+        // full-canvas shortcut, which drifts further the harder the zoom pushes.
+        let project = screen_project(ezdit_model::Transform {
+            x: 138.3,
+            y: 65.1,
+            width: 1600.0,
+            height: 900.0,
+            scale: 1.1158,
+            rotation: 0.0,
+            opacity: 1.0,
+            radius: 32.0,
+        });
+        let scene = build_scene(&project, 5.0, &zoom_camera(2.0, 480.0, 810.0));
+        let layer = find_scene_layer(&scene, &ClipId::from("clip-screen")).expect("screen layer");
+        let (px, py) = cursor_scene_point(&scene, 0.25, 0.75, Some(&ClipId::from("clip-screen")));
+        let expected = (layer.x + 0.25 * layer.width, layer.y + 0.75 * layer.height);
+        assert!(
+            (px - expected.0).abs() < 0.5 && (py - expected.1).abs() < 0.5,
+            "cursor ({px}, {py}) must sit on the zoomed layer pixel {expected:?}"
+        );
+        // And it is genuinely the layer mapping, not the canvas shortcut that happens to
+        // agree for a full-bleed clip.
+        let (canvas_px, canvas_py) = cursor_scene_point(&scene, 0.25, 0.75, None);
+        assert!(
+            (px - canvas_px).abs() > 1.0 || (py - canvas_py).abs() > 1.0,
+            "placed-layer cursor must differ from the canvas fallback"
+        );
+    }
+
+    #[test]
+    fn cursor_scene_point_inverts_crop_and_applies_rotation() {
+        let layer = SceneLayer {
+            id: ClipId::from("clip-screen"),
+            x: 100.0,
+            y: 50.0,
+            width: 800.0,
+            height: 400.0,
+            crop_x: 0.25,
+            crop_y: 0.0,
+            crop_width: 0.5,
+            crop_height: 1.0,
+            rotation: std::f64::consts::FRAC_PI_2,
+            ..SceneLayer::default()
+        };
+        let scene = Scene {
+            width: 1920,
+            height: 1080,
+            time: 0.0,
+            background: SceneBackground::default(),
+            layers: vec![layer],
+            layer_count: 1,
+            blackout: 0.0,
+            motion_blur: 0.0,
+            cursor_enabled: true,
+            camera: Camera::identity(),
+            spotlight: SceneSpotlight::default(),
+        };
+        let id = ClipId::from("clip-screen");
+        // Source point at the crop's left edge: fraction 0 across the placed layer, i.e.
+        // local (-400, 0); rotated +90 degrees about the centre (500, 250) -> (500, -150).
+        let (px, py) = cursor_scene_point(&scene, 0.25, 0.5, Some(&id));
+        assert!(
+            (px - 500.0).abs() < 0.5 && (py + 150.0).abs() < 0.5,
+            "rotated crop-edge cursor ({px}, {py})"
+        );
     }
 }

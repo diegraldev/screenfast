@@ -161,34 +161,128 @@ impl SessionConfig {
     }
 }
 
+/// How long the start gate waits for a required source's first frame before opening without
+/// it. The webcam is the slowest source to warm up (0.6–1.0 s on the reference machine); a
+/// camera that never delivers must not hold the whole take hostage.
+const GATE_TIMEOUT_SECONDS: f64 = 3.0;
+
 struct Timeline {
     start: f64,
     paused_total: f64,
     pause_started: Option<f64>,
     active: bool,
     clock: Arc<dyn Clock>,
+    /// Sources whose first frame must arrive before written media begins. Until the gate
+    /// opens every frame is dropped and [`Timeline::start`] is rebased to the last first
+    /// frame, so screen, webcam and audio all begin at take-relative `t = 0` even when the
+    /// webcam takes most of a second to warm up — no junk lead-in from the faster sources.
+    gate_required: Vec<AssetKind>,
+    gate_first: Vec<(AssetKind, f64)>,
+    gate_opened_at: Option<f64>,
+    armed_at: f64,
 }
 
 impl Timeline {
-    fn new(start: f64, clock: Arc<dyn Clock>) -> Self {
+    fn new(start: f64, clock: Arc<dyn Clock>, gate_required: Vec<AssetKind>) -> Self {
         Self {
             start,
             paused_total: 0.0,
             pause_started: None,
             active: true,
             clock,
+            gate_required,
+            gate_first: Vec::new(),
+            gate_opened_at: None,
+            armed_at: start,
         }
+    }
+
+    /// Records a source's first frame and reports whether frames may flow to the writer yet.
+    ///
+    /// The frame that completes the set opens the gate (rebasing `start` to the latest first
+    /// frame) and is itself forwarded at `t = 0`.
+    fn gate_observe(&mut self, kind: AssetKind, timestamp: f64) -> bool {
+        if self.gate_opened_at.is_some() {
+            return true;
+        }
+        if !self.gate_required.contains(&kind) {
+            return false;
+        }
+        if !self.gate_first.iter().any(|(seen, _)| *seen == kind) {
+            self.gate_first.push((kind, timestamp));
+        }
+        self.gate_try_open()
+    }
+
+    /// Opens the gate when every required source has delivered its first frame.
+    fn gate_try_open(&mut self) -> bool {
+        if self.gate_opened_at.is_some() {
+            return true;
+        }
+        let complete = self
+            .gate_required
+            .iter()
+            .all(|required| self.gate_first.iter().any(|(seen, _)| seen == required));
+        if !complete {
+            return false;
+        }
+        let opened = self
+            .gate_first
+            .iter()
+            .map(|(_, at)| *at)
+            .fold(f64::NEG_INFINITY, f64::max);
+        self.open_gate(opened);
+        true
+    }
+
+    fn open_gate(&mut self, opened_at: f64) {
+        self.gate_opened_at = Some(opened_at);
+        self.start = opened_at;
+    }
+
+    /// Stops requiring a source (it failed to start) and opens the gate if the rest arrived.
+    fn gate_disarm(&mut self, kind: AssetKind) {
+        self.gate_required.retain(|required| *required != kind);
+        let _ = self.gate_try_open();
+    }
+
+    /// Opens the gate without the missing sources once the warm-up deadline passes.
+    ///
+    /// Returns the opening instant, or `None` while still waiting (or when the screen itself
+    /// has produced nothing, which `stop` reports as a missing screen take).
+    fn gate_open_timeout(&mut self, now: f64) -> Option<f64> {
+        if self.gate_opened_at.is_some() || now - self.armed_at <= GATE_TIMEOUT_SECONDS {
+            return None;
+        }
+        let screen_at = self
+            .gate_first
+            .iter()
+            .find(|(kind, _)| *kind == AssetKind::Screen)
+            .map(|(_, at)| *at)?;
+        let opened = self
+            .gate_first
+            .iter()
+            .map(|(_, at)| *at)
+            .fold(screen_at, f64::max);
+        self.open_gate(opened);
+        Some(opened)
+    }
+
+    fn gate_opened_at(&self) -> Option<f64> {
+        self.gate_opened_at
+    }
+
+    /// Required sources that never delivered a first frame (for the timeout warning).
+    fn gate_missing(&self) -> Vec<AssetKind> {
+        self.gate_required
+            .iter()
+            .copied()
+            .filter(|required| !self.gate_first.iter().any(|(seen, _)| seen == required))
+            .collect()
     }
 
     fn adjust(&self, timestamp: f64) -> f64 {
         (timestamp - self.start - self.paused_total).max(0.0)
-    }
-
-    /// The real-world instant corresponding to `start`, for stamping input events on the
-    /// same take-relative clock (`t = 0` at the take start, paused spans excluded by the
-    /// collector) instead of rebasing them onto the first event.
-    fn start_instant(&self) -> std::time::Instant {
-        self.clock.instant_at(self.start)
     }
 
     fn pause(&mut self) {
@@ -254,6 +348,10 @@ pub struct RecordingSession {
     telemetry: Option<TelemetryRecorder>,
     mic: Option<Box<dyn AudioCapture>>,
     mic_started: bool,
+    /// Whether the start-gate bookkeeping (clock rebase, telemetry start) has run.
+    gate_synced: bool,
+    /// Whether the telemetry provider has been started (deferred to gate open).
+    telemetry_started: bool,
     screen_size: Arc<Mutex<Option<(u32, u32)>>>,
     hud_mask_rect: Arc<Mutex<Option<HudRect>>>,
     snapshot: RecordingSnapshot,
@@ -304,6 +402,8 @@ impl RecordingSession {
             telemetry: None,
             mic: None,
             mic_started: false,
+            gate_synced: false,
+            telemetry_started: false,
             screen_size: Arc::new(Mutex::new(None)),
             hud_mask_rect: Arc::new(Mutex::new(None)),
             snapshot: RecordingSnapshot::default(),
@@ -418,6 +518,7 @@ impl RecordingSession {
         if self.phase == RecorderPhase::Countdown && self.countdown_remaining() == 0 {
             self.begin()?;
         }
+        self.sync_gate_bookkeeping();
         // Forward the real surface size to telemetry as soon as the first frame reveals it, so
         // pointer normalization uses the captured resolution instead of the nominal default.
         if matches!(
@@ -520,6 +621,7 @@ impl RecordingSession {
         }
 
         self.transition(RecorderPhase::Stopping)?;
+        self.sync_gate_bookkeeping();
         let (clock, duration) = freeze_clock(self.clock, self.config.clock.now());
         self.clock = clock;
         self.set_timeline_active(false);
@@ -648,9 +750,25 @@ impl RecordingSession {
         let now = self.config.clock.now();
         self.clock = begin_clock(now);
         self.started_at_epoch = epoch_millis();
+        self.gate_synced = false;
+        self.telemetry_started = false;
+        // Every enabled source must deliver its first frame before written media begins:
+        // the gate drops the faster sources' warm-up frames and rebases the take clock to
+        // the slowest source's first frame, so all streams start together at t = 0.
+        let mut gate_required = vec![AssetKind::Screen];
+        if self.options.webcam {
+            gate_required.push(AssetKind::Webcam);
+        }
+        if self.options.system_audio {
+            gate_required.push(AssetKind::SystemAudio);
+        }
+        if self.options.mic && self.config.mic.is_some() {
+            gate_required.push(AssetKind::Mic);
+        }
         self.timeline = Some(Arc::new(Mutex::new(Timeline::new(
             now,
             Arc::clone(&self.config.clock),
+            gate_required,
         ))));
 
         let Some(encoder) = self.config.encoder.clone() else {
@@ -702,7 +820,7 @@ impl RecordingSession {
         });
 
         // Telemetry starts before capture so the first pointer event carries a valid timestamp.
-        let mut telemetry = TelemetryRecorder::new(
+        let telemetry = TelemetryRecorder::new(
             self.config.telemetry.take(),
             self.surface,
             self.screen_size
@@ -722,31 +840,9 @@ impl RecordingSession {
                 height: 1080.0,
             }),
         );
-        let origin = self
-            .timeline
-            .as_ref()
-            .and_then(|timeline| {
-                timeline
-                    .lock()
-                    .ok()
-                    .map(|timeline| timeline.start_instant())
-            })
-            .unwrap_or_else(std::time::Instant::now);
-        if self.options.telemetry
-            && let Err(error) = telemetry.start(self.started_at_epoch, origin)
-        {
-            // Linux input capture needs group membership or evdev access that a sandboxed or
-            // Wayland desktop may not grant. That is a normal degradation, not something to
-            // interrupt a take for: the video and audio still record cleanly.
-            if cfg!(target_os = "linux") {
-                tracing::debug!(%error, "global input telemetry unavailable; recording without it");
-            } else {
-                self.warn(format!(
-                    "Global input telemetry could not start: {error}. Clicks and keystrokes will be missing from this take."
-                ));
-            }
-        }
-        telemetry.set_phase(RecorderPhase::Recording);
+        // Telemetry starts when the start gate opens (see `sync_gate_bookkeeping`), with its
+        // origin at the gate instant, so input events and written media share the same t = 0
+        // instead of the input track carrying the webcam warm-up as a silent offset.
         self.telemetry = Some(telemetry);
 
         let timeline = self.timeline.clone();
@@ -754,10 +850,13 @@ impl RecordingSession {
             let Some(timeline) = timeline.as_ref() else {
                 return;
             };
-            let Ok(timeline) = timeline.lock() else {
+            let Ok(mut timeline) = timeline.lock() else {
                 return;
             };
             if !timeline.active {
+                return;
+            }
+            if !timeline.gate_observe(frame.kind, frame.timestamp) {
                 return;
             }
             let mut frame = frame;
@@ -778,6 +877,7 @@ impl RecordingSession {
                 self.warn(format!(
                     "System audio could not be recorded: {error}. The video keeps recording without it."
                 ));
+                self.disarm_gate(AssetKind::SystemAudio);
             }
         }
 
@@ -791,6 +891,7 @@ impl RecordingSession {
                     }
                     Err(error) => {
                         self.warn(device_error_message("microphone", &error.to_string()));
+                        self.disarm_gate(AssetKind::Mic);
                     }
                 }
             } else {
@@ -798,6 +899,7 @@ impl RecordingSession {
             }
         }
 
+        self.sync_gate_bookkeeping();
         self.emit();
         Ok(())
     }
@@ -813,7 +915,7 @@ impl RecordingSession {
             let Some(timeline) = timeline.as_ref() else {
                 return;
             };
-            let Ok(timeline) = timeline.lock() else {
+            let Ok(mut timeline) = timeline.lock() else {
                 return;
             };
             if !timeline.active {
@@ -825,6 +927,9 @@ impl RecordingSession {
             // and then to the *first sample* of the block: `now - block_duration`, so a
             // callback that fires late does not shift the block's audio late with it.
             let source = resolve_audio_source_timestamp(&chunk, clock.now());
+            if !timeline.gate_observe(kind, source) {
+                return;
+            }
             chunk.timestamp = timeline.adjust(source);
             let _ = tx.send(MediaMessage::Audio { kind, chunk });
         })
@@ -925,6 +1030,83 @@ impl RecordingSession {
             self.warn(format!("The microphone could not be released: {error}"));
         }
         self.mic_started = false;
+    }
+
+    /// Drops a failed source from the start gate so the remaining sources can open it.
+    fn disarm_gate(&self, kind: AssetKind) {
+        if let Some(timeline) = self.timeline.as_ref()
+            && let Ok(mut timeline) = timeline.lock()
+        {
+            timeline.gate_disarm(kind);
+        }
+    }
+
+    /// Runs the bookkeeping the start gate opening requires, exactly once.
+    ///
+    /// Opening rebases the take clock to the gate instant (so elapsed and the recorded
+    /// duration exclude the warm-up) and starts telemetry with its origin at the same
+    /// instant. Called from `tick`, `stop` and the end of `begin`; the gate itself opens
+    /// on the capture threads as first frames arrive, and by timeout when a required
+    /// source never delivers.
+    fn sync_gate_bookkeeping(&mut self) {
+        if self.gate_synced {
+            return;
+        }
+        let Some(timeline) = self.timeline.clone() else {
+            return;
+        };
+        let Ok(mut timeline) = timeline.lock() else {
+            return;
+        };
+        let opened_at = match timeline.gate_opened_at() {
+            Some(opened) => Some((opened, Vec::new())),
+            None => timeline
+                .gate_open_timeout(self.config.clock.now())
+                .map(|opened| (opened, timeline.gate_missing())),
+        };
+        let Some((opened_at, missing)) = opened_at else {
+            return;
+        };
+        drop(timeline);
+        self.gate_synced = true;
+        if self.clock.started_at.is_some() {
+            self.clock.started_at = Some(opened_at);
+        }
+        if !missing.is_empty() {
+            let labels: Vec<&str> = missing.iter().map(|kind| kind_label(*kind)).collect();
+            self.warn(format!(
+                "{} did not start in time; the take keeps recording without it.",
+                labels.join(" and ")
+            ));
+        }
+        if self.options.telemetry && !self.telemetry_started {
+            self.telemetry_started = true;
+            let origin = self.config.clock.instant_at(opened_at);
+            let started = self
+                .telemetry
+                .as_mut()
+                .map(|telemetry| telemetry.start(self.started_at_epoch, origin));
+            match started {
+                Some(Err(error)) => {
+                    // Linux input capture needs group membership or evdev access that a
+                    // sandboxed or Wayland desktop may not grant. That is a normal
+                    // degradation, not something to interrupt a take for: the video and
+                    // audio still record cleanly.
+                    if cfg!(target_os = "linux") {
+                        tracing::debug!(%error, "global input telemetry unavailable; recording without it");
+                    } else {
+                        self.warn(format!(
+                            "Global input telemetry could not start: {error}. Clicks and keystrokes will be missing from this take."
+                        ));
+                    }
+                }
+                _ => {
+                    if let Some(telemetry) = self.telemetry.as_mut() {
+                        telemetry.set_phase(self.phase);
+                    }
+                }
+            }
+        }
     }
 
     fn fail_start(&mut self) {
@@ -1314,19 +1496,33 @@ pub(crate) fn erase_native_cursor_rgba(
     tip_x: f64,
     tip_y: f64,
 ) {
+    erase_native_cursor_rgba_sized(rgba, frame_width, frame_height, tip_x, tip_y, 32.0);
+}
+
+/// Like [`erase_native_cursor_rgba`] with an explicit patch-box side in pixels, sized to the
+/// detected glyph (cursor themes ship 24–48 px arrows; a fixed 32 px box leaves the tail of
+/// a large cursor behind).
+pub(crate) fn erase_native_cursor_rgba_sized(
+    rgba: &mut [u8],
+    frame_width: u32,
+    frame_height: u32,
+    tip_x: f64,
+    tip_y: f64,
+    sprite_px: f64,
+) {
     const MARGIN: f64 = 2.0;
-    const BOX: f64 = 32.0;
-    if !tip_x.is_finite() || !tip_y.is_finite() {
+    if !tip_x.is_finite() || !tip_y.is_finite() || !sprite_px.is_finite() {
         return;
     }
+    let sprite = sprite_px.clamp(8.0, 160.0);
     mask_hud_rect_rgba(
         rgba,
         frame_width,
         frame_height,
         tip_x - MARGIN,
         tip_y - MARGIN,
-        BOX,
-        BOX,
+        sprite + MARGIN * 2.0,
+        sprite + MARGIN * 2.0,
     );
 }
 
@@ -1766,6 +1962,18 @@ mod tests {
         session.tick().expect("tick");
         assert_eq!(session.snapshot().phase, RecorderPhase::Recording);
         assert!(env.started.load(Ordering::SeqCst));
+        // Telemetry starts when the start gate opens (first frame), not at arm time.
+        assert!(!env.provider_started.load(Ordering::SeqCst));
+        if let Some(sink) = env.sink.lock().expect("sink").as_mut() {
+            sink(CapturedFrame {
+                timestamp: env.clock.now(),
+                width: 64,
+                height: 36,
+                kind: AssetKind::Screen,
+                rgba: vec![1, 2, 3, 4],
+            });
+        }
+        session.tick().expect("tick");
         assert!(env.provider_started.load(Ordering::SeqCst));
 
         env.clock.advance(2.0);
@@ -2174,5 +2382,315 @@ mod tests {
             "Native capture-excluded platforms must not alter frame pixels"
         );
         let _ = std::fs::remove_dir_all(&env_win.dir);
+    }
+
+    #[test]
+    fn start_gate_drops_warmup_frames_and_rebases_to_the_last_first_frame() {
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(10.0));
+        let mut timeline = Timeline::new(10.0, clock, vec![AssetKind::Screen, AssetKind::Webcam]);
+        // The screen is ready immediately, the webcam 0.9 s later: until then nothing flows.
+        assert!(!timeline.gate_observe(AssetKind::Screen, 10.1));
+        assert!(!timeline.gate_observe(AssetKind::Screen, 10.2));
+        assert!(timeline.gate_observe(AssetKind::Webcam, 10.9));
+        assert_eq!(timeline.gate_opened_at(), Some(10.9));
+        assert!((timeline.adjust(10.9)).abs() < 1e-9);
+        assert!((timeline.adjust(11.9) - 1.0).abs() < 1e-9);
+        // Once open, every frame flows.
+        assert!(timeline.gate_observe(AssetKind::Screen, 11.0));
+    }
+
+    #[test]
+    fn start_gate_timeout_opens_without_the_missing_source() {
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(10.0));
+        let mut timeline = Timeline::new(10.0, clock, vec![AssetKind::Screen, AssetKind::Webcam]);
+        assert!(!timeline.gate_observe(AssetKind::Screen, 10.1));
+        // Before the deadline the gate stays shut; after it, the take proceeds screen-only.
+        assert_eq!(timeline.gate_open_timeout(12.9), None);
+        assert_eq!(timeline.gate_open_timeout(13.05), Some(10.1));
+        assert_eq!(timeline.gate_missing(), vec![AssetKind::Webcam]);
+        assert!(timeline.adjust(10.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn start_gate_disarm_opens_with_the_remaining_sources() {
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(10.0));
+        let mut timeline = Timeline::new(10.0, clock, vec![AssetKind::Screen, AssetKind::Mic]);
+        assert!(!timeline.gate_observe(AssetKind::Screen, 10.1));
+        timeline.gate_disarm(AssetKind::Mic);
+        assert_eq!(timeline.gate_opened_at(), Some(10.1));
+    }
+
+    /// The installed Bibata-Modern-Ice arrow (24 px, thick black outline, hotspot `(5, 1)`)
+    /// that the niri capture actually burns into the frames.
+    const BIBATA_24: [&str; 24] = [
+        "........................",
+        ".....XX.................",
+        "....XXXXX...............",
+        "....X##XXX..............",
+        "...XX####XX.............",
+        "...XX#####XX............",
+        "...XX######XX...........",
+        "...XX#######XX..........",
+        "...XX########XXX........",
+        "...XX#########XXX.......",
+        "...XX##########XXX......",
+        "...XX###########XXX.....",
+        "...XX#############XX....",
+        "...XX##############X....",
+        "...XX##############XX...",
+        "...XX##############X....",
+        "...XX########XXXXXXX....",
+        "...XX######XXXXXXXX.....",
+        "...XX#####XX............",
+        "....X####XX.............",
+        "....XX##XX..............",
+        ".....XXXX...............",
+        "......XX................",
+        "........................",
+    ];
+
+    #[test]
+    fn erase_native_cursor_removes_the_installed_bibata_arrow() {
+        let (w, h) = (320_u32, 240_u32);
+        let mut rgba = vec![0_u8; (w * h * 4) as usize];
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[24, 18, 36, 255]);
+        }
+        let (left, top) = (100_usize, 80_usize);
+        for (row, line) in BIBATA_24.iter().enumerate() {
+            for (col, glyph_pixel) in line.bytes().enumerate() {
+                let value = match glyph_pixel {
+                    b'#' => [255_u8, 255, 255, 255],
+                    b'X' => [0, 0, 0, 255],
+                    _ => continue,
+                };
+                let index = ((top + row) * w as usize + left + col) * 4;
+                rgba[index..index + 4].copy_from_slice(&value);
+            }
+        }
+        // Hotspot (5, 1) in the glyph: tip at (105, 81).
+        erase_native_cursor_rgba(&mut rgba, w, h, 105.0, 81.0);
+        for (row, line) in BIBATA_24.iter().enumerate() {
+            for (col, glyph_pixel) in line.bytes().enumerate() {
+                if glyph_pixel == b'.' {
+                    continue;
+                }
+                let index = ((top + row) * w as usize + left + col) * 4;
+                assert_eq!(
+                    &rgba[index..index + 4],
+                    &[24, 18, 36, 255],
+                    "Bibata pixel ({col}, {row}) survived the erase"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn synchronized_start_discards_webcam_warmup_and_aligns_all_streams() {
+        struct RecordingEncoder {
+            spec: VideoSpec,
+            seen: Arc<Mutex<Vec<(AssetKind, f64)>>>,
+        }
+
+        impl VideoEncoder for RecordingEncoder {
+            fn spec(&self) -> &VideoSpec {
+                &self.spec
+            }
+
+            fn encode(
+                &mut self,
+                frame: &CapturedFrame,
+                pts: f64,
+            ) -> Result<Vec<EncodedSample>, CaptureError> {
+                self.seen.lock().expect("seen lock").push((frame.kind, pts));
+                Ok(vec![EncodedSample {
+                    timestamp: pts,
+                    duration: 1.0 / 30.0,
+                    keyframe: true,
+                    data: vec![0, 0, 0, 1],
+                }])
+            }
+        }
+
+        struct RecordingFactory {
+            seen: Arc<Mutex<Vec<(AssetKind, f64)>>>,
+        }
+
+        impl EncoderFactory for RecordingFactory {
+            fn video(
+                &self,
+                _kind: AssetKind,
+                width: u32,
+                height: u32,
+                frame_rate: f64,
+            ) -> Result<Box<dyn VideoEncoder>, CaptureError> {
+                Ok(Box::new(RecordingEncoder {
+                    spec: VideoSpec::new(
+                        width.max(2),
+                        height.max(2),
+                        frame_rate,
+                        vec![1, 0x42, 0, 0x1E, 0xFF, 0xE1, 0, 0],
+                    )
+                    .map_err(|error| CaptureError::Start {
+                        message: error.to_string(),
+                    })?,
+                    seen: Arc::clone(&self.seen),
+                }))
+            }
+        }
+
+        struct FakeMic {
+            slot: Arc<Mutex<Option<AudioSink>>>,
+        }
+
+        impl AudioCapture for FakeMic {
+            fn start(&mut self, sink: AudioSink) -> Result<(), CaptureError> {
+                *self.slot.lock().expect("mic lock") = Some(sink);
+                Ok(())
+            }
+
+            fn stop(&mut self) -> Result<(), CaptureError> {
+                *self.slot.lock().expect("mic lock") = None;
+                Ok(())
+            }
+        }
+
+        let env = env("sync-start");
+        let audio_slot: Arc<Mutex<Option<AudioSink>>> = Arc::new(Mutex::new(None));
+        let mic_slot: Arc<Mutex<Option<AudioSink>>> = Arc::new(Mutex::new(None));
+        let seen: Arc<Mutex<Vec<(AssetKind, f64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut session = RecordingSession::new(
+            Box::new(FakeBackend {
+                started: Arc::clone(&env.started),
+                prepared: Arc::clone(&env.prepared),
+                stopped: Arc::clone(&env.stopped),
+                sink: Arc::clone(&env.sink),
+                audio: Arc::clone(&audio_slot),
+                fail: false,
+                cancel_prepare: false,
+            }),
+            SessionConfig::new(&env.dir)
+                .with_session_id("rec-sync")
+                .with_clock(Arc::clone(&env.clock) as Arc<dyn Clock>)
+                .with_encoder(Arc::new(RecordingFactory {
+                    seen: Arc::clone(&seen),
+                }))
+                .with_mic(Box::new(FakeMic {
+                    slot: Arc::clone(&mic_slot),
+                })),
+        );
+        let sync_options = RecordingOptions {
+            webcam: true,
+            mic: true,
+            system_audio: true,
+            countdown_seconds: Some(0.0),
+            floating_panel: Some(false),
+            ..RecordingOptions::default()
+        };
+        session.start(&sync_options).expect("start");
+
+        let push_frame = |kind: AssetKind, at: f64| {
+            let mut guard = env.sink.lock().expect("sink lock");
+            if let Some(sink) = guard.as_mut() {
+                sink(CapturedFrame {
+                    timestamp: at,
+                    width: 64,
+                    height: 36,
+                    kind,
+                    rgba: vec![1, 2, 3, 4],
+                });
+            }
+        };
+        let push_audio = |slot: &Arc<Mutex<Option<AudioSink>>>, at: f64| {
+            let mut guard = slot.lock().expect("audio lock");
+            if let Some(sink) = guard.as_mut() {
+                sink(CapturedAudio {
+                    timestamp: at,
+                    sample_rate: 48_000,
+                    channels: 1,
+                    samples: vec![0.1; 4800],
+                });
+            }
+        };
+        let push_all = |at: f64| {
+            push_frame(AssetKind::Screen, at);
+            push_frame(AssetKind::Webcam, at);
+            push_audio(&audio_slot, at);
+            push_audio(&mic_slot, at);
+        };
+
+        // Warm-up: the screen delivers for 0.8 s and both audio sources start, but the
+        // webcam only produces its first frame at t = +0.9 s. Everything before that must
+        // be discarded rather than written as junk lead-in.
+        for _ in 0..7 {
+            env.clock.advance(0.1);
+            let now = env.clock.now();
+            push_frame(AssetKind::Screen, now);
+        }
+        env.clock.advance(0.1);
+        let now = env.clock.now();
+        push_audio(&audio_slot, now);
+        push_audio(&mic_slot, now);
+        push_frame(AssetKind::Screen, now);
+        env.clock.advance(0.1);
+        let opened_at = env.clock.now();
+        // The webcam's first frame completes the gate here; it is written at t = 0, along
+        // with the screen frame and audio blocks the still-running sources deliver next.
+        push_frame(AssetKind::Webcam, opened_at);
+        push_frame(AssetKind::Screen, opened_at);
+        push_audio(&audio_slot, opened_at);
+        push_audio(&mic_slot, opened_at);
+        for _ in 0..19 {
+            env.clock.advance(0.1);
+            let now = env.clock.now();
+            push_all(now);
+        }
+        env.clock.advance(0.1);
+        session.tick().expect("tick");
+        let result = session.stop().expect("stop").expect("take");
+
+        let seen = seen.lock().expect("seen lock");
+        let pts_of = |kind: AssetKind| -> Vec<f64> {
+            seen.iter()
+                .filter(|(seen_kind, _)| *seen_kind == kind)
+                .map(|(_, pts)| *pts)
+                .collect()
+        };
+        for kind in [AssetKind::Screen, AssetKind::Webcam] {
+            let pts = pts_of(kind);
+            assert_eq!(pts.len(), 20, "{kind:?} kept only post-gate frames");
+            assert!(pts[0].abs() < 1e-9, "{kind:?} first pts {}", pts[0]);
+            assert!(
+                (pts[19] - 1.9).abs() < 1e-6,
+                "{kind:?} last pts {}",
+                pts[19]
+            );
+            assert!(
+                pts.iter().all(|pts| *pts >= 0.0),
+                "{kind:?} pts must never go negative"
+            );
+        }
+        assert!(result.screen.start_offset.abs() < 1e-9);
+        let webcam = result.webcam.expect("webcam asset");
+        assert!(webcam.start_offset.abs() < 1e-9);
+        let mic = result.mic.expect("mic asset");
+        let system = result.system_audio.expect("system audio asset");
+        assert_eq!(mic.start_offset, 0.0);
+        assert_eq!(system.start_offset, 0.0);
+        for asset in [&result.screen, &webcam, &mic, &system] {
+            assert!(
+                (asset.duration - 2.0).abs() < 0.02,
+                "{:?} duration {}",
+                asset.kind,
+                asset.duration
+            );
+        }
+        assert!(
+            (result.duration - 2.0).abs() < 0.01,
+            "take duration {}",
+            result.duration
+        );
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&env.dir);
     }
 }

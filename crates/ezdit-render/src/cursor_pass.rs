@@ -82,8 +82,10 @@ pub fn cursor_sprite_metrics(
 
 /// Maps a normalized cursor point to device pixels.
 ///
-/// With `clip_id`, the point is mapped through that visible layer's crop and placed rect (already
-/// camera-transformed); without it, it is normalized project-canvas coordinates before the camera.
+/// The scene-space mapping (through the clip layer's placed, camera-transformed rect and
+/// its crop, or through the camera for canvas-normalized points) lives in
+/// [`ezdit_scene::cursor_scene_point`] so preview, export and tests share one transform;
+/// this wrapper only applies the viewport.
 #[must_use]
 pub fn write_cursor_point(
     scene: &Scene,
@@ -92,25 +94,7 @@ pub fn write_cursor_point(
     y: f64,
     clip_id: Option<&ezdit_core::ClipId>,
 ) -> Point {
-    let layer = clip_id.and_then(|id| scene.active_layers().iter().find(|layer| &layer.id == id));
-    let (px, py) = match layer {
-        Some(layer) => {
-            let u = layer.crop_x + clamp(x, 0.0, 1.0) * layer.crop_width;
-            let v = layer.crop_y + clamp(y, 0.0, 1.0) * layer.crop_height;
-            (layer.x + u * layer.width, layer.y + v * layer.height)
-        }
-        None => {
-            let camera = scene.camera;
-            (
-                f64::from(scene.width) * 0.5
-                    + (clamp(x, 0.0, 1.0) * f64::from(scene.width) - camera.center_x)
-                        * camera.scale,
-                f64::from(scene.height) * 0.5
-                    + (clamp(y, 0.0, 1.0) * f64::from(scene.height) - camera.center_y)
-                        * camera.scale,
-            )
-        }
-    };
+    let (px, py) = ezdit_scene::cursor_scene_point(scene, x, y, clip_id);
     Point::new(
         viewport.offset_x + px * viewport.scale,
         viewport.offset_y + py * viewport.scale,

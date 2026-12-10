@@ -13,10 +13,12 @@
 //! burned into the pixels, so converted frames are also handed to a cursor-vision thread
 //! (latest-frame mailbox, every frame) whose detections land in the same telemetry handle. Hand-off
 //! stops permanently once a real SPA sample arrives, so compositors that do emit metadata pay
-//! nothing beyond one emptiness check per frame. In embedded mode the latest detection also
-//! erases the native cursor from the pixels right after it is found (the editor draws its own
-//! styled cursor from telemetry; keeping the OS arrow would double it), while the vision
-//! samples themselves stay in the telemetry handle for fusion.
+//! nothing beyond one emptiness check per frame. In embedded mode the editor draws its own
+//! styled cursor, so the OS arrow must not survive in the pixels: with erase enabled the
+//! capture thread detects inline on the frame itself and erases at that frame's tip before
+//! forwarding (an earlier design erased at the vision thread's latest detection, which
+//! lagged the moving cursor by the detector latency and left it visible trailing the styled
+//! one), while the detection still lands in the telemetry handle for fusion.
 
 use crate::platform::linux::cursor::{
     CursorMetadataMode, CursorSample, CursorTelemetry, normalize,
@@ -175,6 +177,12 @@ impl CaptureControl {
         let _ = self.begin.send(());
     }
 
+    /// A clone of the begin-recording channel, for callers that reset the origin when the
+    /// webcam delivers its first frame (see `LinuxCaptureBackend::start`).
+    pub(crate) fn begin_sender(&self) -> Sender<()> {
+        self.begin.clone()
+    }
+
     /// Stops the worker and waits for the thread to exit.
     pub(crate) fn stop(&mut self) {
         if self.join.is_some() {
@@ -208,6 +216,8 @@ struct Shared {
     skipped: u64,
     logged_unmappable: bool,
     vision_tx: Option<std::sync::mpsc::SyncSender<VisionMsg>>,
+    /// Inline detector for same-frame native-cursor erase (embedded mode).
+    cursor_detector: ezdit_telemetry::CursorDetector,
     erase_native_cursor: bool,
     take_epoch: u64,
     last_vision_at: f64,
@@ -335,6 +345,12 @@ fn run(
         skipped: 0,
         logged_unmappable: false,
         vision_tx: None,
+        cursor_detector: ezdit_telemetry::CursorDetector::new(
+            ezdit_telemetry::CursorVisionOptions {
+                min_confidence: 0.8,
+                ..ezdit_telemetry::CursorVisionOptions::default()
+            },
+        ),
         erase_native_cursor: options.erase_native_cursor,
         take_epoch: 0,
         last_vision_at: f64::NEG_INFINITY,
@@ -431,6 +447,7 @@ fn run(
             state.logged_first_cursor = false;
             state.logged_no_cursor_meta = false;
             state.cursor.begin_take();
+            state.cursor_detector.reset();
             state.take_epoch += 1;
             if let Some(tx) = state.vision_tx.as_ref() {
                 let _ = tx.try_send(VisionMsg::Reset {
@@ -621,7 +638,17 @@ fn process_buffer(
     // frame; the capacity-one mailbox sheds what the detector cannot keep up with). The
     // clone is the price of keeping detection off the PipeWire loop.
     let vision_t = state.cursor_time();
-    let vision_handoff = if state.vision_tx.is_some()
+    // Embedded mode with erase enabled (niri): detect inline on this very frame and erase
+    // at this frame's tip before forwarding. The previous design erased at the vision
+    // thread's *latest* detection, which lagged the moving cursor by the detector's whole
+    // latency — the OS arrow stayed visible trailing the editor's cursor and the patch
+    // smeared wherever the arrow used to be. Inline detection pushes the same telemetry
+    // sample the vision thread would have, so the hand-off is skipped in this mode.
+    let inline_erase = state.erase_native_cursor
+        && state.cursor.mode() == CursorMetadataMode::Embedded
+        && !state.cursor.has_samples();
+    let vision_handoff = if !inline_erase
+        && state.vision_tx.is_some()
         && !state.cursor.has_samples()
         && vision_t - state.last_vision_at >= VISION_INTERVAL
     {
@@ -633,14 +660,36 @@ fn process_buffer(
     } else {
         None
     };
-    // Erase the burned-in native cursor (embedded mode, e.g. niri) at the last detected tip
-    // so the editor's styled cursor is not doubled by the OS one. The vision hand-off above
-    // already cloned the unpatched pixels, so detection and telemetry are unaffected; the
-    // patch itself is the session's border interpolation over a ~32 px box at the tip.
-    if state.erase_native_cursor
+    if inline_erase {
+        if let Some(detection) =
+            state
+                .cursor_detector
+                .detect_rgba(&rgba, width as usize, height as usize)
+        {
+            let tip_x = detection.x * f64::from(width);
+            let tip_y = detection.y * f64::from(height);
+            state.cursor.push_vision(CursorSample {
+                t: vision_t,
+                x: detection.x,
+                y: detection.y,
+                screen_x: tip_x,
+                screen_y: tip_y,
+                visible: true,
+            });
+            // Size the patch to the matched glyph: template scale is relative to a 16 px
+            // sprite at the 960 px working width, so full-res glyph ≈ scale × 16 × factor.
+            let factor = (f64::from(width) / 960.0).ceil().max(1.0);
+            let sprite = (detection.scale * 16.0 * factor + 8.0).clamp(32.0, 72.0);
+            crate::session::erase_native_cursor_rgba_sized(
+                &mut rgba, width, height, tip_x, tip_y, sprite,
+            );
+        }
+    } else if state.erase_native_cursor
         && state.cursor.mode() == CursorMetadataMode::Embedded
         && let Some(tip) = state.cursor.latest_vision()
     {
+        // Erase disabled fast path fell through, or SPA samples arrived after vision locked
+        // on: keep erasing at the last detection rather than leaving the OS arrow behind.
         crate::session::erase_native_cursor_rgba(
             &mut rgba,
             width,
