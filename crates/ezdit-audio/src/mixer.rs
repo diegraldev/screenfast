@@ -20,11 +20,18 @@ use crate::plan::schedule::PlannedAudioClip;
 use ezdit_core::ClipId;
 
 /// Maximum number of simultaneous mixer segments.
-pub const MAX_SEGMENTS: usize = 64;
+///
+/// Sized for two decode chunks being alive at once (the chunk under the playhead plus the
+/// preloaded next chunk) of a click/typing-heavy project; see `playback`.
+pub const MAX_SEGMENTS: usize = 128;
 /// Maximum envelope points carried per segment.
 pub const MAX_ENVELOPE_POINTS: usize = 64;
 /// Number of decoded PCM slots the mixer can hold.
-pub const MAX_BUFFER_SLOTS: usize = 16;
+///
+/// Sized for the distinct buffers of two overlapping chunks (long clips split per chunk plus
+/// the shared click and the distinct typing-bed windows), so allocating the preloaded chunk
+/// never has to evict a buffer the current chunk is still playing.
+pub const MAX_BUFFER_SLOTS: usize = 32;
 /// Upper bound on commands drained per callback to keep the block deadline predictable.
 pub const MAX_COMMANDS_PER_BLOCK: usize = 64;
 
@@ -421,15 +428,28 @@ impl Mixer {
             self.segment_count += 1;
             return;
         }
-        // Full: evict the segment that finishes first when the newcomer outlives it.
-        let mut oldest = 0;
-        for index in 1..self.segment_count {
-            if self.segments[index].end < self.segments[oldest].end {
-                oldest = index;
+        // Full: evict the earliest-finishing segment that ends before the newcomer starts,
+        // but never one that is playing right now. The previous chunk's long mic segment ends
+        // first at a chunk boundary, so the earliest-ending entry used to be exactly the
+        // segment still audible; evicting it silenced the rest of the boundary. When every
+        // candidate is playing, drop the newcomer instead: the worker retires finished
+        // segments before the next chunk, which frees a slot without losing live audio.
+        let now = self.clock.time();
+        let mut victim: Option<usize> = None;
+        for index in 0..self.segment_count {
+            let candidate = &self.segments[index];
+            let playing = candidate.start <= now && now < candidate.end;
+            if playing || candidate.end > segment.start {
+                continue;
+            }
+            let is_earlier =
+                victim.is_none_or(|current| candidate.end < self.segments[current].end);
+            if is_earlier {
+                victim = Some(index);
             }
         }
-        if self.segments[oldest].end <= segment.start {
-            self.segments[oldest] = segment;
+        if let Some(index) = victim {
+            self.segments[index] = segment;
         }
     }
 
@@ -770,6 +790,79 @@ mod tests {
         let id = ClipId::from("clip-a");
         assert_eq!(segment_id(&id), segment_id(&ClipId::from("clip-a")));
         assert_ne!(segment_id(&id), segment_id(&ClipId::from("clip-b")));
+    }
+
+    /// Regression: when the segment table is full, eviction must never take a segment that is
+    /// currently playing. A long mic segment ending at a chunk boundary used to be the
+    /// earliest-ending entry and was overwritten by the next chunk's first segment, silencing
+    /// the remainder of the boundary. A not-yet-started segment may still be evicted instead.
+    #[test]
+    fn add_segment_never_evicts_a_playing_segment() {
+        let (commands, command_rx) = rtrb::RingBuffer::new(4 * MAX_SEGMENTS);
+        let (retired, _retired_rx) = rtrb::RingBuffer::new(64);
+        let clock = AudioClock::new(8_000);
+        let master = MasterGain::new(1.0);
+        let mut mixer = Mixer::new(command_rx, retired, clock.clone(), master, 8_000, 1);
+        let mut commands = commands;
+        clock.start(5.0);
+
+        let push = |commands: &mut rtrb::Producer<MixerCommand>, command: MixerCommand| {
+            commands.push(command).expect("command queue has room");
+        };
+        push(
+            &mut commands,
+            MixerCommand::LoadBuffer(LoadedBuffer {
+                slot: 0,
+                start: 0.0,
+                buffer: AudioBuffer {
+                    sample_rate: 8_000,
+                    channels: 1,
+                    samples: vec![0.5; 8_000 * 32],
+                },
+            }),
+        );
+        // The playing mic segment: starts at 0, ends at the 10 s chunk boundary.
+        push(
+            &mut commands,
+            MixerCommand::AddSegment(plain_segment(1, 0.0, 10.0, 0)),
+        );
+        // Fill every remaining slot with future segments that start after now (5 s).
+        for index in 0..(MAX_SEGMENTS - 1) {
+            let start = 11.0 + index as f64 * 0.01;
+            push(
+                &mut commands,
+                MixerCommand::AddSegment(plain_segment(
+                    100 + index as u64,
+                    start,
+                    start + 0.005,
+                    0,
+                )),
+            );
+        }
+        // The next chunk's first segment, arriving while the mic segment still plays.
+        push(
+            &mut commands,
+            MixerCommand::AddSegment(plain_segment(999, 20.0, 21.0, 0)),
+        );
+
+        let mut block = [0.0_f32; 8];
+        // Drain the queue (64 commands per block) while the clock stays near 5 s.
+        for _ in 0..16 {
+            mixer.process(&mut block);
+        }
+        assert_eq!(mixer.segment_count(), MAX_SEGMENTS);
+        assert!(
+            block.iter().all(|sample| (*sample - 0.5).abs() < 1e-6),
+            "playing mic segment was evicted or silenced: {block:?}"
+        );
+
+        // The newcomer itself must have landed (by evicting a future segment, not the mic).
+        clock.start(20.0);
+        mixer.process(&mut block);
+        assert!(
+            block.iter().all(|sample| (*sample - 0.5).abs() < 1e-6),
+            "newcomer segment never landed: {block:?}"
+        );
     }
 
     #[allow(dead_code)]

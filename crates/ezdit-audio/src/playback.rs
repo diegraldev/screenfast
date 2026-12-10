@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::RecvTimeoutError;
 use ezdit_core::Transport;
@@ -39,6 +39,12 @@ const MAX_CHUNKS_PER_WAKE: usize = 3;
 const COMMAND_CAPACITY: usize = 256;
 /// Ring-buffer depth for buffers handed back by the audio callback.
 const RETIRE_CAPACITY: usize = 64;
+/// How long a control command may wait for ring space before it is reported and dropped.
+///
+/// The audio callback drains up to `MAX_COMMANDS_PER_BLOCK` commands per block, so a full ring
+/// normally frees slots within one block (~25 ms worst case). This budget is a last resort for
+/// a stalled or dead stream, where blocking forever would hang the worker's exit join.
+const COMMAND_PUSH_BUDGET: Duration = Duration::from_millis(250);
 
 /// Tuning for [`PlaybackEngine`].
 #[allow(missing_docs)]
@@ -351,12 +357,11 @@ struct Worker {
     gain_key: String,
     active: Vec<ActiveClip>,
     slot_end: [f64; MAX_BUFFER_SLOTS],
-    /// Decoded buffers already loaded for this chunk, keyed by
-    /// `(asset id, source_start bits, source_end bits)`. Generated SFX clicks
-    /// all decode the same 25 ms of the same asset; sharing one slot (and one
-    /// decode) keeps a click-heavy chunk from exhausting the mixer's slots
-    /// and evicting sounds that have not played yet.
-    buffer_slots: std::collections::HashMap<(String, u64, u64), u16>,
+    /// Decoded buffers already loaded for this chunk, keyed by [`decode_key`].
+    /// Generated SFX clicks all decode the same short range of the same asset;
+    /// sharing one slot (and one decode) keeps a click-heavy chunk from exhausting
+    /// the mixer's slots and evicting sounds that have not played yet.
+    buffer_slots: std::collections::HashMap<(String, i64, i64), u16>,
 }
 
 impl Worker {
@@ -405,8 +410,10 @@ impl Worker {
                     self.begin(time);
                 } else {
                     self.clock.locate(time);
-                    let _ = self.commands.push(MixerCommand::Reset);
+                    self.push_command(MixerCommand::Reset);
                     self.active.clear();
+                    self.slot_end = [0.0; MAX_BUFFER_SLOTS];
+                    self.buffer_slots.clear();
                     self.ahead.reset(time);
                 }
             }
@@ -447,7 +454,7 @@ impl Worker {
         if self.project.is_none() {
             return;
         }
-        let _ = self.commands.push(MixerCommand::Reset);
+        self.push_command(MixerCommand::Reset);
         self.active.clear();
         self.slot_end = [0.0; MAX_BUFFER_SLOTS];
         self.buffer_slots.clear();
@@ -458,8 +465,36 @@ impl Worker {
 
     fn halt(&mut self) {
         self.clock.stop();
-        let _ = self.commands.push(MixerCommand::Reset);
+        self.push_command(MixerCommand::Reset);
         self.active.clear();
+        self.slot_end = [0.0; MAX_BUFFER_SLOTS];
+        self.buffer_slots.clear();
+    }
+
+    /// Pushes a command the mixer must not lose, waiting briefly for ring space.
+    ///
+    /// This worker is not the realtime thread, so yielding here is the backpressure the ring
+    /// needs: a chunk burst (dozens of SFX segments) can fill the ring between two audio
+    /// blocks, and dropping a `LoadBuffer`/`AddSegment` there used to leave the segment
+    /// pointing at a stale slot for the whole chunk. Returns `false` only when the budget
+    /// expires (stalled/dead stream); callers then skip just that item and log loudly instead
+    /// of silently registering state for a buffer the mixer never received.
+    fn push_command(&mut self, command: MixerCommand) -> bool {
+        let mut command = command;
+        let deadline = Instant::now() + COMMAND_PUSH_BUDGET;
+        loop {
+            match self.commands.push(command) {
+                Ok(()) => return true,
+                Err(rtrb::PushError::Full(returned)) => {
+                    command = returned;
+                    if Instant::now() >= deadline {
+                        warn!("mixer command ring stayed full; audio command dropped");
+                        return false;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
     }
 
     fn tick(&mut self) {
@@ -499,6 +534,9 @@ impl Worker {
         }
 
         self.decode_due();
+        // Periodic retirement is idempotent and reissued every tick with a fresher time, so a
+        // single try is enough here; the retire inside `decode_chunk` uses `push_command`
+        // because later loads in that chunk depend on it having taken effect.
         let _ = self.commands.push(MixerCommand::RetireBefore(now));
 
         if let Some(transport) = &self.transport {
@@ -531,21 +569,34 @@ impl Worker {
         // `preload_seconds` early, so retiring at `start` would cut the tail of the previous chunk.
         let now = self.clock.time();
         self.active.retain(|active| active.end > now);
-        let _ = self.commands.push(MixerCommand::RetireBefore(now));
+        self.push_command(MixerCommand::RetireBefore(now));
 
         let plan = plan_audio_window(&project, start, chunk_seconds);
         for planned in &plan.clips {
             // Identical decodes (every click is source [0, 0.07) of the same
-            // asset) share a slot: load once, then point each segment at it.
-            let key = (
-                planned.asset_id.as_str().to_owned(),
-                planned.source_start.to_bits(),
-                planned.source_end.to_bits(),
+            // asset) share a slot: load once, then point each segment at it. A cached slot is
+            // only still loaded in the mixer while some segment referencing it ends after the
+            // playhead; once every such segment has ended, the mixer's retire step may have
+            // freed the buffer, so the decode must be reloaded rather than pointed at blindly.
+            let key = decode_key(
+                planned.asset_id.as_str(),
+                planned.source_start,
+                planned.source_end,
             );
-            let slot = if let Some(slot) = self.buffer_slots.get(&key) {
-                *slot
+            let cached = self
+                .buffer_slots
+                .get(&key)
+                .copied()
+                .filter(|slot| self.slot_end[usize::from(*slot)] > now);
+            let slot = if let Some(slot) = cached {
+                // The slot is live for every segment referencing it, including later ones in
+                // this chunk: extend its lifetime or the allocator will hand it to the next
+                // chunk while a click near this chunk's end is still pending.
+                self.slot_end[usize::from(slot)] =
+                    self.slot_end[usize::from(slot)].max(planned.end);
+                slot
             } else {
-                let slot = self.allocate_slot(start, planned.end);
+                let slot = self.allocate_slot(now, planned.end);
                 match self.source.decode(
                     &planned.asset_id,
                     planned.source_start,
@@ -555,13 +606,20 @@ impl Worker {
                         if buffer.samples.is_empty() {
                             continue;
                         }
-                        drop(self.commands.push(MixerCommand::LoadBuffer(
+                        if !self.push_command(MixerCommand::LoadBuffer(
                             crate::mixer::LoadedBuffer {
                                 slot,
                                 start: planned.source_start,
                                 buffer,
                             },
-                        )));
+                        )) {
+                            warn!(
+                                clip = %planned.clip_name,
+                                "decoded audio could not reach the mixer; the clip will be silent"
+                            );
+                            continue;
+                        }
+                        // Cache only what the mixer actually received.
                         self.buffer_slots.insert(key, slot);
                         slot
                     }
@@ -578,7 +636,13 @@ impl Worker {
 
             let id = chunk_segment_id(&planned.clip_id, start);
             let segment = MixerSegment::from_planned_with_id(planned, slot, id);
-            let _ = self.commands.push(MixerCommand::AddSegment(segment));
+            if !self.push_command(MixerCommand::AddSegment(segment)) {
+                warn!(
+                    clip = %planned.clip_name,
+                    "audio segment could not reach the mixer; the clip will be silent"
+                );
+                continue;
+            }
             self.active.push(ActiveClip {
                 segment_id: id,
                 clip_id: planned.clip_id.clone(),
@@ -588,10 +652,18 @@ impl Worker {
         }
     }
 
-    fn allocate_slot(&mut self, start: f64, end: f64) -> u16 {
+    /// Picks a buffer slot whose current contents are no longer audible at `now`.
+    ///
+    /// The comparison must be against the playhead, never the chunk being decoded: chunks are
+    /// decoded `preload_seconds` early, so a slot whose last segment ends at the next chunk's
+    /// start is still playing for up to `preload_seconds`. Loading into it replaces the buffer
+    /// under that segment, and the mixer then maps its timeline position through the new
+    /// buffer's source anchor, which lands before the buffer and renders silence until the
+    /// boundary. A seek masked the bug because it re-decoded the region aligned to the seek.
+    fn allocate_slot(&mut self, now: f64, end: f64) -> u16 {
         let mut chosen = None;
-        for (index, end) in self.slot_end.iter().enumerate() {
-            if *end <= start {
+        for (index, slot_end) in self.slot_end.iter().enumerate() {
+            if *slot_end <= now {
                 chosen = Some(index);
                 break;
             }
@@ -606,6 +678,11 @@ impl Worker {
             }
             oldest
         });
+        // Whatever the slot held before is gone once the caller loads into it; drop every
+        // cache entry that still points here so a later identical decode reloads instead of
+        // aiming a segment at another asset's buffer.
+        self.buffer_slots
+            .retain(|_, cached| *cached != index as u16);
         self.slot_end[index] = end.max(self.slot_end[index]);
         index as u16
     }
@@ -616,6 +693,7 @@ impl Worker {
         };
         let now = self.clock.time();
         self.active.retain(|active| active.end > now);
+        let mut updates: Vec<MixerSegment> = Vec::new();
         for active in &self.active {
             let from = now.max(0.0);
             if from >= active.end - 1e-3 {
@@ -625,11 +703,33 @@ impl Worker {
             else {
                 continue;
             };
-            let segment =
-                MixerSegment::from_planned_with_id(&planned, active.slot, active.segment_id);
-            let _ = self.commands.push(MixerCommand::AddSegment(segment));
+            updates.push(MixerSegment::from_planned_with_id(
+                &planned,
+                active.slot,
+                active.segment_id,
+            ));
+        }
+        for segment in updates {
+            // A dropped refresh would keep the stale envelope, not silence the clip, but the
+            // reliable push keeps a full ring from turning a gain edit into a lost update.
+            self.push_command(MixerCommand::AddSegment(segment));
         }
     }
+}
+
+/// Cache key for a decoded range, in whole microseconds.
+///
+/// Exact `f64` bits must not be used here: a click's `source_end` is computed as
+/// `clip_start + duration - clip_start`, so the identical 25 ms SFX range at different
+/// timeline positions differs by a few ulps and would miss the cache every time, allocating
+/// a fresh mixer slot per click until the slots ran out. Microsecond quantisation (far below
+/// one sample period at any supported rate) makes identical ranges share one decode/slot.
+fn decode_key(asset: &str, source_start: f64, source_end: f64) -> (String, i64, i64) {
+    (
+        asset.to_owned(),
+        (source_start * 1_000_000.0).round() as i64,
+        (source_end * 1_000_000.0).round() as i64,
+    )
 }
 
 /// Mixer segment ids must differ per decode chunk; combine the clip hash with the chunk index.
@@ -648,6 +748,336 @@ fn chunk_segment_id(clip_id: &ezdit_core::ClipId, chunk_start: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ezdit_core::{AssetId, ClipId, ProjectId, TrackId};
+    use ezdit_model::{
+        Clip, ClipEffects, ClipKeyframes, ClipKind, Extra, Track, TrackKind, Transform,
+    };
+
+    /// Constant-level fake source: every asset decodes to a steady tone at its own level, so a
+    /// window's mean amplitude identifies exactly which tracks are audible in it.
+    struct ConstantSource;
+
+    impl AudioSource for ConstantSource {
+        fn decode(&self, asset: &AssetId, start: f64, end: f64) -> Result<AudioBuffer, AudioError> {
+            let value = match asset.as_str() {
+                "mic" => 0.5,
+                "system" => 0.25,
+                "sfx-click" => 0.9,
+                "sfx-typing" => 0.4,
+                _ => 0.0,
+            };
+            let frames = ((end - start) * 8_000.0).round().max(0.0) as usize;
+            Ok(AudioBuffer {
+                sample_rate: 8_000,
+                channels: 1,
+                samples: vec![value; frames],
+            })
+        }
+    }
+
+    fn audio_clip(id: &str, asset: &str, start: f64, duration: f64, source_in: f64) -> Clip {
+        Clip {
+            id: ClipId::from(id),
+            name: id.to_owned(),
+            kind: ClipKind::Audio,
+            start,
+            duration,
+            source_in,
+            media_id: Some(AssetId::from(asset)),
+            transform: Transform::default(),
+            keyframes: ClipKeyframes {
+                scale: None,
+                x: None,
+                y: None,
+            },
+            volume: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            video_fade_in: 0.0,
+            video_fade_out: 0.0,
+            crossfade: None,
+            muted: false,
+            effects: ClipEffects::default(),
+            shadow: None,
+            crop: None,
+            mask: None,
+            frame: None,
+            extra: Extra::new(),
+        }
+    }
+
+    fn audio_track(id: &str, clips: Vec<Clip>) -> Track {
+        Track {
+            id: TrackId::from(id),
+            kind: TrackKind::Audio,
+            name: id.to_owned(),
+            muted: false,
+            locked: false,
+            clips,
+            extra: Extra::new(),
+        }
+    }
+
+    fn headless_worker(
+        project: Project,
+        command_capacity: usize,
+    ) -> (
+        AudioClock,
+        Mixer,
+        Worker,
+        crossbeam_channel::Sender<Control>,
+    ) {
+        let (commands, command_rx) = rtrb::RingBuffer::new(command_capacity);
+        let (retired, retired_rx) = rtrb::RingBuffer::new(64);
+        let clock = AudioClock::new(8_000);
+        let master = MasterGain::new(1.0);
+        let mixer = Mixer::new(command_rx, retired, clock.clone(), master, 8_000, 1);
+        let (control_tx, control_rx) = crossbeam_channel::unbounded();
+        let worker = Worker {
+            source: Arc::new(ConstantSource),
+            clock: clock.clone(),
+            commands,
+            retired: retired_rx,
+            control: control_rx,
+            ahead: DecodeAhead::new(DEFAULT_CHUNK_SECONDS, DEFAULT_PRELOAD_SECONDS),
+            project: Some(Arc::new(project)),
+            transport: None,
+            structure_key: String::new(),
+            audibility_key: String::new(),
+            gain_key: String::new(),
+            active: Vec::new(),
+            slot_end: [0.0; MAX_BUFFER_SLOTS],
+            buffer_slots: std::collections::HashMap::new(),
+        };
+        (clock, mixer, worker, control_tx)
+    }
+
+    fn click_times() -> Vec<f64> {
+        (0..40).map(|index| 0.5 + index as f64 * 0.85).collect()
+    }
+
+    fn typing_beds() -> Vec<(f64, f64)> {
+        // (timeline start, source offset into the typing bed)
+        (0..8)
+            .map(|index| (2.0 + index as f64 * 4.0, (index % 4) as f64 * 0.37))
+            .collect()
+    }
+
+    fn multitrack_project() -> Project {
+        let clicks: Vec<Clip> = click_times()
+            .iter()
+            .enumerate()
+            .map(|(index, start)| {
+                audio_clip(&format!("click-{index}"), "sfx-click", *start, 0.07, 0.0)
+            })
+            .collect();
+        let typing: Vec<Clip> = typing_beds()
+            .iter()
+            .enumerate()
+            .map(|(index, (start, source_in))| {
+                audio_clip(
+                    &format!("typing-{index}"),
+                    "sfx-typing",
+                    *start,
+                    0.8,
+                    *source_in,
+                )
+            })
+            .collect();
+        let mut sfx_clips = clicks;
+        sfx_clips.extend(typing);
+        let mut project = Project::blank(ProjectId::from("project"), "Project");
+        project.tracks = vec![
+            audio_track("mic-track", vec![audio_clip("mic", "mic", 0.0, 35.0, 0.0)]),
+            audio_track(
+                "system-track",
+                vec![audio_clip("system", "system", 0.0, 35.0, 0.0)],
+            ),
+            audio_track("sfx-track", sfx_clips),
+        ];
+        project
+    }
+
+    /// Regression: a chunk decoded 2.5 s ahead must never reuse the buffer slot of the chunk
+    /// that is still playing. The 35 s project below (mic + system + 40 clicks + typing beds)
+    /// is played block by block through the real `Worker` -> command ring -> `Mixer` path, and
+    /// every 100 ms window without SFX must carry the constant mic+system level (0.75). Before
+    /// the fix the last 2.5 s before each 10 s boundary measured silence: `allocate_slot`
+    /// compared slot lifetimes against the future chunk start instead of the playhead.
+    #[test]
+    fn multitrack_playback_has_no_silent_gaps_at_chunk_boundaries() {
+        let project = multitrack_project();
+        let (clock, mut mixer, mut worker, _control) = headless_worker(project, 256);
+        worker.begin(0.0);
+
+        let mut samples: Vec<f32> = Vec::with_capacity(35 * 8_000);
+        let mut mic_slots: Vec<u16> = Vec::new();
+        let mut block = [0.0_f32; 256];
+        let mut iterations = 0_usize;
+        while clock.time() < 35.0 {
+            iterations += 1;
+            assert!(iterations < 20_000, "playback loop did not terminate");
+            worker.tick();
+            for chunk in 0..4_usize {
+                let start = chunk as f64 * 10.0;
+                let end = ((chunk + 1) as f64 * 10.0).min(35.0);
+                let key = decode_key("mic", start, end);
+                if mic_slots.len() == chunk
+                    && let Some(slot) = worker.buffer_slots.get(&key)
+                {
+                    mic_slots.push(*slot);
+                }
+            }
+            mixer.process(&mut block);
+            samples.extend_from_slice(&block);
+        }
+
+        // Consecutive mic chunks overlap in the mixer (one playing, one preloaded), so each
+        // pair must live in different slots.
+        assert_eq!(
+            mic_slots.len(),
+            4,
+            "every mic chunk was decoded: {mic_slots:?}"
+        );
+        for pair in mic_slots.windows(2) {
+            assert_ne!(
+                pair[0], pair[1],
+                "consecutive mic chunks share a buffer slot: {mic_slots:?}"
+            );
+        }
+
+        let window = 800_usize; // 100 ms at 8 kHz
+        let mut checked = 0_usize;
+        for chunk in samples.chunks(window) {
+            if chunk.len() < window {
+                break;
+            }
+            let window_start = checked as f64 * window as f64 / 8_000.0;
+            let window_end = window_start + window as f64 / 8_000.0;
+            let overlaps_sfx = click_times()
+                .iter()
+                .any(|start| *start < window_end - 0.001 && *start + 0.07 > window_start + 0.001)
+                || typing_beds().iter().any(|(start, _)| {
+                    *start < window_end - 0.001 && *start + 0.8 > window_start + 0.001
+                });
+            if !overlaps_sfx {
+                let mean = chunk.iter().map(|sample| sample.abs()).sum::<f32>() / window as f32;
+                assert!(
+                    (mean - 0.75).abs() < 0.05,
+                    "silent mic gap at {window_start:.2}s: mean amplitude {mean}"
+                );
+            }
+            checked += 1;
+        }
+        assert!(
+            checked >= 340,
+            "expected ~35 s of audio, got {checked} windows"
+        );
+
+        // Every click and typing bed must still be audible (no evicted/stale SFX buffers).
+        let mean_between = |from: f64, to: f64| -> f32 {
+            let lo = (from * 8_000.0) as usize;
+            let hi = ((to * 8_000.0) as usize).min(samples.len());
+            assert!(hi > lo, "window {from}..{to} outside rendered audio");
+            samples[lo..hi].iter().map(|s| s.abs()).sum::<f32>() / (hi - lo) as f32
+        };
+        for start in click_times() {
+            let mean = mean_between(start + 0.015, start + 0.055);
+            assert!(
+                mean > 1.2,
+                "click at {start:.2}s silent or wrong buffer: {mean}"
+            );
+        }
+        for (start, _) in typing_beds() {
+            let mean = mean_between(start + 0.1, start + 0.7);
+            assert!(mean > 0.95, "typing bed at {start:.2}s silent: {mean}");
+        }
+    }
+
+    /// Regression: clicks sharing one decoded buffer must extend that slot's lifetime to the
+    /// last click referencing it. Before the fix the shared slot kept the first click's end,
+    /// so the allocator handed it to a later chunk while later clicks were still pending.
+    #[test]
+    fn shared_click_slot_lifetime_covers_the_last_click() {
+        let mut project = Project::blank(ProjectId::from("project"), "Project");
+        project.tracks = vec![audio_track(
+            "sfx-track",
+            vec![
+                audio_clip("click-a", "sfx-click", 1.0, 0.07, 0.0),
+                audio_clip("click-b", "sfx-click", 9.0, 0.07, 0.0),
+            ],
+        )];
+        let (_clock, _mixer, mut worker, _control) = headless_worker(project, 256);
+        worker.begin(0.0);
+
+        // Both clicks decode the identical source range: exactly one shared slot must exist
+        // (their computed `source_end` differs by ulps, so the cache key is quantised), and
+        // its lifetime must cover the later click.
+        let click_keys: Vec<_> = worker
+            .buffer_slots
+            .keys()
+            .filter(|key| key.0 == "sfx-click")
+            .collect();
+        assert_eq!(
+            click_keys.len(),
+            1,
+            "identical click ranges did not share one slot: {:?}",
+            worker.buffer_slots
+        );
+        let slot = worker.buffer_slots[click_keys[0]];
+        assert!(
+            worker.slot_end[usize::from(slot)] >= 9.07 - 1e-9,
+            "shared click slot {slot} expires at {} but a click plays at 9.0",
+            worker.slot_end[usize::from(slot)]
+        );
+    }
+
+    /// Regression: a full command ring must apply backpressure, not drop the command. A chunk
+    /// burst (many SFX segments decoded between two audio blocks) used to overflow the ring
+    /// and silently lose `LoadBuffer`/`AddSegment` commands for the whole chunk.
+    #[test]
+    fn push_command_retries_until_the_mixer_drains() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let project = Project::blank(ProjectId::from("project"), "Project");
+        let (_clock, mixer, mut worker, _control) = headless_worker(project, 4);
+        // Fill the ring completely.
+        while worker
+            .commands
+            .push(MixerCommand::RetireBefore(0.0))
+            .is_ok()
+        {}
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let pump_stop = Arc::clone(&stop);
+        let pump = thread::spawn(move || {
+            let mut mixer = mixer;
+            let mut block = [0.0_f32; 16];
+            while !pump_stop.load(Ordering::Relaxed) {
+                mixer.process(&mut block);
+            }
+            mixer
+        });
+
+        let segment = MixerSegment {
+            id: 42,
+            start: 0.0,
+            end: 1.0,
+            source_in: 0.0,
+            buffer: u16::MAX,
+            ..MixerSegment::default()
+        };
+        assert!(
+            worker.push_command(MixerCommand::AddSegment(segment)),
+            "segment was dropped instead of waiting for ring space"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let mut mixer = pump.join().expect("pump thread did not panic");
+        let mut block = [0.0_f32; 16];
+        mixer.process(&mut block);
+        assert_eq!(mixer.segment_count(), 1);
+    }
 
     #[test]
     fn decode_ahead_schedules_chunks_ahead_of_the_playhead() {
