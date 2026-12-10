@@ -81,7 +81,10 @@ fn parse_bundled_wav(bytes: &[u8]) -> Option<BundledWav> {
     let data = data?;
     let frames = data.len() / (2 * usize::from(channels));
     let mut samples = Vec::with_capacity(frames * usize::from(channels));
-    for frame in data[..frames * 2 * usize::from(channels)].as_chunks::<2>().0 {
+    for frame in data[..frames * 2 * usize::from(channels)]
+        .as_chunks::<2>()
+        .0
+    {
         let value = i16::from_le_bytes([frame[0], frame[1]]);
         samples.push(f32::from(value) / 32_768.0);
     }
