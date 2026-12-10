@@ -184,6 +184,13 @@ impl Timeline {
         (timestamp - self.start - self.paused_total).max(0.0)
     }
 
+    /// The real-world instant corresponding to `start`, for stamping input events on the
+    /// same take-relative clock (`t = 0` at the take start, paused spans excluded by the
+    /// collector) instead of rebasing them onto the first event.
+    fn start_instant(&self) -> std::time::Instant {
+        self.clock.instant_at(self.start)
+    }
+
     fn pause(&mut self) {
         self.active = false;
         if self.pause_started.is_none() {
@@ -715,8 +722,18 @@ impl RecordingSession {
                 height: 1080.0,
             }),
         );
+        let origin = self
+            .timeline
+            .as_ref()
+            .and_then(|timeline| {
+                timeline
+                    .lock()
+                    .ok()
+                    .map(|timeline| timeline.start_instant())
+            })
+            .unwrap_or_else(std::time::Instant::now);
         if self.options.telemetry
-            && let Err(error) = telemetry.start(self.started_at_epoch)
+            && let Err(error) = telemetry.start(self.started_at_epoch, origin)
         {
             // Linux input capture needs group membership or evdev access that a sandboxed or
             // Wayland desktop may not grant. That is a normal degradation, not something to
@@ -802,7 +819,13 @@ impl RecordingSession {
             if !timeline.active {
                 return;
             }
-            chunk.timestamp = timeline.adjust(clock.now());
+            // Preserve the device's own timestamp (system audio's sample-count clock, the
+            // macOS/WASAPI device PTS) mapped through the take timeline. Only unstamped
+            // chunks (the cpal microphone's `0.0` placeholder) fall back to receipt time,
+            // and then to the *first sample* of the block: `now - block_duration`, so a
+            // callback that fires late does not shift the block's audio late with it.
+            let source = resolve_audio_source_timestamp(&chunk, clock.now());
+            chunk.timestamp = timeline.adjust(source);
             let _ = tx.send(MediaMessage::Audio { kind, chunk });
         })
     }
@@ -1154,26 +1177,9 @@ fn worker_loop(
                         Ok(writer) => {
                             audio.insert(kind, writer);
                             audio_specs.insert(kind, (sample_rate, channels));
-                            // The device opened after the shared take start: pad its delay as
-                            // leading silence so the waveform stays aligned with the video
-                            // instead of shifting early by the open latency.
-                            let silence_frames =
-                                crate::writer::leading_silence_frames(chunk.timestamp, sample_rate);
-                            if silence_frames > 0
-                                && let Some(padded) = audio.get_mut(&kind)
-                            {
-                                let silence = vec![
-                                    0.0_f32;
-                                    (silence_frames as usize)
-                                        .saturating_mul(channels as usize)
-                                ];
-                                if let Err(error) = padded.write(&silence) {
-                                    warn(storage_error_message(Some(&error.to_string())));
-                                    audio.remove(&kind);
-                                    audio_specs.remove(&kind);
-                                    continue;
-                                }
-                            }
+                            // Leading-silence padding for the device-open delay (and any
+                            // later dropped-block gap) happens inside `write_at` below,
+                            // keyed off each chunk's take-relative timestamp.
                         }
                         Err(error) => {
                             warn(format!("{} could not be saved: {error}", kind_label(kind)));
@@ -1193,7 +1199,7 @@ fn worker_loop(
                         audio_specs.remove(&kind);
                         continue;
                     }
-                    if let Err(error) = writer.write(&chunk.samples) {
+                    if let Err(error) = writer.write_at(chunk.timestamp, &chunk.samples) {
                         warn(storage_error_message(Some(&error.to_string())));
                         audio.remove(&kind);
                         audio_specs.remove(&kind);
@@ -1277,6 +1283,51 @@ fn worker_loop(
             Err(_) => break,
         }
     }
+}
+
+/// The clock-domain timestamp a chunk's first sample belongs to, before take adjustment.
+///
+/// A positive finite device timestamp wins as-is. An unstamped chunk (`0.0`, the cpal
+/// microphone placeholder) is stamped with its first-sample time: receipt time minus the
+/// block's own duration.
+fn resolve_audio_source_timestamp(chunk: &CapturedAudio, receipt: f64) -> f64 {
+    if chunk.timestamp.is_finite() && chunk.timestamp > 0.0 {
+        return chunk.timestamp;
+    }
+    let frames = if chunk.sample_rate > 0 && chunk.channels > 0 {
+        (chunk.samples.len() / usize::from(chunk.channels)) as f64
+    } else {
+        0.0
+    };
+    let block = frames / f64::from(chunk.sample_rate.max(1));
+    receipt - block
+}
+
+/// Erases the burned-in native cursor around a detected tip by border interpolation.
+///
+/// The tip is the cursor hotspot; the box extends ~2 px of outline margin past a ~28 px
+/// sprite from there (right and down, where the arrow body lives).
+pub(crate) fn erase_native_cursor_rgba(
+    rgba: &mut [u8],
+    frame_width: u32,
+    frame_height: u32,
+    tip_x: f64,
+    tip_y: f64,
+) {
+    const MARGIN: f64 = 2.0;
+    const BOX: f64 = 32.0;
+    if !tip_x.is_finite() || !tip_y.is_finite() {
+        return;
+    }
+    mask_hud_rect_rgba(
+        rgba,
+        frame_width,
+        frame_height,
+        tip_x - MARGIN,
+        tip_y - MARGIN,
+        BOX,
+        BOX,
+    );
 }
 
 fn kind_slug(kind: AssetKind) -> &'static str {
@@ -1896,6 +1947,70 @@ mod tests {
         // Pixels outside remain untouched.
         let outside = ((ry - 1) * w as usize + rx) * 4;
         assert_eq!(&rgba[outside..outside + 4], &[20, 120, 160, 255]);
+    }
+
+    #[test]
+    fn unstamped_audio_chunks_are_stamped_at_their_first_sample() {
+        // The cpal microphone delivers a 0.0 placeholder; the session must stamp the block
+        // at receipt minus its own duration, not at receipt time.
+        let chunk = CapturedAudio {
+            timestamp: 0.0,
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.0; 480], // 10 ms block
+        };
+        let source = resolve_audio_source_timestamp(&chunk, 10.0);
+        assert!((source - 9.99).abs() < 1e-9, "first-sample stamp {source}");
+        // A device-stamped chunk (system audio's sample-count clock) is preserved as-is.
+        let stamped = CapturedAudio {
+            timestamp: 12.5,
+            ..CapturedAudio {
+                timestamp: 0.0,
+                sample_rate: 48_000,
+                channels: 2,
+                samples: vec![0.0; 4],
+            }
+        };
+        assert_eq!(resolve_audio_source_timestamp(&stamped, 99.0), 12.5);
+    }
+
+    #[test]
+    fn erase_native_cursor_removes_a_bright_arrow_without_artifacts() {
+        let (w, h) = (320_u32, 240_u32);
+        let mut rgba = vec![0_u8; (w * h * 4) as usize];
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[20, 120, 160, 255]);
+        }
+        // A bright native arrow with a dark outline, tip at (100, 80), ~28 px body.
+        let (tx, ty) = (100_usize, 80_usize);
+        for py in ty..(ty + 28) {
+            for px in tx..(tx + 28) {
+                let idx = (py * w as usize + px) * 4;
+                let outline = px == tx || py == ty || px + py == tx + ty + 28;
+                rgba[idx..idx + 4].copy_from_slice(if outline {
+                    &[0, 0, 0, 255]
+                } else {
+                    &[250, 250, 250, 255]
+                });
+            }
+        }
+        let outside_before = rgba.clone();
+        erase_native_cursor_rgba(&mut rgba, w, h, tx as f64, ty as f64);
+        // The whole cursor box now matches the clean background exactly (border
+        // interpolation from a uniform surround), with no bright or black residue.
+        for py in (ty - 1)..(ty + 31) {
+            for px in (tx - 1)..(tx + 31) {
+                let idx = (py * w as usize + px) * 4;
+                assert_eq!(
+                    &rgba[idx..idx + 4],
+                    &[20, 120, 160, 255],
+                    "pixel ({px}, {py}) still shows the native cursor"
+                );
+            }
+        }
+        // Pixels beyond the patch box are untouched.
+        let far = ((ty + 40) * w as usize + tx) * 4;
+        assert_eq!(&rgba[far..far + 4], &outside_before[far..far + 4]);
     }
 
     #[test]

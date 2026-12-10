@@ -29,6 +29,10 @@ pub struct LinuxCaptureBackend {
     clock: Arc<dyn Clock>,
     cursor: CursorTelemetry,
     webcam_device: Option<String>,
+    /// Erase the burned-in native cursor from embedded-mode frames (the editor draws its
+    /// own styled cursor from telemetry, so keeping the native one doubles it — on niri,
+    /// where embedded is the only accurate mode, this is the only way to avoid the double).
+    erase_native_cursor: bool,
     screen: Option<CaptureControl>,
     /// Shared slot the prepared screen thread forwards frames through.
     ///
@@ -57,6 +61,7 @@ impl LinuxCaptureBackend {
             clock,
             cursor: CursorTelemetry::new(),
             webcam_device: None,
+            erase_native_cursor: true,
             screen: None,
             screen_sink: None,
             audio: None,
@@ -69,6 +74,14 @@ impl LinuxCaptureBackend {
     #[must_use]
     pub fn with_webcam_device(mut self, device_id: Option<String>) -> Self {
         self.webcam_device = device_id;
+        self
+    }
+
+    /// Enables or disables erasing the native OS cursor from embedded-mode capture (on by
+    /// default, matching the editor's styled cursor being enabled by default).
+    #[must_use]
+    pub fn with_erase_native_cursor(mut self, erase: bool) -> Self {
+        self.erase_native_cursor = erase;
         self
     }
 
@@ -136,6 +149,7 @@ impl CaptureBackend for LinuxCaptureBackend {
             frame_rate: request.frame_rate.clamp(1.0, 120.0),
             clock: Arc::clone(&self.clock),
             cursor: self.cursor.clone(),
+            erase_native_cursor: self.erase_native_cursor,
         };
         let control = CaptureControl::spawn(options, shared_sink(&shared))?;
         self.screen = Some(control);

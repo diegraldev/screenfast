@@ -146,6 +146,16 @@ impl CursorTelemetry {
             .map_or_else(|_| Vec::new(), |state| state.vision.clone())
     }
 
+    /// The most recent cursor-vision detection, for erasing the burned-in native cursor
+    /// from following frames at capture time.
+    #[must_use]
+    pub fn latest_vision(&self) -> Option<CursorSample> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.vision.last().copied())
+    }
+
     /// Returns `true` once at least one SPA metadata sample has arrived.
     ///
     /// The vision hand-off in the capture thread keys off this: vision runs only while the

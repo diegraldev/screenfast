@@ -75,6 +75,15 @@ impl std::error::Error for TransitionError {}
 pub trait Clock: Send + Sync {
     /// Seconds since an arbitrary fixed origin. Only differences are meaningful.
     fn now(&self) -> f64;
+
+    /// The [`std::time::Instant`] corresponding to a [`now`](Clock::now) reading.
+    ///
+    /// The input backend stamps events from an `Instant` origin, so the session hands it the
+    /// instant of the take start (`Timeline.start`) and events come back already take-relative.
+    /// Clocks without a real instant (manual test clocks) fall back to `Instant::now()`.
+    fn instant_at(&self, _seconds: f64) -> std::time::Instant {
+        std::time::Instant::now()
+    }
 }
 
 /// A monotonic clock backed by [`std::time::Instant`].
@@ -102,6 +111,16 @@ impl Default for SystemClock {
 impl Clock for SystemClock {
     fn now(&self) -> f64 {
         self.origin.elapsed().as_secs_f64()
+    }
+
+    fn instant_at(&self, seconds: f64) -> std::time::Instant {
+        if seconds.is_finite() && seconds >= 0.0 {
+            self.origin
+                .checked_add(std::time::Duration::from_secs_f64(seconds))
+                .unwrap_or(self.origin)
+        } else {
+            self.origin
+        }
     }
 }
 
@@ -351,6 +370,17 @@ mod tests {
         assert_eq!(format_elapsed(3600.0), "1:00:00");
         assert_eq!(format_elapsed(7384.0), "2:03:04");
         assert_eq!(format_elapsed(f64::NAN), "00:00");
+    }
+
+    #[test]
+    fn system_clock_instant_at_round_trips_now() {
+        let clock = SystemClock::new();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let instant = clock.instant_at(clock.now());
+        assert!(
+            instant.elapsed() < std::time::Duration::from_secs(1),
+            "instant_at(now) must be approximately now"
+        );
     }
 
     #[test]

@@ -11,11 +11,16 @@
 //!
 //! Compositors that negotiate metadata mode but never send the meta (niri) leave the cursor
 //! burned into the pixels, so converted frames are also handed to a cursor-vision thread
-//! (latest-frame mailbox, ~10 Hz) whose detections land in the same telemetry handle. Hand-off
+//! (latest-frame mailbox, every frame) whose detections land in the same telemetry handle. Hand-off
 //! stops permanently once a real SPA sample arrives, so compositors that do emit metadata pay
-//! nothing beyond one emptiness check per frame.
+//! nothing beyond one emptiness check per frame. In embedded mode the latest detection also
+//! erases the native cursor from the pixels right after it is found (the editor draws its own
+//! styled cursor from telemetry; keeping the OS arrow would double it), while the vision
+//! samples themselves stay in the telemetry handle for fusion.
 
-use crate::platform::linux::cursor::{CursorSample, CursorTelemetry, normalize};
+use crate::platform::linux::cursor::{
+    CursorMetadataMode, CursorSample, CursorTelemetry, normalize,
+};
 use crate::platform::linux::dmabuf::DmaBufMap;
 use crate::platform::linux::pixel::{PixelFormat, to_rgba};
 use crate::platform::linux::portal::{self, PortalSource};
@@ -34,8 +39,10 @@ use tracing::{debug, info, warn};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(210);
 /// How often the main loop checks for a stop request.
 const STOP_POLL: Duration = Duration::from_millis(100);
-/// Seconds between frames handed to the cursor-vision thread.
-const VISION_INTERVAL: f64 = 0.1;
+/// Seconds between frames handed to the cursor-vision thread. Zero hands off every frame:
+/// the capacity-one mailbox drops what the detector cannot keep up with, and tracking at
+/// full rate is what lets the capture thread erase the native cursor frame-by-frame.
+const VISION_INTERVAL: f64 = 0.0;
 
 /// One message to the cursor-vision thread.
 enum VisionMsg {
@@ -112,6 +119,8 @@ pub(crate) struct CaptureOptions {
     pub(crate) frame_rate: f64,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) cursor: CursorTelemetry,
+    /// Erase the burned-in native cursor (embedded mode) once vision has located it.
+    pub(crate) erase_native_cursor: bool,
 }
 
 /// A running screen-capture thread.
@@ -199,6 +208,7 @@ struct Shared {
     skipped: u64,
     logged_unmappable: bool,
     vision_tx: Option<std::sync::mpsc::SyncSender<VisionMsg>>,
+    erase_native_cursor: bool,
     take_epoch: u64,
     last_vision_at: f64,
     logged_first_cursor: bool,
@@ -325,6 +335,7 @@ fn run(
         skipped: 0,
         logged_unmappable: false,
         vision_tx: None,
+        erase_native_cursor: options.erase_native_cursor,
         take_epoch: 0,
         last_vision_at: f64::NEG_INFINITY,
         logged_first_cursor: false,
@@ -581,7 +592,7 @@ fn process_buffer(
         }
     };
 
-    let rgba = match converted {
+    let mut rgba = match converted {
         Ok(rgba) => rgba,
         Err(error) => {
             state.skipped += 1;
@@ -606,8 +617,9 @@ fn process_buffer(
              recovering the cursor from the captured pixels instead"
         );
     }
-    // Hand this frame to cursor vision only while no SPA sample has ever arrived and at most
-    // ~10 times a second. The clone is the price of keeping detection off the PipeWire loop.
+    // Hand this frame to cursor vision only while no SPA sample has ever arrived (every
+    // frame; the capacity-one mailbox sheds what the detector cannot keep up with). The
+    // clone is the price of keeping detection off the PipeWire loop.
     let vision_t = state.cursor_time();
     let vision_handoff = if state.vision_tx.is_some()
         && !state.cursor.has_samples()
@@ -621,6 +633,22 @@ fn process_buffer(
     } else {
         None
     };
+    // Erase the burned-in native cursor (embedded mode, e.g. niri) at the last detected tip
+    // so the editor's styled cursor is not doubled by the OS one. The vision hand-off above
+    // already cloned the unpatched pixels, so detection and telemetry are unaffected; the
+    // patch itself is the session's border interpolation over a ~32 px box at the tip.
+    if state.erase_native_cursor
+        && state.cursor.mode() == CursorMetadataMode::Embedded
+        && let Some(tip) = state.cursor.latest_vision()
+    {
+        crate::session::erase_native_cursor_rgba(
+            &mut rgba,
+            width,
+            height,
+            tip.x * f64::from(width),
+            tip.y * f64::from(height),
+        );
+    }
     drop(state);
 
     if let Some((tx, epoch, frame_rgba)) = vision_handoff {

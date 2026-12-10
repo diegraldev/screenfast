@@ -6,6 +6,7 @@
 //! deltas and the telemetry stage fuses it with the cursor it sees in captured frames.
 
 use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -106,7 +107,7 @@ impl InputBackend for EvdevBackend {
             let label = format!("ezdit-evdev-pointer-{}", path.display());
             let handle = thread::Builder::new().name(label).spawn(move || {
                 tracing::info!(device = %name, path = %path.display(), "evdev pointer opened");
-                pointer_loop(device, shared);
+                pointer_loop(path, device, shared);
             });
             match handle {
                 Ok(handle) => self.threads.push(handle),
@@ -120,7 +121,7 @@ impl InputBackend for EvdevBackend {
             let label = format!("ezdit-evdev-keyboard-{}", path.display());
             let handle = thread::Builder::new().name(label).spawn(move || {
                 tracing::info!(device = %name, path = %path.display(), "evdev keyboard opened");
-                keyboard_loop(device, shared);
+                keyboard_loop(path, device, shared);
             });
             match handle {
                 Ok(handle) => self.threads.push(handle),
@@ -183,8 +184,71 @@ impl Motion {
     }
 }
 
-fn pointer_loop(mut device: Device, shared: Arc<Shared>) {
+/// Pause before a reopen attempt: exponential from 100 ms, capped at 1 s, so a vanished
+/// device retries steadily without busy-spinning a core for the rest of the take.
+fn reopen_backoff(attempt: u32) -> Duration {
+    let shift = attempt.min(4);
+    Duration::from_millis(100 << shift).min(Duration::from_secs(1))
+}
+
+/// Reopens a failed evdev device until the session stops, logging every failure.
+///
+/// A transient read error (device reset, spurious wakeup) used to return from the loop and
+/// kill the thread permanently — for a keyboard that meant losing every keystroke for the
+/// rest of the take with no signal. Now the failure is loud and the device is reopened.
+fn reopen_device(path: &PathBuf, kind: &str, shared: &Shared) -> Option<Device> {
+    let mut attempt = 0_u32;
+    while shared.is_running() {
+        match Device::open(path) {
+            Ok(device) => {
+                if device.set_nonblocking(true).is_ok() {
+                    tracing::info!(kind, path = %path.display(), "evdev device reopened after a read failure");
+                    return Some(device);
+                }
+                tracing::warn!(kind, path = %path.display(), "evdev device reopened but could not be set non-blocking; retrying");
+            }
+            Err(error) => {
+                tracing::warn!(%error, kind, attempt, path = %path.display(), "evdev device could not be reopened yet; retrying until the take stops");
+            }
+        }
+        attempt += 1;
+        thread::sleep(reopen_backoff(attempt));
+    }
+    None
+}
+
+fn pointer_loop(path: PathBuf, mut device: Device, shared: Arc<Shared>) {
     let mut motion = Motion::default();
+    let mut attempt = 0_u32;
+    while shared.is_running() {
+        match read_pointer_events(&mut device, &shared, &mut motion) {
+            Ok(()) => return,
+            Err(error) => {
+                if !shared.is_running() {
+                    return;
+                }
+                tracing::warn!(%error, attempt, path = %path.display(), "evdev pointer read failed; reopening the device so pointer events keep flowing");
+                motion.flush(&shared);
+                match reopen_device(&path, "pointer", &shared) {
+                    Some(fresh) => {
+                        device = fresh;
+                        motion = Motion::default();
+                        attempt = 0;
+                    }
+                    None => return,
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Reads pointer events until the session stops (`Ok`) or the device errors (`Err`).
+fn read_pointer_events(
+    device: &mut Device,
+    shared: &Shared,
+    motion: &mut Motion,
+) -> Result<(), std::io::Error> {
     while shared.is_running() {
         let events = match device.fetch_events() {
             Ok(events) => events,
@@ -192,10 +256,7 @@ fn pointer_loop(mut device: Device, shared: Arc<Shared>) {
                 thread::sleep(POLL_INTERVAL);
                 continue;
             }
-            Err(error) => {
-                tracing::warn!(%error, "evdev pointer stopped");
-                return;
-            }
+            Err(error) => return Err(error),
         };
         for event in events {
             match event.destructure() {
@@ -227,16 +288,41 @@ fn pointer_loop(mut device: Device, shared: Arc<Shared>) {
                     }
                 }
                 EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _) => {
-                    motion.flush(&shared);
+                    motion.flush(shared);
                 }
                 _ => {}
             }
         }
-        motion.flush(&shared);
+        motion.flush(shared);
+    }
+    Ok(())
+}
+
+fn keyboard_loop(path: PathBuf, mut device: Device, shared: Arc<Shared>) {
+    let mut attempt = 0_u32;
+    while shared.is_running() {
+        match read_keyboard_events(&mut device, &shared) {
+            Ok(()) => return,
+            Err(error) => {
+                if !shared.is_running() {
+                    return;
+                }
+                tracing::warn!(%error, attempt, path = %path.display(), "evdev keyboard read failed; reopening the device so keystrokes keep flowing");
+                match reopen_device(&path, "keyboard", &shared) {
+                    Some(fresh) => {
+                        device = fresh;
+                        attempt = 0;
+                    }
+                    None => return,
+                }
+                attempt += 1;
+            }
+        }
     }
 }
 
-fn keyboard_loop(mut device: Device, shared: Arc<Shared>) {
+/// Reads keyboard events until the session stops (`Ok`) or the device errors (`Err`).
+fn read_keyboard_events(device: &mut Device, shared: &Shared) -> Result<(), std::io::Error> {
     while shared.is_running() {
         let events = match device.fetch_events() {
             Ok(events) => events,
@@ -244,10 +330,7 @@ fn keyboard_loop(mut device: Device, shared: Arc<Shared>) {
                 thread::sleep(POLL_INTERVAL);
                 continue;
             }
-            Err(error) => {
-                tracing::warn!(%error, "evdev keyboard stopped");
-                return;
-            }
+            Err(error) => return Err(error),
         };
         for event in events {
             let EventSummary::Key(_, code, value) = event.destructure() else {
@@ -273,6 +356,7 @@ fn keyboard_loop(mut device: Device, shared: Arc<Shared>) {
             }
         }
     }
+    Ok(())
 }
 
 fn button_of(code: KeyCode) -> Option<MouseButton> {
@@ -281,5 +365,35 @@ fn button_of(code: KeyCode) -> Option<MouseButton> {
         KeyCode::BTN_RIGHT => Some(MouseButton::Right),
         KeyCode::BTN_MIDDLE => Some(MouseButton::Middle),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reopen_backoff_grows_and_caps() {
+        assert_eq!(reopen_backoff(0), Duration::from_millis(100));
+        assert_eq!(reopen_backoff(1), Duration::from_millis(200));
+        assert_eq!(reopen_backoff(2), Duration::from_millis(400));
+        assert_eq!(reopen_backoff(3), Duration::from_millis(800));
+        assert_eq!(reopen_backoff(4), Duration::from_secs(1));
+        assert_eq!(reopen_backoff(30), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn reopen_attempts_stop_with_the_session() {
+        // A stopped session must not spin reopening a missing device: the retry loop exits
+        // as soon as the shared gate closes, even for a path that does not exist.
+        let shared = Shared::new();
+        assert!(
+            reopen_device(
+                &PathBuf::from("/dev/input/ezdit-nonexistent"),
+                "keyboard",
+                &shared
+            )
+            .is_none()
+        );
     }
 }

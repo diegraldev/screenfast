@@ -318,6 +318,10 @@ struct Fuser<'a> {
     last_shape: Option<CursorShape>,
     initialized: bool,
     emitted_initial: bool,
+    /// Last accepted vision position, for the motion guard on warp resyncs.
+    last_vision: Option<(f64, f64)>,
+    /// Time of the last pointer (non-keyboard) input event.
+    last_pointer_t: Option<f64>,
 }
 
 impl<'a> Fuser<'a> {
@@ -336,6 +340,8 @@ impl<'a> Fuser<'a> {
             last_shape: None,
             initialized: false,
             emitted_initial: false,
+            last_vision: None,
+            last_pointer_t: None,
         }
     }
 
@@ -379,9 +385,32 @@ impl<'a> Fuser<'a> {
 
     fn measure(&mut self, sample: &VisionSample, t: f64, dt: f64) {
         self.predict(t);
-        let alpha = (self.opts.vision_gain * (0.5 + 0.5 * sample.confidence)).min(0.9);
         let error_x = sample.x - self.x;
         let error_y = sample.y - self.y;
+        // Warp resync: a compositor pointer warp (or a long event gap ending with the cursor
+        // somewhere dead reckoning never went) must not leave a permanent offset error.
+        // Snap fully and force-emit an absolute move — but only for a high-confidence sample
+        // that either moved against the previous vision fix or follows a >0.5 s pointer-event
+        // gap, so a static-artwork false positive cannot teleport the cursor.
+        let disagreement = error_x.hypot(error_y);
+        let vision_motion = self
+            .last_vision
+            .map_or(0.0, |(lx, ly)| (sample.x - lx).hypot(sample.y - ly));
+        let pointer_gap = self.last_pointer_t.map_or(f64::INFINITY, |last| t - last);
+        let resync = sample.confidence >= 0.8
+            && disagreement > 0.02
+            && (vision_motion > 0.005 || pointer_gap > 0.5);
+        self.last_vision = Some((sample.x, sample.y));
+        if resync {
+            self.x = clamp01(sample.x);
+            self.y = clamp01(sample.y);
+            self.vx = 0.0;
+            self.vy = 0.0;
+            self.last_t = t;
+            self.emit_move(t, true);
+            return;
+        }
+        let alpha = (self.opts.vision_gain * (0.5 + 0.5 * sample.confidence)).min(0.9);
         self.x = clamp01(self.x + error_x * alpha);
         self.y = clamp01(self.y + error_y * alpha);
         self.vx = self.vx * 0.6 + (error_x / dt) * 0.4 * alpha;
@@ -406,6 +435,9 @@ impl<'a> Fuser<'a> {
         let Some(input) = item.input else {
             return;
         };
+        if !matches!(input, CompanionEvent::Key { .. }) {
+            self.last_pointer_t = Some(input.time());
+        }
         self.predict(input.time());
         match input {
             CompanionEvent::Move { t, .. } => {
@@ -602,13 +634,43 @@ pub fn reanchor_track(
         }
     };
 
-    // Smoothed offset per sample.
+    // Is this sample a warp resync? High confidence, disagrees with dead reckoning by more
+    // than 2% of the screen, and either the vision fix itself moved or a >0.5 s gap in
+    // pointer events precedes it. Static-artwork false positives (no vision motion, events
+    // flowing normally) never qualify.
+    let is_resync = |index: usize, sample: &AbsoluteSample, raw: (f64, f64)| -> bool {
+        if sample.confidence < 0.8 || raw.0.hypot(raw.1) <= 0.02 {
+            return false;
+        }
+        let vision_motion = if index == 0 {
+            0.0
+        } else {
+            let previous = &usable[index - 1];
+            (sample.x - previous.x).hypot(sample.y - previous.y)
+        };
+        if vision_motion > 0.005 {
+            return true;
+        }
+        let pointer_gap = match pointer.binary_search_by(|probe| probe.0.total_cmp(&sample.t)) {
+            Ok(at) => sample.t - pointer[at].0,
+            Err(0) => f64::INFINITY,
+            Err(at) => sample.t - pointer[at - 1].0,
+        };
+        pointer_gap > 0.5
+    };
+
+    // Smoothed offset per sample; a resync snaps the offset exactly instead of smoothing
+    // toward it, so a compositor warp does not leave a permanent residual error.
     let mut offsets: Vec<(f64, f64)> = Vec::with_capacity(usable.len());
-    for sample in &usable {
+    let mut resyncs: Vec<bool> = Vec::with_capacity(usable.len());
+    for (index, sample) in usable.iter().enumerate() {
         let (dead_x, dead_y) = dead_at(sample.t);
         let raw = (sample.x - dead_x, sample.y - dead_y);
+        let resync = is_resync(index, sample, raw);
+        resyncs.push(resync);
         let offset = match offsets.last() {
             None => raw,
+            Some(_current) if resync => raw,
             Some(current) => {
                 let gain = (0.55 + 0.45 * sample.confidence).min(0.95);
                 (
@@ -677,6 +739,35 @@ pub fn reanchor_track(
             }
             TelemetryEvent::Key { .. } | TelemetryEvent::Cursor { .. } => {}
         }
+    }
+
+    // Emit an absolute move at each resync sample the shifted track does not already land
+    // on, so a warp is visible in the track at the moment it happened rather than only
+    // taking effect at the next pointer event.
+    let mut inserted: Vec<TelemetryEvent> = Vec::new();
+    for (sample, resync) in usable.iter().zip(&resyncs) {
+        if !resync {
+            continue;
+        }
+        let already_there = anchored.events.iter().any(|event| match event {
+            TelemetryEvent::Move { t, x, y } => {
+                (t - sample.t).abs() < 1e-6 && (x - sample.x).hypot(y - sample.y) < 0.005
+            }
+            _ => false,
+        });
+        if !already_there {
+            inserted.push(TelemetryEvent::Move {
+                t: sample.t.max(0.0),
+                x: clamp01(sample.x),
+                y: clamp01(sample.y),
+            });
+        }
+    }
+    if !inserted.is_empty() {
+        anchored.events.extend(inserted);
+        anchored
+            .events
+            .sort_by(|a, b| a.time().total_cmp(&b.time()));
     }
     anchored
 }
@@ -949,6 +1040,241 @@ mod tests {
             confidence: 0.1,
         }];
         assert_eq!(reanchor_track(&track, &noise), track);
+    }
+
+    #[test]
+    fn fuse_snaps_to_vision_after_a_pointer_gap_warp() {
+        // Dead reckoning sits near x=0.3; after a >0.5 s pointer-event gap a high-confidence
+        // vision fix at x=0.8 (the compositor warped the pointer) must emit an absolute move
+        // exactly there instead of leaving the track permanently offset.
+        let inputs = [
+            CompanionEvent::Rel {
+                t: 0.2,
+                dx: 100.0,
+                dy: 0.0,
+            },
+            CompanionEvent::Rel {
+                t: 0.3,
+                dx: 0.0,
+                dy: 0.0,
+            },
+        ];
+        let vision = [
+            VisionSample {
+                t: 0.0,
+                x: 0.2,
+                y: 0.5,
+                confidence: 0.9,
+                shape: None,
+            },
+            VisionSample {
+                t: 2.0,
+                x: 0.8,
+                y: 0.5,
+                confidence: 0.9,
+                shape: None,
+            },
+        ];
+        let result = fuse_track(
+            &inputs,
+            &vision,
+            FusionOptions {
+                width: 1000,
+                height: 1000,
+                ..Default::default()
+            },
+        );
+        let warp = result.events.iter().find(
+            |event| matches!(event, TelemetryEvent::Move { t, .. } if (*t - 2.0).abs() < 1e-9),
+        );
+        match warp {
+            Some(TelemetryEvent::Move { x, y, .. }) => {
+                assert!(
+                    (x - 0.8).abs() < 1e-9 && (y - 0.5).abs() < 1e-9,
+                    "warp move {x},{y}"
+                );
+            }
+            other => panic!("expected an absolute warp move, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fuse_ignores_a_static_vision_fix_while_the_pointer_moves() {
+        // Same disagreement, but no vision motion and no event gap: a static false positive
+        // must not snap the cursor. The complementary filter may pull partway, never onto it.
+        let inputs = [
+            CompanionEvent::Rel {
+                t: 0.2,
+                dx: 200.0,
+                dy: 0.0,
+            },
+            CompanionEvent::Rel {
+                t: 0.5,
+                dx: 200.0,
+                dy: 0.0,
+            },
+            CompanionEvent::Rel {
+                t: 0.9,
+                dx: 100.0,
+                dy: 0.0,
+            },
+        ];
+        let vision = [
+            VisionSample {
+                t: 0.0,
+                x: 0.2,
+                y: 0.5,
+                confidence: 0.9,
+                shape: None,
+            },
+            VisionSample {
+                t: 1.0,
+                x: 0.2,
+                y: 0.5,
+                confidence: 0.9,
+                shape: None,
+            },
+        ];
+        let result = fuse_track(
+            &inputs,
+            &vision,
+            FusionOptions {
+                width: 1000,
+                height: 1000,
+                ..Default::default()
+            },
+        );
+        for event in &result.events {
+            if let TelemetryEvent::Move { t, x, .. } = event
+                && (*t - 1.0).abs() < 1e-9
+            {
+                assert!(*x > 0.35, "static fix snapped the cursor to {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn reanchor_inserts_an_absolute_move_at_a_warp_after_an_event_gap() {
+        use ezdit_core::TelemetryTrack;
+        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 1920, 1080);
+        track.events = vec![
+            TelemetryEvent::Move {
+                t: 0.0,
+                x: 0.5,
+                y: 0.5,
+            },
+            TelemetryEvent::Move {
+                t: 0.5,
+                x: 0.6,
+                y: 0.5,
+            },
+            TelemetryEvent::Down {
+                t: 2.1,
+                x: 0.65,
+                y: 0.5,
+                button: MouseButton::Left,
+            },
+        ];
+        // Real cursor tracked the dead reckoning at offset (-0.4, -0.3), then the compositor
+        // warped it to (0.9, 0.8) during the 1.5 s pointer-event gap before the click.
+        let samples = [
+            AbsoluteSample {
+                t: 0.0,
+                x: 0.1,
+                y: 0.2,
+                confidence: 1.0,
+            },
+            AbsoluteSample {
+                t: 0.5,
+                x: 0.3,
+                y: 0.2,
+                confidence: 1.0,
+            },
+            AbsoluteSample {
+                t: 2.0,
+                x: 0.9,
+                y: 0.8,
+                confidence: 1.0,
+            },
+        ];
+        let anchored = reanchor_track(&track, &samples);
+        let warp = anchored.events.iter().find(
+            |event| matches!(event, TelemetryEvent::Move { t, .. } if (*t - 2.0).abs() < 1e-9),
+        );
+        match warp {
+            Some(TelemetryEvent::Move { x, y, .. }) => {
+                assert!(
+                    (x - 0.9).abs() < 1e-9 && (y - 0.8).abs() < 1e-9,
+                    "warp move {x},{y}"
+                );
+            }
+            other => panic!("expected an inserted warp move, got {other:?}"),
+        }
+        // The click after the warp carries the exact (unsmoothed) warp offset (dead
+        // (0.65, 0.5) + (0.3, 0.3) = (0.95, 0.8)), then click-snap pulls it almost onto the
+        // vision fix itself.
+        let click = anchored
+            .events
+            .iter()
+            .find(|event| matches!(event, TelemetryEvent::Down { .. }));
+        match click {
+            Some(TelemetryEvent::Down { x, y, .. }) => {
+                assert!(
+                    (x - 0.9).abs() < 0.01 && (y - 0.8).abs() < 1e-9,
+                    "click {x},{y}"
+                );
+            }
+            other => panic!("expected a click, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reanchor_inserts_no_move_for_static_samples_during_motion() {
+        use ezdit_core::TelemetryTrack;
+        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 1000, 1000);
+        track.events = vec![
+            TelemetryEvent::Move {
+                t: 0.0,
+                x: 0.2,
+                y: 0.5,
+            },
+            TelemetryEvent::Move {
+                t: 0.5,
+                x: 0.5,
+                y: 0.5,
+            },
+            TelemetryEvent::Move {
+                t: 1.0,
+                x: 0.8,
+                y: 0.5,
+            },
+        ];
+        let samples = [
+            AbsoluteSample {
+                t: 0.0,
+                x: 0.9,
+                y: 0.9,
+                confidence: 1.0,
+            },
+            AbsoluteSample {
+                t: 0.5,
+                x: 0.9,
+                y: 0.9,
+                confidence: 1.0,
+            },
+            AbsoluteSample {
+                t: 1.0,
+                x: 0.9,
+                y: 0.9,
+                confidence: 1.0,
+            },
+        ];
+        let anchored = reanchor_track(&track, &samples);
+        assert_eq!(
+            anchored.events.len(),
+            track.events.len(),
+            "static false positives must not insert moves"
+        );
     }
 
     #[test]

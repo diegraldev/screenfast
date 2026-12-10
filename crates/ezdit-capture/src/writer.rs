@@ -125,6 +125,58 @@ pub(crate) fn leading_silence_frames(first_timestamp: f64, sample_rate: u32) -> 
     (first_timestamp.min(3600.0) * f64::from(sample_rate)).round() as u64
 }
 
+/// The encoder-supplied duration when usable, else the stream's nominal frame duration.
+fn nominal_duration(duration: f64, fallback: f64) -> f64 {
+    if duration.is_finite() && duration > 0.0 {
+        duration
+    } else {
+        fallback
+    }
+}
+
+/// Duration for a held frame: the gap to its successor, falling back to nominal for
+/// non-finite or non-increasing timestamps.
+fn gap_duration(previous_ts: f64, next_ts: f64, nominal: f64) -> f64 {
+    if previous_ts.is_finite() && next_ts.is_finite() {
+        let delta = next_ts - previous_ts;
+        if delta.is_finite() && delta > 0.0 {
+            return delta;
+        }
+    }
+    nominal
+}
+
+/// Silence frames to insert before a chunk that arrives after a gap of more than one block.
+///
+/// `expected_next` is where the previous chunk ended on the file timeline. A gap within one
+/// block is callback jitter and is absorbed; anything larger means blocks were dropped, and
+/// writing the chunk straight away would permanently shift the rest of the track early.
+#[must_use]
+pub(crate) fn gap_silence_frames(
+    expected_next: f64,
+    timestamp: f64,
+    last_block_frames: u64,
+    sample_rate: u32,
+) -> u64 {
+    if !expected_next.is_finite()
+        || !timestamp.is_finite()
+        || sample_rate == 0
+        || timestamp <= expected_next
+    {
+        return 0;
+    }
+    let gap = timestamp - expected_next;
+    let block = if last_block_frames > 0 {
+        last_block_frames as f64 / f64::from(sample_rate)
+    } else {
+        0.0
+    };
+    if gap <= block {
+        return 0;
+    }
+    (gap.min(3600.0) * f64::from(sample_rate)).round() as u64
+}
+
 /// What the platform encoder says about one video track.
 #[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq)]
@@ -208,9 +260,15 @@ pub struct Mp4AssetWriter {
     pending_seconds: f64,
     sequence: u32,
     next_decode_time: u64,
-    /// Timestamp of the last queued sample, so decode times follow real capture time instead of
-    /// silently compressing when the compositor drops frames.
-    last_timestamp: Option<f64>,
+    /// One-frame lookahead: the previous sample is held until the next one arrives, so its
+    /// duration is exactly `ts[i] - ts[i-1]` and its stamped PTS lands on `ts[i-1] - ts[0]`.
+    /// Assigning the gap to the *arriving* frame (the old behaviour) played every frame early
+    /// by one gap — ~82 ms for webcams and up to hundreds of ms after a static screen gap.
+    held: Option<EncodedSample>,
+    /// Duration most recently assigned to a held sample; the final held frame reuses it on flush.
+    last_gap: Option<f64>,
+    /// Whether any sample has been seen yet (the first one only may set `first_timestamp`).
+    seen_first: bool,
     /// Take-relative timestamp of the first queued sample: how long after the shared take start
     /// this source actually began delivering frames.
     first_timestamp: Option<f64>,
@@ -264,7 +322,9 @@ impl Mp4AssetWriter {
             pending_seconds: 0.0,
             sequence: 1,
             next_decode_time: 0,
-            last_timestamp: None,
+            held: None,
+            last_gap: None,
+            seen_first: false,
             first_timestamp: None,
             bytes_written: written,
             finished: false,
@@ -282,37 +342,31 @@ impl Mp4AssetWriter {
                 message: "the video file was already finalised.".to_owned(),
             });
         }
+        if !self.seen_first {
+            self.seen_first = true;
+            if sample.timestamp.is_finite() && sample.timestamp > 0.0 {
+                self.first_timestamp = Some(sample.timestamp);
+            }
+        }
+        // Emit the held frame now that its successor's timestamp fixes its duration. This is
+        // the lookahead that keeps every PTS exact: frame `i-1` gets `ts[i] - ts[i-1]`, so a
+        // compositor that delivers 48 of 60 frames stretches held frames instead of shortening
+        // the take and desyncing it from audio.
+        if let Some(mut previous) = self.held.take() {
+            let nominal = nominal_duration(previous.duration, self.spec.frame_duration());
+            let duration = gap_duration(previous.timestamp, sample.timestamp, nominal);
+            previous.duration = duration;
+            self.last_gap = Some(duration);
+            self.pending_seconds += duration;
+            self.pending.push(previous);
+            if self.pending_seconds >= 1.0 {
+                self.flush_fragment()?;
+            }
+        }
         if sample.keyframe && self.pending_seconds >= 0.5 {
             self.flush_fragment()?;
         }
-        let nominal = if sample.duration.is_finite() && sample.duration > 0.0 {
-            sample.duration
-        } else {
-            self.spec.frame_duration()
-        };
-        // Prefer the real capture timestamps: a compositor that delivers 48 of 60 frames must
-        // stretch the held frames, not shorten the take and desync it from audio.
-        let duration = match self.last_timestamp {
-            Some(previous) if sample.timestamp.is_finite() => {
-                let delta = sample.timestamp - previous;
-                if delta.is_finite() && delta > 0.0 {
-                    delta.min(2.0)
-                } else {
-                    nominal
-                }
-            }
-            _ => nominal,
-        };
-        if self.first_timestamp.is_none() && sample.timestamp.is_finite() && sample.timestamp > 0.0
-        {
-            self.first_timestamp = Some(sample.timestamp);
-        }
-        self.last_timestamp = Some(sample.timestamp);
-        self.pending_seconds += duration;
-        self.pending.push(EncodedSample { duration, ..sample });
-        if self.pending_seconds >= 1.0 {
-            self.flush_fragment()?;
-        }
+        self.held = Some(sample);
         Ok(())
     }
 
@@ -322,6 +376,15 @@ impl Mp4AssetWriter {
     ///
     /// Returns [`CaptureError::Write`] when the last fragment or the rename fails.
     pub fn finish(mut self) -> Result<WrittenAsset, CaptureError> {
+        // The final held frame has no successor: it keeps the last observed gap (or its
+        // nominal duration when it is the only frame), so the track ends one cadence after
+        // the last frame instead of collapsing to zero length.
+        if let Some(mut last) = self.held.take() {
+            let nominal = nominal_duration(last.duration, self.spec.frame_duration());
+            last.duration = self.last_gap.unwrap_or(nominal);
+            self.pending_seconds += last.duration;
+            self.pending.push(last);
+        }
         self.flush_fragment()?;
         self.writer
             .flush()
@@ -356,6 +419,7 @@ impl Mp4AssetWriter {
     /// Removes the partial file; the caller returns to idle.
     pub fn abort(&mut self) {
         self.pending.clear();
+        self.held = None;
         let _ = fs::remove_file(&self.part_path);
         let _ = fs::remove_file(&self.final_path);
     }
@@ -663,6 +727,10 @@ pub struct WavAssetWriter {
     channels: u16,
     frames: u64,
     data_bytes: u64,
+    /// Frames in the most recent real audio block; gaps larger than this get silence.
+    last_block_frames: u64,
+    /// Whether a timestamped write has anchored the file to the take timeline yet.
+    saw_timestamped: bool,
     finished: bool,
 }
 
@@ -711,6 +779,8 @@ impl WavAssetWriter {
             channels,
             frames: 0,
             data_bytes: 0,
+            last_block_frames: 0,
+            saw_timestamped: false,
             finished: false,
         })
     }
@@ -726,6 +796,55 @@ impl WavAssetWriter {
                 message: "the audio file was already finalised.".to_owned(),
             });
         }
+        let frames = (samples.len() / usize::from(self.channels)) as u64;
+        self.write_raw(samples)?;
+        if frames > 0 {
+            self.last_block_frames = frames;
+        }
+        Ok(())
+    }
+
+    /// Appends one timestamped block, inserting silence wherever the take timeline has a hole.
+    ///
+    /// The first timestamped block pads the device-open delay as leading silence; later blocks
+    /// that land more than one block after the previous one ended pad the dropped span as
+    /// silence instead of compressing it away (which shifted the rest of the track early).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CaptureError::Write`] when the samples cannot be written.
+    pub fn write_at(&mut self, timestamp: f64, samples: &[f32]) -> Result<(), CaptureError> {
+        if self.finished {
+            return Err(CaptureError::Write {
+                message: "the audio file was already finalised.".to_owned(),
+            });
+        }
+        if timestamp.is_finite() {
+            let silence_frames = if !self.saw_timestamped {
+                leading_silence_frames(timestamp, self.sample_rate)
+            } else {
+                let expected_next = self.frames as f64 / f64::from(self.sample_rate);
+                gap_silence_frames(
+                    expected_next,
+                    timestamp,
+                    self.last_block_frames,
+                    self.sample_rate,
+                )
+            };
+            self.saw_timestamped = true;
+            if silence_frames > 0 {
+                let silence = vec![
+                    0.0_f32;
+                    (silence_frames as usize)
+                        .saturating_mul(usize::from(self.channels))
+                ];
+                self.write_raw(&silence)?;
+            }
+        }
+        self.write(samples)
+    }
+
+    fn write_raw(&mut self, samples: &[f32]) -> Result<(), CaptureError> {
         let mut bytes = Vec::with_capacity(samples.len() * 4);
         for sample in samples {
             bytes.extend_from_slice(&sample.to_le_bytes());
@@ -922,6 +1041,136 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// Per-sample durations from every `trun` box, in `VIDEO_TIMESCALE` units.
+    fn trun_durations(bytes: &[u8]) -> Vec<u64> {
+        let mut durations = Vec::new();
+        let mut at = 0;
+        while at + 16 <= bytes.len() {
+            if &bytes[at..at + 4] == b"trun" {
+                let count = u32::from_be_bytes([
+                    bytes[at + 8],
+                    bytes[at + 9],
+                    bytes[at + 10],
+                    bytes[at + 11],
+                ]) as usize;
+                for index in 0..count {
+                    let entry = at + 16 + index * 12;
+                    if entry + 4 > bytes.len() {
+                        break;
+                    }
+                    durations.push(u64::from(u32::from_be_bytes([
+                        bytes[entry],
+                        bytes[entry + 1],
+                        bytes[entry + 2],
+                        bytes[entry + 3],
+                    ])));
+                }
+                at += 16 + count * 12;
+            } else {
+                at += 1;
+            }
+        }
+        durations
+    }
+
+    #[test]
+    fn per_frame_pts_match_capture_timestamps_exactly() {
+        // Regression: the gap to a frame used to be assigned *to that frame*, so with input
+        // [0.0, 0.5, 1.0] the muxed PTS were [0, 1/30, 0.5167] — every frame early, the last
+        // by almost half a second. The lookahead must stamp [0.0, 0.5, 1.0] exactly.
+        let dir = temp_dir("pts-exact");
+        let mut writer = Mp4AssetWriter::create(&dir, "take-screen.mp4", spec()).expect("writer");
+        for timestamp in [0.0, 0.5, 1.0] {
+            writer
+                .write(EncodedSample {
+                    timestamp,
+                    duration: 1.0 / 30.0,
+                    keyframe: timestamp == 0.0,
+                    data: vec![0, 0, 0, 2, 0x65, 0x01],
+                })
+                .expect("sample");
+        }
+        let _ = writer.finish().expect("finish");
+        let bytes = fs::read(dir.join("take-screen.mp4")).expect("read file");
+        let durations = trun_durations(&bytes);
+        // 0.5 s at 90 kHz twice; the final held frame reuses the last gap as its tail.
+        assert_eq!(
+            durations,
+            vec![45_000, 45_000, 45_000],
+            "per-frame durations"
+        );
+        let pts: Vec<f64> = durations
+            .iter()
+            .scan(0.0_f64, |clock, duration| {
+                let now = *clock;
+                *clock += *duration as f64 / 90_000.0;
+                Some(now)
+            })
+            .collect();
+        for (actual, expected) in pts.iter().zip([0.0, 0.5, 1.0]) {
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "PTS {actual} != {expected}"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wav_inserts_silence_for_a_mid_take_gap() {
+        let dir = temp_dir("wav-gap");
+        let mut writer = WavAssetWriter::create(&dir, "take-mic.wav", 48_000, 1).expect("writer");
+        writer.write_at(0.0, &[0.5_f32; 480]).expect("first block");
+        // Second block lands 0.5 s into the take: the 0.49 s hole must become silence, not
+        // be compressed away (which would shift this block to t=0.01).
+        writer
+            .write_at(0.5, &[0.25_f32; 480])
+            .expect("second block");
+        let asset = writer.finish().expect("finish");
+        assert!(
+            (asset.duration - 0.51).abs() < 1e-9,
+            "duration {}",
+            asset.duration
+        );
+        let bytes = fs::read(dir.join("take-mic.wav")).expect("read");
+        let sample_at = |frame: usize| {
+            let offset = 44 + frame * 4;
+            f32::from_le_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ])
+        };
+        assert_eq!(sample_at(0), 0.5);
+        assert_eq!(sample_at(479), 0.5);
+        assert_eq!(sample_at(480), 0.0, "gap starts with silence");
+        assert_eq!(sample_at(23_999), 0.0, "gap stays silent until t=0.5");
+        assert_eq!(
+            sample_at(24_000),
+            0.25,
+            "second block sits at its timestamp"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wav_absorbs_sub_block_jitter_without_silence() {
+        let dir = temp_dir("wav-jitter");
+        let mut writer = WavAssetWriter::create(&dir, "take-mic.wav", 48_000, 1).expect("writer");
+        writer.write_at(0.0, &[0.5_f32; 480]).expect("first block");
+        writer
+            .write_at(0.011, &[0.25_f32; 480])
+            .expect("second block");
+        let asset = writer.finish().expect("finish");
+        assert!(
+            (asset.duration - 960.0 / 48_000.0).abs() < 1e-12,
+            "no silence for a 1 ms jitter, got {}",
+            asset.duration
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn decode_times_follow_capture_timestamps_when_frames_are_dropped() {
         let dir = temp_dir("pts");
@@ -970,7 +1219,7 @@ mod tests {
             asset.start_offset
         );
         assert!(
-            asset.duration > 0.2 && asset.duration < 0.3,
+            asset.duration > 0.2 && asset.duration <= 0.300_001,
             "content duration {} must not include the warm-up delay",
             asset.duration
         );

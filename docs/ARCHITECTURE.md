@@ -378,7 +378,15 @@ converted frames (strict confidence floor, latest-frame mailbox). At stop, the r
 re-anchors the relative evdev track onto the absolute measurements (`reanchor_track`): SPA
 samples directly, vision samples only when their movement agrees with the evdev deltas — on
 compositors that hide the cursor from the pixels without sending metadata there is nothing for
-vision to see, and static artwork false positives must not become anchors. The finished track is
+vision to see, and static artwork false positives must not become anchors. A high-confidence
+vision fix that disagrees with dead reckoning by more than 2% of the screen after a >0.5 s
+pointer-event gap (or with vision motion of its own) is a compositor warp resync: fusion snaps
+to it exactly and emits an absolute move there, instead of leaving the warp as a permanent
+offset. On niri (embedded cursor mode, the only accurate source there) the capture thread also
+erases the burned-in native arrow at the detected tip so the editor's styled cursor is not
+doubled, while the vision samples still feed fusion. Input events are stamped from the take
+origin itself (`TelemetryProviderContext::origin` → `InputBackend::start_at`), never rebased
+onto the first event. The finished track is
 written both next to the media (`<session>-telemetry.json`, which loaders still accept) and as
 the canonical `<bundle>/telemetry/<assetId>.json` sidecar preview and export read.
 

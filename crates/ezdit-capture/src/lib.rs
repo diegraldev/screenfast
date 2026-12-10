@@ -177,6 +177,12 @@ pub struct PipRectSample {
 pub struct TelemetryProviderContext {
     pub surface: CaptureSurface,
     pub started_at: u64,
+    /// Instant the take timeline starts (`t = 0` for events, video and audio alike).
+    ///
+    /// Providers that stamp events from an `Instant` (the platform input backend) must start
+    /// at this origin instead of rebasing onto their first event, which used to shift the
+    /// whole track by the delay between the take start and the first pointer event.
+    pub origin: std::time::Instant,
     pub width: u32,
     pub height: u32,
 }

@@ -411,6 +411,19 @@ fn consistent_vision_samples(
             accepted.push(to_absolute(sample));
             continue;
         };
+        // Warp resync: after a >0.5 s gap with no pointer events the compositor may have
+        // warped the cursor somewhere dead reckoning never went (a large vision jump with
+        // no matching evdev delta is exactly that signature). Trust the fix and restart
+        // the consistency chain from it instead of rejecting every post-warp sample.
+        let pointer_gap = match pointer.binary_search_by(|probe| probe.0.total_cmp(&sample.t)) {
+            Ok(at) => sample.t - pointer[at].0,
+            Err(0) => f64::INFINITY,
+            Err(at) => sample.t - pointer[at - 1].0,
+        };
+        if pointer_gap > 0.5 {
+            accepted.push(to_absolute(sample));
+            continue;
+        }
         let (dead_from_x, dead_from_y) = dead_at(last.t);
         let (dead_to_x, dead_to_y) = dead_at(sample.t);
         let dead_delta = (dead_to_x - dead_from_x, dead_to_y - dead_from_y);
@@ -669,6 +682,36 @@ mod tests {
         let kept = consistent_vision_samples(&track, &samples);
         assert_eq!(kept.len(), 3);
         assert!((kept[1].x - 0.3).abs() < 1e-9);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vision_after_a_pointer_gap_is_trusted_as_a_warp_resync() {
+        // The evdev track moves until t=0.5 and then goes quiet; during the gap the
+        // compositor warps the cursor to (0.9, 0.8). The post-gap vision sample disagrees
+        // with dead reckoning wildly but follows a >0.5 s event gap, so it is kept — the
+        // old agreement check rejected it and left the warp offset in place forever.
+        let mut track = TelemetryTrack::new(TelemetrySource::Companion, 1920, 1080);
+        track.events = vec![
+            TelemetryEvent::Move {
+                t: 0.0,
+                x: 0.5,
+                y: 0.5,
+            },
+            TelemetryEvent::Move {
+                t: 0.5,
+                x: 0.6,
+                y: 0.5,
+            },
+        ];
+        let samples = vec![
+            cursor_sample(0.0, 0.1, 0.2),
+            cursor_sample(0.5, 0.3, 0.2),
+            cursor_sample(2.0, 0.9, 0.8),
+        ];
+        let kept = consistent_vision_samples(&track, &samples);
+        assert_eq!(kept.len(), 3, "warp sample after the gap must be trusted");
+        assert!((kept[2].x - 0.9).abs() < 1e-9 && (kept[2].y - 0.8).abs() < 1e-9);
     }
 
     #[test]
