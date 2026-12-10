@@ -1348,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-app"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ezdit-audio",
  "ezdit-autoedit",
@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-audio"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "cpal",
  "crossbeam-channel",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-autoedit"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ezdit-core",
  "ezdit-model",
@@ -1404,7 +1404,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-capture"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ashpd",
  "block2 0.6.2",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-editor"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ezdit-core",
  "ezdit-model",
@@ -1453,7 +1453,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-export"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "ezdit-audio",
@@ -1473,7 +1473,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-input"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "evdev",
  "ezdit-core",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-media"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ezdit-core",
  "ezdit-model",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-ml"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ezdit-core",
  "ezdit-model",
@@ -1518,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-model"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ezdit-core",
  "serde",
@@ -1529,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-render"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-scene"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ezdit-core",
  "ezdit-model",
@@ -1558,7 +1558,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-storage"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ezdit-core",
  "ezdit-model",
@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "ezdit-telemetry"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ezdit-core",
  "serde",
@@ -6627,7 +6627,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
 ]

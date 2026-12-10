@@ -2,7 +2,7 @@
 # .deb; nfpm fills the RPM gap on the Ubuntu release runner.
 #
 # Build from the repository root:
-#   VERSION=0.1.0 nfpm package --config packaging/rpm/nfpm.yaml --packager rpm --target dist
+#   VERSION=0.4.0 nfpm package --config packaging/rpm/nfpm.yaml --packager rpm --target dist
 
 name: screenfast
 arch: amd64

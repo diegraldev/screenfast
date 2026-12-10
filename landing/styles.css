@@ -366,6 +366,20 @@ h2 {
   line-height: 1.65;
 }
 
+.feature a,
+.tech-list a {
+  color: var(--bone);
+  text-decoration: underline;
+  text-decoration-color: var(--line);
+  text-underline-offset: 3px;
+  transition: text-decoration-color 160ms ease;
+}
+
+.feature a:hover,
+.tech-list a:hover {
+  text-decoration-color: var(--bone);
+}
+
 /* ——— Engine ————————————————————————————————————————————— */
 
 .engine {

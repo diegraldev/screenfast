@@ -3,7 +3,7 @@
 # changes into it before running.
 name = "screenfast"
 productName = "ScreenFast"
-version = "0.1.0"
+version = "0.4.0"
 identifier = "dev.gotors.screenfast"
 publisher = "ScreenFast contributors"
 authors = ["ScreenFast contributors"]
@@ -11,8 +11,8 @@ homepage = "https://screenfast.gotors.dev"
 description = "Record, auto-zoom and export software demos."
 longDescription = """
 ScreenFast is a local-first desktop video editor for software demos. Record the screen,
-camera, microphone and system audio, then edit with auto-zoom, styled cursors,
-backgrounds, captions and webcam mattes, and export an MP4. Nothing is uploaded.
+camera, microphone and system audio in sync, then edit with auto-zoom, styled cursors,
+backgrounds, captions and webcam mattes, and export MP4, WebM or GIF. Nothing is uploaded.
 """
 category = "Video"
 licenseFile = "../LICENSE"
