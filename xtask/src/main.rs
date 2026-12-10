@@ -4,7 +4,7 @@
 //!
 //! Run with `cargo xtask <task>`. Tasks are added by the cards that need them:
 //!
-//! - `generate-sfx` regenerates `assets/sounds/{click,typing}.wav` (T5.2).
+//! - `generate-sfx` validates the real recorded `assets/sounds/{click,typing}.wav` (T5.2).
 //! - `package` builds the platform installer (T5.1).
 //! - `bundle-ffmpeg` stages the LGPL FFmpeg dynamic libraries (T5.1).
 
@@ -20,7 +20,7 @@ const USAGE: &str = "\
 usage: cargo xtask <task>
 
 tasks:
-  generate-sfx    regenerate assets/sounds/click.wav and typing.wav
+  generate-sfx    validate the real recorded assets/sounds/click.wav and typing.wav
   package         build the platform installer
   bundle-ffmpeg   stage the LGPL FFmpeg dynamic libraries
 ";

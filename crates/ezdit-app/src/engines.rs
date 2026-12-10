@@ -45,7 +45,7 @@ struct BundledWav {
     samples: Vec<f32>,
 }
 
-/// Parses a 16-bit PCM WAV (the bundled sounds are mono 22.05 kHz).
+/// Parses a 16-bit PCM WAV (the bundled sounds are mono 48 kHz real recordings).
 fn parse_bundled_wav(bytes: &[u8]) -> Option<BundledWav> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
@@ -190,7 +190,7 @@ pub fn ensure_bundled_sfx_registered(
             has_video: false,
             has_audio: true,
             rotation: 0,
-            sample_rate: Some(22_050),
+            sample_rate: Some(48_000),
             channels: Some(1),
             bitrate: None,
             file_size: bytes.len() as u64,
@@ -202,6 +202,258 @@ pub fn ensure_bundled_sfx_registered(
         count += 1;
     }
     Ok(count)
+}
+
+/// One built-in Canvas background preset, embedded in the binary so the
+/// picker works from any working directory and in any project.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BundledBackground {
+    /// Deterministic media id projects reference (`bg-img-aurora`, …).
+    pub asset_id: &'static str,
+    /// Picker label.
+    pub name: &'static str,
+    /// File written under `<app_data>/backgrounds/…` on first use.
+    pub file_name: &'static str,
+    /// Image or video.
+    pub kind: MediaKind,
+    /// Embedded bytes.
+    pub bytes: &'static [u8],
+    /// Loop length in seconds for videos; `0.0` for still images.
+    pub duration: f64,
+    /// Pixel width of the source media.
+    pub width: u32,
+    /// Pixel height of the source media.
+    pub height: u32,
+    /// Dominant tile colours for the picker swatch.
+    pub from: &'static str,
+    /// Dominant tile colours for the picker swatch.
+    pub to: &'static str,
+}
+
+/// Built-in still backgrounds: smooth mesh wallpapers (1920×1080 WebP).
+pub const BUNDLED_BACKGROUND_IMAGES: &[BundledBackground] = &[
+    BundledBackground {
+        asset_id: "bg-img-aurora",
+        name: "Aurora Mesh",
+        file_name: "aurora.webp",
+        kind: MediaKind::Image,
+        bytes: include_bytes!("../../../assets/backgrounds/images/aurora.webp"),
+        duration: 0.0,
+        width: 1920,
+        height: 1080,
+        from: "#0f766e",
+        to: "#7c3aed",
+    },
+    BundledBackground {
+        asset_id: "bg-img-sunset",
+        name: "Sunset Mesh",
+        file_name: "sunset.webp",
+        kind: MediaKind::Image,
+        bytes: include_bytes!("../../../assets/backgrounds/images/sunset.webp"),
+        duration: 0.0,
+        width: 1920,
+        height: 1080,
+        from: "#f97316",
+        to: "#db2777",
+    },
+    BundledBackground {
+        asset_id: "bg-img-cobalt",
+        name: "Cobalt Mesh",
+        file_name: "cobalt.webp",
+        kind: MediaKind::Image,
+        bytes: include_bytes!("../../../assets/backgrounds/images/cobalt.webp"),
+        duration: 0.0,
+        width: 1920,
+        height: 1080,
+        from: "#2563eb",
+        to: "#06b6d4",
+    },
+    BundledBackground {
+        asset_id: "bg-img-ember",
+        name: "Ember Studio",
+        file_name: "ember.webp",
+        kind: MediaKind::Image,
+        bytes: include_bytes!("../../../assets/backgrounds/images/ember.webp"),
+        duration: 0.0,
+        width: 1920,
+        height: 1080,
+        from: "#b45309",
+        to: "#991b1b",
+    },
+    BundledBackground {
+        asset_id: "bg-img-emerald",
+        name: "Emerald Mesh",
+        file_name: "emerald.webp",
+        kind: MediaKind::Image,
+        bytes: include_bytes!("../../../assets/backgrounds/images/emerald.webp"),
+        duration: 0.0,
+        width: 1920,
+        height: 1080,
+        from: "#059669",
+        to: "#0d9488",
+    },
+];
+
+/// Built-in looping video backgrounds: seamless 4 s H.264 ambient loops
+/// (1280×720, yuv420p). The scene builder wraps `time % duration`, so a
+/// stored `duration` of 4.0 loops them forever in preview and export.
+pub const BUNDLED_BACKGROUND_VIDEOS: &[BundledBackground] = &[
+    BundledBackground {
+        asset_id: "bg-vid-aurora-drift",
+        name: "Aurora Drift",
+        file_name: "aurora-drift.mp4",
+        kind: MediaKind::Video,
+        bytes: include_bytes!("../../../assets/backgrounds/videos/aurora-drift.mp4"),
+        duration: 4.0,
+        width: 1280,
+        height: 720,
+        from: "#0f766e",
+        to: "#7c3aed",
+    },
+    BundledBackground {
+        asset_id: "bg-vid-sunset-breathe",
+        name: "Sunset Breathe",
+        file_name: "sunset-breathe.mp4",
+        kind: MediaKind::Video,
+        bytes: include_bytes!("../../../assets/backgrounds/videos/sunset-breathe.mp4"),
+        duration: 4.0,
+        width: 1280,
+        height: 720,
+        from: "#f97316",
+        to: "#db2777",
+    },
+    BundledBackground {
+        asset_id: "bg-vid-cobalt-flow",
+        name: "Cobalt Flow",
+        file_name: "cobalt-flow.mp4",
+        kind: MediaKind::Video,
+        bytes: include_bytes!("../../../assets/backgrounds/videos/cobalt-flow.mp4"),
+        duration: 4.0,
+        width: 1280,
+        height: 720,
+        from: "#2563eb",
+        to: "#06b6d4",
+    },
+    BundledBackground {
+        asset_id: "bg-vid-ember-glow",
+        name: "Ember Glow",
+        file_name: "ember-glow.mp4",
+        kind: MediaKind::Video,
+        bytes: include_bytes!("../../../assets/backgrounds/videos/ember-glow.mp4"),
+        duration: 4.0,
+        width: 1280,
+        height: 720,
+        from: "#b45309",
+        to: "#991b1b",
+    },
+    BundledBackground {
+        asset_id: "bg-vid-violet-mesh",
+        name: "Violet Mesh",
+        file_name: "violet-mesh.mp4",
+        kind: MediaKind::Video,
+        bytes: include_bytes!("../../../assets/backgrounds/videos/violet-mesh.mp4"),
+        duration: 4.0,
+        width: 1280,
+        height: 720,
+        from: "#9333ea",
+        to: "#db2777",
+    },
+];
+
+/// The bundled background preset for a deterministic id, when it is one.
+#[must_use]
+pub fn bundled_background(asset: &AssetId) -> Option<&'static BundledBackground> {
+    BUNDLED_BACKGROUND_IMAGES
+        .iter()
+        .chain(BUNDLED_BACKGROUND_VIDEOS)
+        .find(|preset| preset.asset_id == asset.as_str())
+}
+
+/// Writes the embedded backgrounds under `base_dir/backgrounds/{images,videos}/`
+/// (only when the on-disk copy differs) and registers them with the media
+/// engine, exactly like [`ensure_bundled_sfx_registered`], so preview and
+/// export resolve the deterministic `bg-…` ids from any working directory.
+///
+/// Returns how many bundled backgrounds were registered.
+pub fn ensure_bundled_backgrounds_registered(
+    engine: &MediaEngine,
+    base_dir: &Path,
+) -> Result<usize, String> {
+    let mut count = 0_usize;
+    for preset in BUNDLED_BACKGROUND_IMAGES
+        .iter()
+        .chain(BUNDLED_BACKGROUND_VIDEOS)
+    {
+        let subdir = match preset.kind {
+            MediaKind::Image => "images",
+            _ => "videos",
+        };
+        let dir = base_dir.join("backgrounds").join(subdir);
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+        let path = dir.join(preset.file_name);
+        let stale = std::fs::read(&path).map_or(true, |existing| existing != preset.bytes);
+        if stale {
+            std::fs::write(&path, preset.bytes)
+                .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+        }
+        let (video_codec, audio_codec, mime_type): (Option<&str>, Option<&str>, &str) =
+            match preset.kind {
+                MediaKind::Image => (None, None, "image/webp"),
+                _ => (Some("h264"), None, "video/mp4"),
+            };
+        let metadata = AssetMetadata {
+            kind: preset.kind,
+            duration: preset.duration,
+            width: preset.width,
+            height: preset.height,
+            fps: if preset.kind == MediaKind::Video {
+                Some(30.0)
+            } else {
+                None
+            },
+            video_codec: video_codec.map(|codec| codec.to_owned()),
+            audio_codec: audio_codec.map(|codec| codec.to_owned()),
+            has_video: preset.kind == MediaKind::Video,
+            has_audio: false,
+            rotation: 0,
+            sample_rate: None,
+            channels: None,
+            bitrate: None,
+            file_size: preset.bytes.len() as u64,
+            mime_type: mime_type.to_owned(),
+        };
+        engine
+            .register(AssetId::from(preset.asset_id), &path, metadata)
+            .map_err(|error| format!("could not register {}: {error}", preset.file_name))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Materialises and registers one bundled background on demand (export
+/// fallback for projects saved anywhere); `true` when the id is bundled.
+fn ensure_one_bundled_background(engine: &MediaEngine, asset: &AssetId) -> bool {
+    if engine.asset_path(asset).is_some() {
+        return true;
+    }
+    let Some(preset) = bundled_background(asset) else {
+        return false;
+    };
+    let subdir = match preset.kind {
+        MediaKind::Image => "images",
+        _ => "videos",
+    };
+    let dir = app_data_dir().join("backgrounds").join(subdir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let path = dir.join(preset.file_name);
+    let stale = std::fs::read(&path).map_or(true, |existing| existing != preset.bytes);
+    if stale && std::fs::write(&path, preset.bytes).is_err() {
+        return false;
+    }
+    ensure_bundled_backgrounds_registered(engine, &app_data_dir()).is_ok()
 }
 
 /// Decodes audio for playback, captions and export through the media engine.
@@ -266,7 +518,19 @@ impl ExportMedia for EngineExportMedia {
         asset: &AssetId,
         source_time: f64,
     ) -> Result<FrameLease, ezdit_media::MediaError> {
-        self.engine.frame_lease(asset, source_time)
+        match self.engine.frame_lease(asset, source_time) {
+            Ok(lease) => Ok(lease),
+            Err(error) => {
+                // A project saved with a built-in background must export on
+                // any machine: materialise + register the embedded preset
+                // once, then retry the decode.
+                if ensure_one_bundled_background(&self.engine, asset) {
+                    self.engine.frame_lease(asset, source_time)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     fn decode_audio(
@@ -445,7 +709,7 @@ mod tests {
         let click = source
             .decode(&AssetId::from(SFX_CLICK_ASSET_ID), 0.0, SFX_CLICK_SECONDS)
             .expect("click decodes");
-        assert_eq!(click.sample_rate, 22_050);
+        assert_eq!(click.sample_rate, 48_000);
         assert_eq!(click.channels, 1);
         let click_peak = click
             .samples
@@ -618,6 +882,45 @@ mod tests {
                 bundled_sfx_wav(&AssetId::from(id)).expect("bundled")
             );
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bundled_backgrounds_materialise_and_register_real_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "ezdit-bg-materialise-{}-{stamp}",
+            std::process::id()
+        ));
+        let engine = MediaEngine::new(Default::default());
+        let count = ensure_bundled_backgrounds_registered(&engine, &base).expect("bgs prepared");
+        assert_eq!(count, 10);
+        assert_eq!(BUNDLED_BACKGROUND_IMAGES.len(), 5);
+        assert_eq!(BUNDLED_BACKGROUND_VIDEOS.len(), 5);
+
+        for preset in BUNDLED_BACKGROUND_IMAGES
+            .iter()
+            .chain(BUNDLED_BACKGROUND_VIDEOS)
+        {
+            let id = AssetId::from(preset.asset_id);
+            assert_eq!(bundled_background(&id), Some(preset));
+            let path = engine.asset_path(&id).expect("asset registered");
+            assert!(path.starts_with(base.join("backgrounds")), "{path:?}");
+            let on_disk = std::fs::read(&path).expect("materialised file");
+            assert_eq!(on_disk.as_slice(), preset.bytes, "{}", preset.file_name);
+            assert!(!on_disk.is_empty());
+            let metadata = engine.asset_metadata(&id).expect("metadata");
+            assert_eq!(metadata.kind, preset.kind);
+            assert_eq!(metadata.duration, preset.duration);
+            if preset.kind == MediaKind::Video {
+                assert_eq!(metadata.duration, 4.0, "video loops need their duration");
+                assert!(metadata.has_video);
+            }
+        }
+        assert!(bundled_background(&AssetId::from("bg-nope")).is_none());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

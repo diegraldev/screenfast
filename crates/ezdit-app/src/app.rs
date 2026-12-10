@@ -259,6 +259,13 @@ impl App {
         if let Err(error) = engines::ensure_bundled_sfx_registered(&media_engine, &app_data) {
             tracing::warn!(%error, "bundled SFX sounds could not be prepared on disk");
         }
+        // Same treatment for the built-in Canvas backgrounds: embedded bytes
+        // materialised under <app_data>/backgrounds/ and registered by their
+        // deterministic `bg-…` ids, so the presets work from any directory.
+        if let Err(error) = engines::ensure_bundled_backgrounds_registered(&media_engine, &app_data)
+        {
+            tracing::warn!(%error, "bundled backgrounds could not be prepared on disk");
+        }
         let settings = load_settings(&app_data);
         let save_enabled = settings.0;
         let shell_settings = settings.1;

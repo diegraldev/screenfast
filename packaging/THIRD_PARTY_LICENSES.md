@@ -28,6 +28,31 @@ text ships in `assets/fonts/OFL.txt`.
 Icons in `assets/icons/` come from Lucide and are licensed under ISC; the full text
 ships in `assets/icons/LICENSE.txt`.
 
+## Bundled click recording (CC0 1.0)
+
+`assets/sounds/click.wav` is trimmed from *Computer mouse double click.ogg*
+by Darklanlan via Wikimedia Commons, made available under the Creative
+Commons CC0 1.0 Universal Public Domain Dedication
+(<https://commons.wikimedia.org/wiki/File:Computer_mouse_double_click.ogg>).
+No attribution is required; it is credited here for provenance.
+
+## Bundled typing recording (CC BY 4.0)
+
+`assets/sounds/typing.wav` is trimmed from *Typing on Keychron V1 Ultra (Red
+Linear Switch)* by C40115 via Wikimedia Commons, licensed under Creative
+Commons Attribution 4.0 International
+(<https://commons.wikimedia.org/wiki/File:Typing_on_Keychron_V1_Ultra_(Red_Linear_Switch).wav>).
+Attribution: "Typing on Keychron V1 Ultra (Red Linear Switch)" by C40115,
+via Wikimedia Commons, CC BY 4.0.
+
+## Built-in Canvas backgrounds (project-generated, MIT)
+
+The presets in `assets/backgrounds/images/` and `assets/backgrounds/videos/`
+are smooth mesh wallpapers and seamless loops generated in-tree for ScreenFast
+(NumPy + FFmpeg/libx264/libwebp). They contain no third-party footage or
+stills and are covered by the project's MIT licence; see
+`assets/backgrounds/README.md`.
+
 ## Rust crates
 
 The application is built from crates whose licences are recorded in `Cargo.lock`.

@@ -433,7 +433,9 @@ pub struct BackgroundPreset {
     pub motion: Option<GradientPreset>,
 }
 
-/// The desaturated preset palette: the video being edited stays the loudest surface.
+/// The vivid preset palette: rich multi-stop colour pairs (the shader mixes
+/// a brighter accent between them) so a padded canvas reads as a deliberate
+/// backdrop for demos instead of a flat dark card.
 pub const BACKGROUND_PRESETS: &[BackgroundPreset] = &[
     BackgroundPreset {
         name: "Sage",
@@ -443,51 +445,58 @@ pub const BACKGROUND_PRESETS: &[BackgroundPreset] = &[
         motion: None,
     },
     BackgroundPreset {
-        name: "Aurora",
-        from: "#12303a",
-        to: "#1a1b2e",
+        name: "Aurora Veil",
+        from: "#083344",
+        to: "#7c3aed",
         angle: 120.0,
         motion: Some(GradientPreset::Aurora),
     },
     BackgroundPreset {
-        name: "Midnight",
-        from: "#0b1e3a",
-        to: "#05070a",
-        angle: 160.0,
-        motion: None,
-    },
-    BackgroundPreset {
-        name: "Peach",
-        from: "#3a241b",
-        to: "#15100d",
+        name: "Sunset Coral",
+        from: "#831843",
+        to: "#f97316",
         angle: 135.0,
-        motion: None,
+        motion: Some(GradientPreset::Sunset),
     },
     BackgroundPreset {
-        name: "Ocean",
-        from: "#0c2c3f",
-        to: "#062024",
+        name: "Electric Cobalt",
+        from: "#172554",
+        to: "#06b6d4",
         angle: 145.0,
         motion: Some(GradientPreset::Waves),
     },
     BackgroundPreset {
-        name: "Orchid",
-        from: "#2a1d38",
-        to: "#0b1020",
-        angle: 120.0,
-        motion: Some(GradientPreset::Mesh),
-    },
-    BackgroundPreset {
-        name: "Ember",
-        from: "#351a16",
-        to: "#0c0a09",
+        name: "Obsidian Ember",
+        from: "#292524",
+        to: "#b45309",
         angle: 150.0,
         motion: Some(GradientPreset::Plasma),
     },
     BackgroundPreset {
+        name: "Emerald Mesh",
+        from: "#022c22",
+        to: "#10b981",
+        angle: 135.0,
+        motion: Some(GradientPreset::Mesh),
+    },
+    BackgroundPreset {
+        name: "Orchid Silk",
+        from: "#3b0764",
+        to: "#db2777",
+        angle: 120.0,
+        motion: Some(GradientPreset::Silk),
+    },
+    BackgroundPreset {
+        name: "Midnight",
+        from: "#0b1e3a",
+        to: "#1e3a8a",
+        angle: 160.0,
+        motion: None,
+    },
+    BackgroundPreset {
         name: "Graphite",
-        from: "#1f231f",
-        to: "#05070a",
+        from: "#111827",
+        to: "#374151",
         angle: 135.0,
         motion: None,
     },

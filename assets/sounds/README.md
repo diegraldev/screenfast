@@ -1,37 +1,48 @@
-# Bundled click / typing sounds
+# Bundled click / typing sounds (real recordings)
 
-| File         | Use                                  | Length | Rate           | Size   |
-| ------------ | ------------------------------------ | ------ | -------------- | ------ |
-| `click.wav`  | mouse-click SFX                      | 0.025 s | 22.05 kHz mono | 1.1 kB |
-| `typing.wav` | typing bed for grouped keystroke SFX | 2.6 s   | 22.05 kHz mono | 115 kB |
+| File         | Source                                                   | Length | Rate           | Size   |
+| ------------ | -------------------------------------------------------- | ------ | -------------- | ------ |
+| `click.wav`  | real mouse click, Wikimedia Commons (CC0)                | 0.07 s | 48 kHz mono    | 6.7 kB |
+| `typing.wav` | real mechanical keyboard, Wikimedia Commons (CC BY 4.0)  | 2.6 s  | 48 kHz mono    | 244 kB |
 
-The click is a minimalist micro-switch transient (sub-millisecond snap, damped
-2.4 kHz body, gentle 320 Hz housing thump) decaying inside ~20 ms. The typing
-bed is a soft lubed-board thock per keystroke (200–300 Hz fundamental, muted
-1.2–2.4 kHz keycap transient, ~45 ms decay). Both are normalised to -6 dBFS
-peak with no DC offset. The app embeds both files and resolves the
-`sfx-click` / `sfx-typing` asset ids from the binary, so SFX playback works
-from any working directory and in projects saved anywhere.
+Both sounds are **genuine field recordings**, not synthesised tones:
+
+- `click.wav` is trimmed from
+  [*Computer mouse double click.ogg*](https://commons.wikimedia.org/wiki/File:Computer_mouse_double_click.ogg)
+  by Darklanlan (NEC ECM-S5002 micro-switches, **CC0 1.0 Universal**):
+  5 ms pre-roll before the first switch transient, a 120 Hz high-pass against
+  room rumble, a raised-cosine tail fading to silence by 70 ms, DC removed and
+  peak-normalised to -6 dBFS.
+- `typing.wav` is trimmed from
+  [*Typing on Keychron V1 Ultra (Red Linear Switch)*](https://commons.wikimedia.org/wiki/File:Typing_on_Keychron_V1_Ultra_(Red_Linear_Switch).wav)
+  by C40115 (**CC BY 4.0**): a dense 2.6 s passage of real red-linear
+  mechanical keystrokes, 60 Hz high-pass, short fades at both ends, DC removed
+  and peak-normalised to -6 dBFS.
+
+The app embeds both files and resolves the `sfx-click` / `sfx-typing` asset
+ids from the binary, so SFX playback works from any working directory and in
+projects saved anywhere. Generated SFX clips default to a quiet 0.25 gain
+(~-12 dB).
 
 ## Licence
 
-Both files are **synthesised by ezdit** with
-[`xtask/src/sfx.rs`](../xtask/src/sfx.rs) and are released under
-**CC0 1.0 Universal (public domain dedication)** — the same terms as the
-project's MIT licence permit, with no attribution requirement.
+- Click recording: **CC0 1.0 Universal (public domain dedication)** — no
+  attribution required.
+- Typing recording: **CC BY 4.0** — attribution: "Typing on Keychron V1 Ultra
+  (Red Linear Switch)" by C40115, via Wikimedia Commons.
 
-They are not samples of a real mouse or keyboard and contain no third-party
-recording, so no external licence text needs to ship with the build. If you
-replace them with downloaded samples, keep the original licence text next to
-the file and update this table.
+Full source URLs are also recorded in `packaging/THIRD_PARTY_LICENSES.md`.
 
-## Regenerating
+## Validating (not regenerating)
 
 ```bash
 cargo xtask generate-sfx
 ```
 
-The generator is deterministic, so re-running it reproduces byte-identical
-files. It writes mono 16-bit PCM WAVs directly into this folder; anything the
-player can decode works, but keep the files small (a few hundred kB at most)
-because they are embedded in the desktop bundle.
+The task name is historical: because these are real recordings it never
+overwrites them. It validates format (mono 16-bit PCM, 48 kHz), lengths,
+peak/DC, click decay shape and typing density, and fails loudly if a file is
+replaced by silence or a synthetic tone. To refresh the recordings, re-trim
+from the sources above with `ffmpeg` (mono, 48 kHz, `pcm_s16le`), keep the
+licence notes here, and re-run the validator. Keep the files small (a few
+hundred kB at most) because they are embedded in the desktop bundle.

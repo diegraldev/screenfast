@@ -50,10 +50,11 @@ pub use reframe::{
     reframe_size, sample_reframe,
 };
 pub use sfx::{
-    ClickSfxHit, SFX_CLICK_ASSET_ID, SFX_CLICK_SECONDS, SFX_KEYS_TRACK_ID, SFX_KEYS_TRACK_NAME,
-    SFX_TRACK_ID, SFX_TRACK_NAME, SFX_TYPING_ASSET_ID, SFX_TYPING_BED_SECONDS, SfxGenerateResult,
-    SfxPlan, SfxPlanOptions, TypingSfxBurst, apply_sfx_from_telemetry, clear_sfx_for_clip,
-    is_typing_sound_key, plan_sfx, source_interval_visible, source_time_to_timeline,
+    ClickSfxHit, SFX_CLICK_ASSET_ID, SFX_CLICK_SECONDS, SFX_DEFAULT_GAIN, SFX_KEYS_TRACK_ID,
+    SFX_KEYS_TRACK_NAME, SFX_TRACK_ID, SFX_TRACK_NAME, SFX_TYPING_ASSET_ID, SFX_TYPING_BED_SECONDS,
+    SfxGenerateResult, SfxPlan, SfxPlanOptions, TypingSfxBurst, apply_sfx_from_telemetry,
+    clear_sfx_for_clip, is_typing_sound_key, plan_sfx, source_interval_visible,
+    source_time_to_timeline,
 };
 pub use types::{
     Bounds, CAMERA_SPRING, CameraKeyframe, CameraPose, CameraSpotlightState, CameraState,

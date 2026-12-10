@@ -535,7 +535,7 @@ impl Worker {
 
         let plan = plan_audio_window(&project, start, chunk_seconds);
         for planned in &plan.clips {
-            // Identical decodes (every click is source [0, 0.025) of the same
+            // Identical decodes (every click is source [0, 0.07) of the same
             // asset) share a slot: load once, then point each segment at it.
             let key = (
                 planned.asset_id.as_str().to_owned(),

@@ -89,69 +89,71 @@ fn preset_color(index: i32, uv: vec2<f32>, start: vec3<f32>, end: vec3<f32>, tim
     let p = uv * vec2<f32>(1.7, 1.0);
 
     if (index == 0) {
-        // Aurora: slow vertical curtains with a soft horizon glow.
-        let n = fbm(p * 1.4 + vec2<f32>(time * 0.045, -time * 0.03));
-        let band = smoothstep(0.15, 0.85, uv.y + 0.55 * (n - 0.5) + 0.12 * sin(uv.x * 3.0 + time * 0.2));
-        let color = mix(start * 0.62, end, band);
-        let ribbon = smoothstep(0.28, 0.0, abs(uv.y - (0.58 + 0.16 * sin(uv.x * 2.4 + time * 0.14))));
-        return color + accent * ribbon * 0.42;
+        // Aurora: lively vertical curtains with a bright horizon ribbon.
+        let n = fbm(p * 1.4 + vec2<f32>(time * 0.10, -time * 0.065));
+        let band = smoothstep(0.15, 0.85, uv.y + 0.6 * (n - 0.5) + 0.18 * sin(uv.x * 3.0 + time * 0.45));
+        let color = mix(start * 0.55, end, band);
+        let ribbon = smoothstep(0.30, 0.0, abs(uv.y - (0.58 + 0.20 * sin(uv.x * 2.4 + time * 0.32))));
+        let curtain = smoothstep(0.35, 0.0, abs(uv.y - (0.72 + 0.22 * sin(uv.x * 4.2 - time * 0.5))));
+        return color + accent * ribbon * 0.62 + accent * curtain * 0.30;
     }
 
     if (index == 1) {
-        // Mesh: four drifting radial blobs.
-        var color = start * 0.68;
+        // Mesh: four boldly drifting radial blobs.
+        var color = start * 0.55;
         for (var i = 0; i < 4; i += 1) {
             let fi = f32(i);
             let center = vec2<f32>(
-                0.5 + 0.34 * sin(time * 0.11 + fi * 1.7),
-                0.5 + 0.30 * cos(time * 0.09 + fi * 2.3),
+                0.5 + 0.42 * sin(time * 0.24 + fi * 1.7),
+                0.5 + 0.38 * cos(time * 0.20 + fi * 2.3),
             );
             let d = distance(p, center);
             let tint = mix(accent, end, fi / 3.0);
-            color += tint * smoothstep(0.62, 0.0, d) * 0.34;
+            color += tint * smoothstep(0.68, 0.0, d) * 0.52;
         }
         return color;
     }
 
     if (index == 2) {
-        // Waves: layered horizontal bands.
-        let wave = sin(uv.x * 5.0 + time * 0.35) * 0.05
-            + sin(uv.x * 2.2 - time * 0.22) * 0.07;
-        let bands = smoothstep(0.0, 1.0, uv.y + wave + 0.1 * sin(uv.x * 3.5 - time * 0.18));
-        let color = mix(start * 0.7, end, bands);
-        let crest = smoothstep(0.06, 0.0, abs(uv.y + wave - 0.55));
-        return color + accent * crest * 0.22;
+        // Waves: layered horizontal bands with a bright travelling crest.
+        let wave = sin(uv.x * 5.0 + time * 0.75) * 0.09
+            + sin(uv.x * 2.2 - time * 0.5) * 0.12;
+        let bands = smoothstep(0.0, 1.0, uv.y + wave + 0.14 * sin(uv.x * 3.5 - time * 0.42));
+        let color = mix(start * 0.62, end, bands);
+        let crest = smoothstep(0.07, 0.0, abs(uv.y + wave - 0.55));
+        let crest2 = smoothstep(0.05, 0.0, abs(uv.y + wave - 0.82));
+        return color + accent * crest * 0.42 + accent * crest2 * 0.25;
     }
 
     if (index == 3) {
-        // Plasma: interference of three waves.
-        let v = sin(p.x * 4.0 + time * 0.3)
-            + sin(p.y * 5.0 - time * 0.22)
-            + sin((p.x + p.y) * 3.2 + time * 0.17);
+        // Plasma: interference of three waves, churning visibly.
+        let v = sin(p.x * 4.0 + time * 0.65)
+            + sin(p.y * 5.0 - time * 0.5)
+            + sin((p.x + p.y) * 3.2 + time * 0.38);
         let t = clamp(v / 6.0 + 0.5, 0.0, 1.0);
         let color = mix(start, end, smoothstep(0.1, 0.9, t));
-        return color + accent * smoothstep(0.75, 1.0, t) * 0.18;
+        return color + accent * smoothstep(0.7, 1.0, t) * 0.32;
     }
 
     if (index == 4) {
-        // Sunset: deep vertical gradient with a slow sun.
+        // Sunset: deep vertical gradient with a drifting, glowing sun.
         let horizon = smoothstep(1.0, 0.15, uv.y);
-        let color = mix(start * 0.35, end, horizon);
-        let sun = vec2<f32>(0.62 + 0.06 * sin(time * 0.07), 0.28 + 0.02 * cos(time * 0.05));
-        let glow = smoothstep(0.55, 0.0, distance(uv, sun));
-        let haze = smoothstep(0.08, 0.0, abs(uv.y - 0.52));
-        return color + accent * glow * 0.55 + accent * haze * 0.16;
+        let color = mix(start * 0.32, end, horizon);
+        let sun = vec2<f32>(0.62 + 0.13 * sin(time * 0.16), 0.28 + 0.05 * cos(time * 0.11));
+        let glow = smoothstep(0.58, 0.0, distance(uv, sun));
+        let haze = smoothstep(0.09, 0.0, abs(uv.y - 0.52));
+        return color + accent * glow * 0.85 + accent * haze * 0.28;
     }
 
-    // Silk: domain-warped fbm.
+    // Silk: domain-warped fbm flowing like satin in a breeze.
     let warp = vec2<f32>(
-        fbm(p * 1.1 + time * 0.03),
-        fbm(p * 1.1 + vec2<f32>(5.2, 1.3) - time * 0.025),
+        fbm(p * 1.1 + time * 0.075),
+        fbm(p * 1.1 + vec2<f32>(5.2, 1.3) - time * 0.06),
     );
-    let silk = fbm(p * 1.8 + warp * 2.4 + time * 0.04);
+    let silk = fbm(p * 1.8 + warp * 2.6 + time * 0.09);
     let folds = smoothstep(0.18, 0.82, silk);
-    let color = mix(start * 0.6, end, folds);
-    return color + accent * pow(folds, 3.0) * 0.2;
+    let color = mix(start * 0.5, end, folds);
+    return color + accent * pow(folds, 3.0) * 0.38;
 }
 
 @fragment
@@ -196,6 +198,6 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
 
     // Subtle vignette keeps the frame grounded without a texture fetch.
     let vignette = smoothstep(1.08, 0.22, length((uv - vec2<f32>(0.5)) * vec2<f32>(1.1, 1.0)));
-    color *= 0.84 + 0.16 * vignette;
+    color *= 0.88 + 0.12 * vignette;
     return vec4<f32>(color, 1.0);
 }

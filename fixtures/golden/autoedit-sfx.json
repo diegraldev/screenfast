@@ -168,12 +168,12 @@
           {
             "t": 1,
             "button": "left",
-            "gain": 1
+            "gain": 0.25
           },
           {
             "t": 1.5,
             "button": "left",
-            "gain": 1
+            "gain": 0.25
           }
         ],
         "bursts": []
@@ -186,7 +186,7 @@
             "end": 2.93,
             "keyCount": 6,
             "sourceIn": 0.16155497676925734,
-            "gain": 0.6
+            "gain": 0.25
           }
         ]
       },
@@ -198,14 +198,14 @@
             "end": 2.93,
             "keyCount": 6,
             "sourceIn": 0.16155497676925734,
-            "gain": 0.6
+            "gain": 0.25
           },
           {
             "start": 6,
             "end": 6.93,
             "keyCount": 6,
             "sourceIn": 0.052109537040814766,
-            "gain": 0.6
+            "gain": 0.25
           }
         ]
       }

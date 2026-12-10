@@ -5,6 +5,7 @@ use rune::{El, col, el, row};
 
 use super::super::pure::{self, BACKGROUND_PRESETS, BackgroundPreset};
 use super::super::{Host, Section, Swatch, widgets};
+use crate::engines::{BUNDLED_BACKGROUND_IMAGES, BUNDLED_BACKGROUND_VIDEOS, BundledBackground};
 
 const TYPES: &[(&str, &str)] = &[
     ("gradient", "Gradient"),
@@ -29,20 +30,24 @@ const TONES: &[Swatch] = &[
         name: "Graphite",
     },
     Swatch {
-        hex: "#0e2a24",
-        name: "Sage",
+        hex: "#022c22",
+        name: "Emerald",
     },
     Swatch {
-        hex: "#12303a",
+        hex: "#083344",
         name: "Aurora",
     },
     Swatch {
-        hex: "#0b1e3a",
-        name: "Midnight",
+        hex: "#172554",
+        name: "Cobalt",
     },
     Swatch {
-        hex: "#3a241b",
-        name: "Peach",
+        hex: "#831843",
+        name: "Sunset",
+    },
+    Swatch {
+        hex: "#3b0764",
+        name: "Orchid",
     },
     Swatch {
         hex: "#f2efe9",
@@ -101,6 +106,89 @@ fn apply_preset<S: Host>(state: &mut S, preset: &'static BackgroundPreset) {
         project.background.preset = preset.motion;
         true
     });
+}
+
+fn apply_bundled<S: Host>(state: &mut S, preset: &'static BundledBackground, kind: BackgroundType) {
+    let asset_id = preset.asset_id.to_owned();
+    let duration = (preset.duration > 0.0).then_some(preset.duration);
+    state.edit_project("Built-in background", move |project| {
+        project.background.kind = kind;
+        project.background.asset_id = Some(ezdit_model::AssetId::from(asset_id.as_str()));
+        project.background.url = None;
+        // Video presets store their loop length: the scene builder wraps
+        // `time % duration`, so the 4 s loops play seamlessly forever.
+        project.background.duration = duration;
+        true
+    });
+}
+
+/// Thumbnail grid of the built-in background presets for the active tab
+/// (images under Image, loops under Video), above the media-library picks.
+fn bundled_grid<S: Host>(kind: BackgroundType, background: &ezdit_model::Background) -> El {
+    let p = crate::theme::palette();
+    let presets: &[BundledBackground] = if kind == BackgroundType::Video {
+        BUNDLED_BACKGROUND_VIDEOS
+    } else {
+        BUNDLED_BACKGROUND_IMAGES
+    };
+    let mut grid = col().w_full().gap(4.0).child(
+        rune::text(if kind == BackgroundType::Video {
+            "Built-in loops"
+        } else {
+            "Built-in images"
+        })
+        .font(rune::tok::TextStyle::new(10.5, 440.0))
+        .color(p.faint),
+    );
+    for chunk in presets.chunks(2) {
+        let mut line = row().w_full().gap(4.0);
+        for preset in chunk {
+            let from = rune::color::hex(preset.from).unwrap_or_default();
+            let to = rune::color::hex(preset.to).unwrap_or_default();
+            let active = background
+                .asset_id
+                .as_ref()
+                .is_some_and(|id| id.as_str() == preset.asset_id);
+            line = line.child(
+                col()
+                    .key(format!("background/bundled/{}", preset.asset_id))
+                    .role("button")
+                    .label(format!("{} background", preset.name))
+                    .checked(active)
+                    .focusable(true)
+                    .grow(1.0)
+                    .h(64.0)
+                    .gap(3.0)
+                    .radius(6.0)
+                    .padding(3.0)
+                    .border(
+                        if active { 1.5 } else { 1.0 },
+                        if active {
+                            p.steel_bright
+                        } else {
+                            p.line_strong
+                        },
+                    )
+                    .hover_border(p.steel_bright)
+                    .on_press(move |s: &mut S| apply_bundled(s, preset, kind))
+                    .child(
+                        el().w_full()
+                            .h(38.0)
+                            .radius(3.0)
+                            .fill(from)
+                            .child(el().w_full().h_full().radius(3.0).fill(to.alpha(0.45))),
+                    )
+                    .child(
+                        rune::text(preset.name)
+                            .font(rune::tok::TextStyle::new(8.5, 500.0))
+                            .color(if active { p.ink } else { p.muted })
+                            .truncate(),
+                    ),
+            );
+        }
+        grid = grid.child(line);
+    }
+    grid
 }
 
 fn set_from<S: Host>(state: &mut S, hex: &'static str) {
@@ -355,9 +443,18 @@ pub fn view<S: Host>(state: &S) -> El {
         },
     );
 
-    // Image/video fills pick from the project's media library: the chosen
-    // asset id is what the scene builder samples on every frame.
-    let mut media_choices = col().w_full().gap(4.0);
+    // Image/video fills pick from the built-in presets first, then from the
+    // project's media library (the custom upload path): the chosen asset id
+    // is what the scene builder samples on every frame.
+    let mut media_choices = col()
+        .w_full()
+        .gap(6.0)
+        .child(bundled_grid::<S>(kind, &background))
+        .child(
+            rune::text("From this project")
+                .font(rune::tok::TextStyle::new(10.5, 440.0))
+                .color(p.faint),
+        );
     let media_assets: Vec<&ezdit_model::ProjectAsset> = state
         .project()
         .assets
@@ -387,6 +484,7 @@ pub fn view<S: Host>(state: &S) -> El {
         let active = background.asset_id.as_ref() == Some(&asset.id);
         let pick_id = asset.id.clone();
         let pick_url = url.clone();
+        let pick_duration = asset.metadata.duration;
         media_choices = media_choices.child(
             row()
                 .key(format!("background/media/{}", asset.id.as_str()))
@@ -412,6 +510,10 @@ pub fn view<S: Host>(state: &S) -> El {
                         if !pick_url.is_empty() {
                             project.background.url = Some(pick_url.clone());
                         }
+                        // A video fill loops via `time % duration` in the
+                        // scene builder, so record the clip's real length.
+                        project.background.duration =
+                            (pick_duration > 0.0).then_some(pick_duration);
                         true
                     });
                 })

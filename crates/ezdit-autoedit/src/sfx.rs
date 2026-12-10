@@ -14,11 +14,16 @@ use ezdit_model::{AssetId, Clip, ClipEffects, ClipKind, Track, TrackKind, Transf
 pub const SFX_CLICK_ASSET_ID: &str = "sfx-click";
 /// Deterministic media id for the bundled typing bed.
 pub const SFX_TYPING_ASSET_ID: &str = "sfx-typing";
-/// Playable length of the bundled click, seconds. Matches `click.wav`; the
-/// audible transient decays inside the first ~20 ms.
-pub const SFX_CLICK_SECONDS: f64 = 0.025;
-/// Playable length of the bundled typing bed, seconds.
+/// Playable length of the bundled click, seconds. Matches `click.wav`, a real
+/// recorded mouse-click transient (CC0) whose audible snap decays inside the
+/// first ~20 ms of the 70 ms file.
+pub const SFX_CLICK_SECONDS: f64 = 0.07;
+/// Playable length of the bundled typing bed, seconds. Matches `typing.wav`,
+/// a real recorded mechanical-keyboard passage (CC BY 4.0).
 pub const SFX_TYPING_BED_SECONDS: f64 = 2.6;
+/// Quiet default gain for generated SFX clips (~-12 dB): clicks and typing
+/// should punctuate the narration, never compete with it.
+pub const SFX_DEFAULT_GAIN: f64 = 0.25;
 
 /// Track id for generated click clips.
 pub const SFX_TRACK_ID: &str = "track-sfx";
@@ -106,8 +111,8 @@ impl Default for SfxPlanOptions {
             typing_tail: 0.18,
             max_clicks: 400,
             max_bursts: 160,
-            click_gain: 1.0,
-            typing_gain: 0.6,
+            click_gain: SFX_DEFAULT_GAIN,
+            typing_gain: SFX_DEFAULT_GAIN,
         }
     }
 }
