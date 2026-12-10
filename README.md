@@ -128,6 +128,25 @@ Platform prerequisites:
 
 See [AGENTS.md](AGENTS.md) for the full conventions and the definition of done.
 
+## CLI & Agent Control
+
+The same binary is a headless, scriptable CLI — no GUI needed to create projects, import media,
+add zoom/blur/captions/keys edits, or export. Exit codes are `0` ok / `1` error / `2` usage, and
+`--json` (accepted anywhere) switches stdout to machine-readable JSON:
+
+```bash
+screenfast --help
+screenfast --json project create "Launch demo"
+screenfast --project "Launch demo" --json media import take.mp4 --at 0
+screenfast --project "Launch demo" export run --output out.mp4 --preset 1080p --quality high --captions-srt --json
+screenfast --project "Launch demo" export run --output out.gif --preset gif --json
+```
+
+Agents (OpenCode/Claude/Codex) should use the bundled skill at
+[`skills/screenfast/SKILL.md`](skills/screenfast/SKILL.md) — full command reference, JSON/exit-code
+contract, and end-to-end recipes (demo-from-recording, batch polish, inspect-first). Copy it to
+`~/.config/opencode/skills/screenfast/SKILL.md` to make it available to OpenCode sessions.
+
 ## Documentation
 
 - [Product requirements](docs/PRODUCT.md)

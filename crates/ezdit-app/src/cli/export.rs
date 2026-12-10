@@ -242,8 +242,15 @@ fn run_export(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
         ..Default::default()
     };
 
+    // Lean sequential export cache, matching `export_bench`: export only
+    // ever needs the current frame plus a small decode-ahead ring, never the
+    // 192 MiB random-access seek cache the interactive preview uses.
     let engine = Arc::new(ezdit_media::MediaEngine::new(
-        ezdit_media::MediaEngineOptions::default(),
+        ezdit_media::MediaEngineOptions {
+            max_frame_bytes: 32 * 1024 * 1024,
+            max_frame_entries: 16,
+            look_ahead_frames: 6,
+        },
     ));
     super::text::register_project_assets(&engine, &ctx);
     let media = crate::engines::EngineExportMedia::new(engine);
