@@ -436,13 +436,17 @@ pub fn cursor_motion_blur_into(
 /// Sprite metrics per semantic cursor shape. Hotspots match the procedural sprites.
 #[must_use]
 pub fn cursor_appearance(shape: CursorShape, scale: f64) -> crate::types::CursorAppearance {
+    // Default sprite multipliers, ~30% below the inherited 3.6x arrow: at the render
+    // base of 27 px (1080p short side) the default arrow sprite is now ~68 px instead of
+    // ~97 px, in line with the sleek cursors of demo editors. The user's size setting
+    // still multiplies these proportionally.
     let (size, hotspot_x, hotspot_y) = match shape {
-        CursorShape::Arrow => (3.6, 0.1, 0.06),
-        CursorShape::Pointer => (3.4, 0.1, 0.06),
-        CursorShape::Text => (3.0, 0.5, 0.5),
-        CursorShape::Grab | CursorShape::Grabbing => (3.2, 0.5, 0.5),
-        CursorShape::Crosshair => (3.0, 0.5, 0.5),
-        CursorShape::Other => (3.2, 0.5, 0.5),
+        CursorShape::Arrow => (2.5, 0.1, 0.06),
+        CursorShape::Pointer => (2.4, 0.1, 0.06),
+        CursorShape::Text => (2.1, 0.5, 0.5),
+        CursorShape::Grab | CursorShape::Grabbing => (2.25, 0.5, 0.5),
+        CursorShape::Crosshair => (2.1, 0.5, 0.5),
+        CursorShape::Other => (2.25, 0.5, 0.5),
     };
     crate::types::CursorAppearance {
         size: size * scale.max(0.05),

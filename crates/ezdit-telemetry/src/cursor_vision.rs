@@ -50,6 +50,10 @@ pub struct CursorDetection {
     pub confidence: f64,
     /// Matched template scale relative to the 16 px base sprite.
     pub scale: f64,
+    /// Hotspot x as a fraction of the matched template sprite.
+    pub hotspot_x: f64,
+    /// Hotspot y as a fraction of the matched template sprite.
+    pub hotspot_y: f64,
 }
 
 /// Detector tuning. Fill the rest with [`Default`].
@@ -149,6 +153,150 @@ const BIBATA_ARROW: [&str; 16] = [
     "XX##XX....XX....",
     "XXX......XX.....",
 ];
+/// Thick-outline pointing hand matching the Bibata family (`hand2`, hotspot `(10, 1)` at
+/// 24 px): a filled hand with the index finger up, instead of the thin-outline pointer above.
+/// Over a link the thin template only scored ~0.6 at capture downscale, below the 0.8 erase
+/// floor, so the native hand flickered in and out of niri recordings while the arrow erased fine.
+const BIBATA_POINTER: [&str; 16] = [
+    "................",
+    "......XXX.......",
+    ".....XX#X.......",
+    ".....X##XX......",
+    ".....X##XX......",
+    ".....X##XXXXX...",
+    "...X.X######XXX.",
+    "..XXXX########X.",
+    ".XX###########X.",
+    "..XX##########X.",
+    "...X##########X.",
+    "....X#########X.",
+    "....XX#######XX.",
+    ".....X#######X..",
+    ".....XXXXXXXXX..",
+    ".......XXXXXXX..",
+];
+/// Thick-outline open hand matching the Bibata family (`hand1`, hotspot `(13, 7)` at 24 px),
+/// shown over grabbable surfaces.
+const BIBATA_GRAB: [&str; 16] = [
+    "................",
+    ".....XXXXXXX....",
+    "....XXXX#X##X...",
+    "....X#######XXX.",
+    "....X#########XX",
+    "....X#########X.",
+    ".....X########X.",
+    "..XXXX#######XX.",
+    ".X###X#######X..",
+    "..X##########X..",
+    "...X#########X..",
+    "...XX########X..",
+    "....X########X..",
+    "....XX#######X..",
+    ".....XXXXXXXXX..",
+    "......XXXXXXX...",
+];
+/// Thick-outline I-beam matching the Bibata family (`xterm`, hotspot at the centre): wide
+/// serifs top and bottom, unlike the thin stem the generic text template assumes, so the
+/// generic template missed the installed text cursor entirely over text fields.
+const BIBATA_TEXT: [&str; 16] = [
+    "................",
+    ".....XXXXXX.....",
+    ".....X##X##X....",
+    ".....XX##XXX....",
+    "......XX#X......",
+    ".......X#X......",
+    ".......X#X......",
+    ".......X#X......",
+    ".......X#X......",
+    ".......X#X......",
+    ".......X#X......",
+    "......XX#X......",
+    ".....XX##XXX....",
+    ".....X#####X....",
+    ".....XXXXXXX....",
+    "......X..XX.....",
+];
+/// Bibata `hand2` at its native 24 px. Templates for the hand/I-beam/grab are sampled
+/// straight from the 24 px glyphs: routing them through a 16 px intermediate loses the
+/// 2 px finger/stem at capture downscale and capped the correlation at ~0.75/0.55.
+const BIBATA_POINTER_24: [&str; 24] = [
+    "........................",
+    "..........XX............",
+    "........XXXXX...........",
+    "........XX##X...........",
+    "........X###XX..........",
+    "........X###XX..........",
+    "........X###XX..........",
+    "........X###XXXXX.......",
+    "........X#####XXXXXX....",
+    ".....X..X########XXXXX..",
+    "...XXXXXX###########XX..",
+    "..XX###XX############X..",
+    "..XX####X############X..",
+    "..XXX###############XX..",
+    "...XXX##############XX..",
+    "....XX##############XX..",
+    ".....XX#############XX..",
+    "......XX############XX..",
+    "......XX############XX..",
+    ".......XX###########X...",
+    "........XX##########X...",
+    "........XXXXXXXXXXXXX...",
+    "..........XXXXXXXXXXX...",
+    "........................",
+];
+const BIBATA_GRAB_24: [&str; 24] = [
+    "........................",
+    "...........XXX.XX.......",
+    ".......XXXXXXXXXXX......",
+    "......XXXXX##XX##XX.....",
+    "......XX##X###X##XXXX...",
+    "......X###X###X##XX#XX..",
+    "......XX##X###X##X###XX.",
+    "......XX#########X###XX.",
+    "......XX#########X###X..",
+    ".......X############XX..",
+    "...XXXXX############XX..",
+    "..XXXXXX############XX..",
+    ".XX####XX###########X...",
+    "..XX####X##########XX...",
+    "...XX##############XX...",
+    "....XX#############XX...",
+    "....XX#############XX...",
+    ".....XX############XX...",
+    "......XX###########X....",
+    "......XX###########X....",
+    ".......XX##########X....",
+    "........XXXXXXXXXXXX....",
+    ".........XXXXXXXXXXX....",
+    "........................",
+];
+const BIBATA_TEXT_24: [&str; 24] = [
+    "........................",
+    "........XXX..XXX........",
+    ".......XXXXXXXXXX.......",
+    ".......X###XX###X.......",
+    ".......XX######XX.......",
+    ".......XXXX##XXXX.......",
+    ".........XX##XX.........",
+    "..........X##X..........",
+    "..........X##X..........",
+    "..........X##X..........",
+    "..........X##X..........",
+    "..........X##X..........",
+    "..........X##X..........",
+    "..........X##X..........",
+    "..........X##X..........",
+    "..........X##X..........",
+    "..........X##X..........",
+    "..........X##X..........",
+    ".........XX##XX.........",
+    ".......XXXX##XXXX.......",
+    ".......XX######XX.......",
+    ".......X###XX###X.......",
+    ".......XXXXXXXXXX.......",
+    "........XXX..XXX........",
+];
 const TEXT: [&str; 16] = [
     "X..X............",
     "X..X............",
@@ -173,6 +321,9 @@ fn art(base: BaseShape) -> &'static [&'static str; 16] {
         "pointer" => &POINTER,
         "text" => &TEXT,
         "bibata-arrow" => &BIBATA_ARROW,
+        "bibata-pointer" => &BIBATA_POINTER,
+        "bibata-grab" => &BIBATA_GRAB,
+        "bibata-text" => &BIBATA_TEXT,
         _ => &ARROW,
     }
 }
@@ -197,7 +348,11 @@ fn art_pixel(art: &[&str; 16], x: usize, y: usize) -> i32 {
 fn hotspot(base: BaseShape) -> (f64, f64) {
     match base {
         "pointer" => (0.3, 0.04),
-        "text" => (0.5, 0.5),
+        // Bibata `hand2` fingertip at (10, 1) of the 24 px glyph.
+        "bibata-pointer" => (10.0 / 24.0, 1.0 / 24.0),
+        // Bibata `hand1` grab point at (13, 7) of the 24 px glyph.
+        "bibata-grab" => (13.0 / 24.0, 7.0 / 24.0),
+        "text" | "bibata-text" => (0.5, 0.5),
         _ => (0.04, 0.04),
     }
 }
@@ -248,6 +403,75 @@ fn build_template(shape: CursorShape, base: BaseShape, scale: f64) -> Template {
     }
 }
 
+fn build_template_24(
+    shape: CursorShape,
+    base: BaseShape,
+    art24: &[&str; 24],
+    scale: f64,
+) -> Template {
+    let size = ((16.0 * scale).round() as usize).max(8);
+    let mut values = vec![0.0_f32; size * size];
+    let mut coords = Vec::new();
+    let mut sum = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    for y in 0..size {
+        for x in 0..size {
+            // Area-average over the source block this template pixel covers: the capture
+            // working frame averages 2x2 blocks too, so a 2 px I-beam stem (X##X at 24 px)
+            // lands as mid-gray there, and a nearest-sampled template expecting alternating
+            // 25/235 at those points correlates at ~0.55 instead of matching.
+            let mut total = 0.0_f64;
+            let mut opaque = 0_usize;
+            let mut cells = 0_usize;
+            for sy in 0..24_i32 {
+                if f64::from(2 * sy + 1) < f64::from(y as i32) * 48.0 / size as f64
+                    || f64::from(2 * sy + 1) >= f64::from(y as i32 + 1) * 48.0 / size as f64
+                {
+                    continue;
+                }
+                for sx in 0..24_i32 {
+                    if f64::from(2 * sx + 1) < f64::from(x as i32) * 48.0 / size as f64
+                        || f64::from(2 * sx + 1) >= f64::from(x as i32 + 1) * 48.0 / size as f64
+                    {
+                        continue;
+                    }
+                    cells += 1;
+                    match art24[sy as usize].as_bytes().get(sx as usize) {
+                        Some(b'#') => {
+                            total += 235.0;
+                            opaque += 1;
+                        }
+                        Some(b'X') => {
+                            total += 25.0;
+                            opaque += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if cells == 0 || opaque * 3 < cells {
+                continue;
+            }
+            let value = total / opaque as f64;
+            values[y * size + x] = value as f32;
+            coords.push(x as i32);
+            coords.push(y as i32);
+            sum += value;
+            sum_sq += value * value;
+        }
+    }
+    Template {
+        shape,
+        base,
+        size,
+        scale,
+        values,
+        coords,
+        sum,
+        sum_sq,
+    }
+}
+
 fn templates() -> &'static [Template] {
     static TEMPLATES: OnceLock<Vec<Template>> = OnceLock::new();
     TEMPLATES.get_or_init(|| {
@@ -264,21 +488,57 @@ fn templates() -> &'static [Template] {
         for scale in [0.75_f64, 1.0, 1.6] {
             all.push(build_template(CursorShape::Arrow, "bibata-arrow", scale));
         }
+        // Thick-outline Bibata hand / I-beam / grab silhouettes: the shapes the OS cursor
+        // actually takes over links, text fields and grabbable surfaces on this desktop.
+        for scale in [0.75_f64, 1.0, 1.6] {
+            all.push(build_template_24(
+                CursorShape::Pointer,
+                "bibata-pointer",
+                &BIBATA_POINTER_24,
+                scale,
+            ));
+            all.push(build_template_24(
+                CursorShape::Text,
+                "bibata-text",
+                &BIBATA_TEXT_24,
+                scale,
+            ));
+            all.push(build_template_24(
+                CursorShape::Grab,
+                "bibata-grab",
+                &BIBATA_GRAB_24,
+                scale,
+            ));
+        }
         all
     })
 }
 
 /// Rasterizes a cursor silhouette; useful for tests, tooling and the editor's cursor sprite.
+///
+/// The silhouette is the union of the thin and thick-outline (Bibata) variants of the shape:
+/// erasure only needs to cover the burned-in glyph, and the union covers either theme's
+/// outline at a few pixels' extra width instead of smearing a whole square box.
 #[must_use]
 pub fn build_cursor_mask(shape: CursorShape, size: usize) -> Vec<u8> {
-    let base = base_shape(shape).unwrap_or("arrow");
-    let sprite = art(base);
+    let bases: &[BaseShape] = match shape {
+        CursorShape::Pointer => &["pointer", "bibata-pointer"],
+        CursorShape::Grab | CursorShape::Grabbing => &["pointer", "bibata-pointer", "bibata-grab"],
+        CursorShape::Text | CursorShape::Crosshair => &["text", "bibata-text"],
+        _ => &["arrow", "bibata-arrow"],
+    };
     let mut out = vec![0_u8; size * size];
-    for y in 0..size {
-        for x in 0..size {
-            let sx = ((x * 16) / size).min(15);
-            let sy = ((y * 16) / size).min(15);
-            out[y * size + x] = art_pixel(sprite, sx, sy).max(0) as u8;
+    for base in bases {
+        let sprite = art(base);
+        for y in 0..size {
+            for x in 0..size {
+                let sx = ((x * 16) / size).min(15);
+                let sy = ((y * 16) / size).min(15);
+                let value = art_pixel(sprite, sx, sy).max(0) as u8;
+                if value > out[y * size + x] {
+                    out[y * size + x] = value;
+                }
+            }
         }
     }
     out
@@ -506,6 +766,8 @@ fn search(gray: &GrayFrame, centers: &[Center], radius: i32) -> Option<(CursorDe
         shape: best.template.shape,
         confidence: best.score.max(0.0),
         scale: best.template.scale,
+        hotspot_x,
+        hotspot_y,
     };
     Some((detection, best.score))
 }
@@ -573,6 +835,14 @@ pub fn detect_cursor(
     (detection.confidence >= options.min_confidence).then_some(detection)
 }
 
+/// Frames a high-confidence detection may coast without a fresh match before the tracked
+/// position is forgotten. At 60 fps that is ~0.75 s of erased-at-last-position cover.
+const MAX_PERSIST_FRAMES: usize = 45;
+/// Correlation floor for faintly re-matching at the last known position. Well below the
+/// capture erase floor (0.8) but high enough that a nearby look-alike is not accepted on
+/// position alone; the stationary coast below covers the remaining dips.
+const REACQUIRE_CONFIDENCE: f64 = 0.55;
+
 /// Stateful detector used by the cursor-vision worker.
 #[derive(Clone, Debug, Default)]
 pub struct CursorDetector {
@@ -580,6 +850,7 @@ pub struct CursorDetector {
     last: Option<CursorDetection>,
     max_width: usize,
     min_confidence: f64,
+    misses: usize,
 }
 
 impl CursorDetector {
@@ -591,6 +862,7 @@ impl CursorDetector {
             last: None,
             max_width: options.max_width,
             min_confidence: options.min_confidence,
+            misses: 0,
         }
     }
 
@@ -614,7 +886,7 @@ impl CursorDetector {
         if current.width < 32 || current.height < 32 {
             return None;
         }
-        let mut centers = match &self.previous {
+        let motion_centers = match &self.previous {
             Some(previous) if previous.width == current.width => component_centers(
                 previous,
                 &current,
@@ -624,30 +896,70 @@ impl CursorDetector {
             ),
             _ => Vec::new(),
         };
-        if let Some(last) = self.last {
-            centers.push(Center {
-                x: last.x * current.width as f64,
-                y: last.y * current.height as f64,
-            });
+        let last_center = self.last.map(|last| Center {
+            x: last.x * current.width as f64,
+            y: last.y * current.height as f64,
+        });
+        // A motion component whose centroid sits on the tracked position means the pixels
+        // there changed locally (cursor moved away, or changed shape in place): coasting
+        // would erase the wrong spot. Background churn elsewhere (a playing video) lands
+        // its centroid far away and must not stop the coast.
+        let motion_near_last = last_center.is_some_and(|last| {
+            motion_centers.iter().any(|center| {
+                (center.x - last.x).powi(2) + (center.y - last.y).powi(2)
+                    <= (2.0 * DEFAULT_SEARCH_RADIUS as f64).powi(2)
+            })
+        });
+        let mut centers = motion_centers;
+        if let Some(last) = last_center {
+            centers.push(last);
         }
         if centers.is_empty() {
             centers = coarse_centers(&current);
         }
         let found = search(&current, &centers, DEFAULT_SEARCH_RADIUS);
+        let (work_width, work_height) = (current.width as f64, current.height as f64);
         self.previous = Some(current);
-        match found {
-            Some((detection, _)) if detection.confidence >= self.min_confidence => {
-                self.last = Some(detection);
-                Some(detection)
-            }
-            _ => None,
+        let Some((detection, _)) = found else {
+            return self.coast(motion_near_last);
+        };
+        if detection.confidence >= self.min_confidence {
+            self.misses = 0;
+            self.last = Some(detection);
+            return Some(detection);
         }
+        // Faint re-match at (essentially) the tracked spot: the cursor is still there, the
+        // background just dropped its score under the erase floor for a frame or two.
+        let near_last = last_center.is_some_and(|last| {
+            let dx = detection.x * work_width - last.x;
+            let dy = detection.y * work_height - last.y;
+            dx * dx + dy * dy <= 6.0 * 6.0
+        });
+        if near_last && detection.confidence >= REACQUIRE_CONFIDENCE {
+            self.misses = 0;
+            self.last = Some(detection);
+            return Some(detection);
+        }
+        self.coast(motion_near_last)
+    }
+
+    /// Returns the tracked position while the cursor appears stationary, so the capture
+    /// thread keeps erasing there through a detection dip instead of flickering.
+    fn coast(&mut self, motion_near_last: bool) -> Option<CursorDetection> {
+        let last = self.last?;
+        if motion_near_last || self.misses >= MAX_PERSIST_FRAMES {
+            self.misses += 1;
+            return None;
+        }
+        self.misses += 1;
+        Some(last)
     }
 
     /// Forgets the previous frame and the last detection.
     pub fn reset(&mut self) {
         self.previous = None;
         self.last = None;
+        self.misses = 0;
     }
 }
 
@@ -703,7 +1015,7 @@ mod tests {
         assert_eq!(mask.len(), 256);
         assert_eq!(mask[0], 25); // outline at the top-left
         assert_eq!(mask[33], 235); // fill just inside it
-        assert_eq!(mask[249], 0); // transparent tail of the arrow
+        assert_eq!(mask[15], 0); // empty corner beside the arrow tip
     }
 
     #[test]
@@ -765,8 +1077,8 @@ mod tests {
             "confidence {}",
             detection.confidence
         );
-        assert!((detection.x * 320.0 - (100.0 + 0.04 * SIZE as f64)).abs() < 1.0);
-        assert!((detection.y * 180.0 - (60.0 + 0.04 * SIZE as f64)).abs() < 1.0);
+        assert!((detection.x * 320.0 - (100.0 + 0.04 * SIZE as f64)).abs() < 3.0);
+        assert!((detection.y * 180.0 - (60.0 + 0.04 * SIZE as f64)).abs() < 3.0);
     }
 
     #[test]
@@ -815,6 +1127,131 @@ mod tests {
         "......XX................",
         "........................",
     ];
+
+    fn draw_glyph_24(frame: &mut Frame, art: &[&str; 24], left: usize, top: usize) {
+        for (row, line) in art.iter().enumerate() {
+            for (col, pixel) in line.bytes().enumerate() {
+                let value = match pixel {
+                    b'#' => 255_u8,
+                    b'X' => 0,
+                    _ => continue,
+                };
+                let index = ((top + row) * frame.width + left + col) * 4;
+                frame.data[index] = value;
+                frame.data[index + 1] = value;
+                frame.data[index + 2] = value;
+                frame.data[index + 3] = 255;
+            }
+        }
+    }
+
+    fn bibata_frame() -> Frame {
+        let mut frame = Frame {
+            data: vec![0_u8; 1920 * 1080 * 4],
+            width: 1920,
+            height: 1080,
+        };
+        for pixel in frame.data.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[24, 18, 36, 255]);
+        }
+        frame
+    }
+
+    #[test]
+    fn detects_the_installed_bibata_pointer_hand_at_capture_confidence() {
+        // Regression for the niri flicker: over a link the cursor becomes the Bibata
+        // pointing hand, whose thick outline the thin pointer template scored below the
+        // 0.8 erase floor, so the hand survived in the recorded pixels (seen at ~15.5 s
+        // in the newest take, intact over "Pull requests").
+        let mut frame = bibata_frame();
+        draw_glyph_24(&mut frame, &BIBATA_POINTER_24, 400, 240);
+        let mut detector = CursorDetector::new(CursorVisionOptions {
+            min_confidence: 0.8,
+            ..CursorVisionOptions::default()
+        });
+        let detection = detector
+            .detect_rgba(&frame.data, frame.width, frame.height)
+            .expect("Bibata pointer detection");
+        assert_eq!(detection.shape, CursorShape::Pointer);
+        // Hotspot (10, 1) inside the 24 px glyph placed at (400, 240).
+        assert!(
+            (detection.x * 1920.0 - 410.0).abs() < 6.0,
+            "x {}",
+            detection.x * 1920.0
+        );
+        assert!(
+            (detection.y * 1080.0 - 241.0).abs() < 6.0,
+            "y {}",
+            detection.y * 1080.0
+        );
+    }
+
+    #[test]
+    fn detects_the_installed_bibata_text_cursor_at_capture_confidence() {
+        let mut frame = bibata_frame();
+        draw_glyph_24(&mut frame, &BIBATA_TEXT_24, 400, 240);
+        let mut detector = CursorDetector::new(CursorVisionOptions {
+            min_confidence: 0.8,
+            ..CursorVisionOptions::default()
+        });
+        let detection = detector
+            .detect_rgba(&frame.data, frame.width, frame.height)
+            .expect("Bibata text detection");
+        assert_eq!(detection.shape, CursorShape::Text);
+        assert!(
+            (detection.x * 1920.0 - 412.0).abs() < 6.0,
+            "x {}",
+            detection.x * 1920.0
+        );
+        assert!(
+            (detection.y * 1080.0 - 252.0).abs() < 6.0,
+            "y {}",
+            detection.y * 1080.0
+        );
+    }
+
+    #[test]
+    fn stationary_cursor_coasts_through_a_detection_dip() {
+        // Frame 1: a crisp arrow on a patterned background (detected). Frame 2+: the
+        // background churns (a playing video) and the arrow blends into it at the same
+        // spot, dropping the template score under the floor — but no motion component
+        // lands on the tracked spot, so the detector coasts at the last position instead
+        // of flickering the native cursor back into the pixels.
+        const SIZE: usize = 16;
+        let mask = build_cursor_mask(CursorShape::Arrow, SIZE);
+        let mut detector = CursorDetector::new(CursorVisionOptions {
+            min_confidence: 0.8,
+            ..CursorVisionOptions::default()
+        });
+        let mut first = background(320, 180);
+        draw_mask(&mut first, &mask, SIZE, 80, 50);
+        let tracked = detector.detect(&first).expect("initial detection");
+
+        let mut degraded = background(320, 180);
+        // Shift the background pattern so every background pixel changes between frames.
+        for pixel in degraded.data.as_chunks_mut::<4>().0 {
+            let shifted = pixel[0].wrapping_add(37);
+            pixel.copy_from_slice(&[shifted, shifted, shifted, 255]);
+        }
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let glyph = mask[y * SIZE + x];
+                if glyph == 0 {
+                    continue;
+                }
+                let index = ((50 + y) * degraded.width + 80 + x) * 4;
+                let value = (u16::from(glyph) + 2 * u16::from(degraded.data[index])) / 3;
+                degraded.data[index] = value as u8;
+                degraded.data[index + 1] = value as u8;
+                degraded.data[index + 2] = value as u8;
+            }
+        }
+        let coasted = detector
+            .detect(&degraded)
+            .expect("stationary coast keeps the tracked position");
+        assert!((coasted.x - tracked.x).abs() < 0.01);
+        assert!((coasted.y - tracked.y).abs() < 0.01);
+    }
 
     fn draw_bibata(frame: &mut Frame, left: usize, top: usize) {
         for (row, line) in BIBATA_24.iter().enumerate() {

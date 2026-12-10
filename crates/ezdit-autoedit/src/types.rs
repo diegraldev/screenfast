@@ -218,7 +218,7 @@ impl Default for CursorOverlaySample {
             opacity: 0.0,
             style: ezdit_model::CursorStyle::Precise,
             shape: CursorShape::Arrow,
-            size: 3.6,
+            size: 2.5,
             blur_active: false,
             blur_angle: 0.0,
             blur_strength: 0.0,

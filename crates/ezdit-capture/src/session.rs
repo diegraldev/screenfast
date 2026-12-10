@@ -1485,10 +1485,15 @@ fn resolve_audio_source_timestamp(chunk: &CapturedAudio, receipt: f64) -> f64 {
     receipt - block
 }
 
-/// Erases the burned-in native cursor around a detected tip by border interpolation.
+/// Erases the burned-in native cursor around a detected tip with a tight silhouette mask.
 ///
-/// The tip is the cursor hotspot; the box extends ~2 px of outline margin past a ~28 px
-/// sprite from there (right and down, where the arrow body lives).
+/// The tip is the cursor hotspot. Only pixels inside the (slightly dilated) arrow/pointer/
+/// text silhouette are replaced, inpainted from the clean pixels immediately around them;
+/// the rest of the bounding box — text, borders, buttons under the cursor — stays
+/// pixel-exact. The previous implementation border-interpolated the whole 32–72 px square,
+/// which left a blurry smudge square travelling with the cursor and smeared whatever UI
+/// happened to be under it (worst at clicks and inside zoomed areas, where the smudge is
+/// magnified). The silhouette covers roughly a third of that square.
 pub(crate) fn erase_native_cursor_rgba(
     rgba: &mut [u8],
     frame_width: u32,
@@ -1496,34 +1501,222 @@ pub(crate) fn erase_native_cursor_rgba(
     tip_x: f64,
     tip_y: f64,
 ) {
-    erase_native_cursor_rgba_sized(rgba, frame_width, frame_height, tip_x, tip_y, 32.0);
+    erase_native_cursor_masked(
+        rgba,
+        frame_width,
+        frame_height,
+        tip_x,
+        tip_y,
+        ezdit_core::CursorShape::Arrow,
+        0.04,
+        0.04,
+        32.0,
+    );
 }
 
-/// Like [`erase_native_cursor_rgba`] with an explicit patch-box side in pixels, sized to the
-/// detected glyph (cursor themes ship 24–48 px arrows; a fixed 32 px box leaves the tail of
-/// a large cursor behind).
-pub(crate) fn erase_native_cursor_rgba_sized(
+/// Erases the native cursor of `shape` at `sprite_px` full-resolution pixels, inpainting
+/// only the dilated silhouette from its immediate clean neighbours (layer-by-layer
+/// diffusion, so horizontal/vertical strokes crossing the glyph fade over the glyph width
+/// only instead of being smeared across a square).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn erase_native_cursor_masked(
     rgba: &mut [u8],
     frame_width: u32,
     frame_height: u32,
     tip_x: f64,
     tip_y: f64,
+    shape: ezdit_core::CursorShape,
+    hotspot_x: f64,
+    hotspot_y: f64,
     sprite_px: f64,
 ) {
-    const MARGIN: f64 = 2.0;
-    if !tip_x.is_finite() || !tip_y.is_finite() || !sprite_px.is_finite() {
+    erase_native_cursor_masked_temporal(
+        rgba,
+        None,
+        frame_width,
+        frame_height,
+        tip_x,
+        tip_y,
+        shape,
+        hotspot_x,
+        hotspot_y,
+        sprite_px,
+    );
+}
+
+/// Like [`erase_native_cursor_masked`], but when `previous` (the last forwarded, already
+/// erased frame) matches the current frame around the cursor, the exact clean pixels from
+/// it are restored under the silhouette — a stroke or glyph edge under the cursor comes
+/// back sharp instead of diffused. Any real scene change around the cursor (scroll, video)
+/// fails the ring check and falls back to diffusion, so stale pixels never ghost through.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn erase_native_cursor_masked_temporal(
+    rgba: &mut [u8],
+    previous: Option<&[u8]>,
+    frame_width: u32,
+    frame_height: u32,
+    tip_x: f64,
+    tip_y: f64,
+    shape: ezdit_core::CursorShape,
+    hotspot_x: f64,
+    hotspot_y: f64,
+    sprite_px: f64,
+) {
+    const DILATE: i64 = 2;
+    if !tip_x.is_finite()
+        || !tip_y.is_finite()
+        || !sprite_px.is_finite()
+        || !hotspot_x.is_finite()
+        || !hotspot_y.is_finite()
+    {
+        return;
+    }
+    let fw = frame_width as usize;
+    let fh = frame_height as usize;
+    if fw == 0 || fh == 0 || rgba.len() < fw * fh * 4 {
         return;
     }
     let sprite = sprite_px.clamp(8.0, 160.0);
-    mask_hud_rect_rgba(
-        rgba,
-        frame_width,
-        frame_height,
-        tip_x - MARGIN,
-        tip_y - MARGIN,
-        sprite + MARGIN * 2.0,
-        sprite + MARGIN * 2.0,
-    );
+    let size = sprite.round() as usize;
+    let origin_x = tip_x - hotspot_x * sprite;
+    let origin_y = tip_y - hotspot_y * sprite;
+    let bx0 = (origin_x.floor() as i64 - DILATE).clamp(0, fw as i64) as usize;
+    let by0 = (origin_y.floor() as i64 - DILATE).clamp(0, fh as i64) as usize;
+    let bx1 = (origin_x.ceil() as i64 + size as i64 + DILATE).clamp(0, fw as i64) as usize;
+    let by1 = (origin_y.ceil() as i64 + size as i64 + DILATE).clamp(0, fh as i64) as usize;
+    if bx0 >= bx1 || by0 >= by1 {
+        return;
+    }
+    let bw = bx1 - bx0;
+    let bh = by1 - by0;
+
+    // Dilated silhouette over the bounding box. Dilation covers anti-aliased fringes and
+    // the 1–2 px outline-thickness difference between cursor themes.
+    let glyph = ezdit_telemetry::build_cursor_mask(shape, size);
+    let mut mask = vec![false; bw * bh];
+    let ox = origin_x.round() as i64;
+    let oy = origin_y.round() as i64;
+    for sy in 0..size as i64 {
+        for sx in 0..size as i64 {
+            if glyph[sy as usize * size + sx as usize] == 0 {
+                continue;
+            }
+            for dy in -DILATE..=DILATE {
+                for dx in -DILATE..=DILATE {
+                    let px = ox + sx + dx;
+                    let py = oy + sy + dy;
+                    if px >= bx0 as i64 && px < bx1 as i64 && py >= by0 as i64 && py < by1 as i64 {
+                        mask[(py as usize - by0) * bw + (px as usize - bx0)] = true;
+                    }
+                }
+            }
+        }
+    }
+    if !mask.iter().any(|inside| *inside) {
+        return;
+    }
+
+    if let Some(previous) = previous.filter(|previous| previous.len() >= fw * fh * 4) {
+        let mut ring = 0_usize;
+        let mut mismatch = 0_usize;
+        for py in by0..by1 {
+            for px in bx0..bx1 {
+                if mask[(py - by0) * bw + (px - bx0)] {
+                    continue;
+                }
+                ring += 1;
+                let index = (py * fw + px) * 4;
+                let drift = (0..4)
+                    .map(|c| rgba[index + c].abs_diff(previous[index + c]))
+                    .max()
+                    .unwrap_or(0);
+                if drift > 8 {
+                    mismatch += 1;
+                }
+            }
+        }
+        if ring > 0 && mismatch * 50 <= ring {
+            for py in by0..by1 {
+                for px in bx0..bx1 {
+                    if mask[(py - by0) * bw + (px - bx0)] {
+                        let index = (py * fw + px) * 4;
+                        rgba[index..index + 4].copy_from_slice(&previous[index..index + 4]);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // Diffusion inpainting inside the bounding box: clean pixels are the seeds, masked
+    // pixels fill layer by layer from the average of their already-filled neighbours
+    // (snapshot per layer, so the fill does not streak in the scan direction).
+    let mut work = vec![0_u8; bw * bh * 4];
+    for py in by0..by1 {
+        let src = (py * fw + bx0) * 4;
+        let dst = ((py - by0) * bw) * 4;
+        work[dst..dst + bw * 4].copy_from_slice(&rgba[src..src + bw * 4]);
+    }
+    let mut filled = vec![false; bw * bh];
+    for (index, slot) in filled.iter_mut().enumerate() {
+        *slot = !mask[index];
+    }
+    let mut remaining = mask.iter().filter(|inside| **inside).count();
+    while remaining > 0 {
+        let mut updates: Vec<(usize, [u8; 4])> = Vec::new();
+        for py in 0..bh {
+            for px in 0..bw {
+                let index = py * bw + px;
+                if filled[index] {
+                    continue;
+                }
+                let mut acc = [0_u32; 4];
+                let mut neighbours = 0_u32;
+                for (nx, ny) in [
+                    (px.wrapping_sub(1), py),
+                    (px + 1, py),
+                    (px, py.wrapping_sub(1)),
+                    (px, py + 1),
+                ] {
+                    if nx >= bw || ny >= bh || !filled[ny * bw + nx] {
+                        continue;
+                    }
+                    neighbours += 1;
+                    for c in 0..4 {
+                        acc[c] += u32::from(work[(ny * bw + nx) * 4 + c]);
+                    }
+                }
+                if neighbours > 0 {
+                    updates.push((
+                        index,
+                        [
+                            acc[0].checked_div(neighbours).unwrap_or(0) as u8,
+                            acc[1].checked_div(neighbours).unwrap_or(0) as u8,
+                            acc[2].checked_div(neighbours).unwrap_or(0) as u8,
+                            acc[3].checked_div(neighbours).unwrap_or(0) as u8,
+                        ],
+                    ));
+                }
+            }
+        }
+        if updates.is_empty() {
+            break;
+        }
+        remaining -= updates.len();
+        for (index, pixel) in updates {
+            work[index * 4..index * 4 + 4].copy_from_slice(&pixel);
+            filled[index] = true;
+        }
+    }
+    for py in by0..by1 {
+        for px in bx0..bx1 {
+            if mask[(py - by0) * bw + (px - bx0)] {
+                let dst = (py * fw + px) * 4;
+                let src = ((py - by0) * bw + (px - bx0)) * 4;
+                rgba[dst..dst + 4].copy_from_slice(&work[src..src + 4]);
+            }
+        }
+    }
 }
 
 fn kind_slug(kind: AssetKind) -> &'static str {
@@ -2189,36 +2382,166 @@ mod tests {
         for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&[20, 120, 160, 255]);
         }
-        // A bright native arrow with a dark outline, tip at (100, 80), ~28 px body.
+        // A crisp horizontal stroke (a text underline / list border) crossing the cursor
+        // area, then a bright native arrow with a dark outline on top, tip at (100, 80).
         let (tx, ty) = (100_usize, 80_usize);
-        for py in ty..(ty + 28) {
-            for px in tx..(tx + 28) {
-                let idx = (py * w as usize + px) * 4;
-                let outline = px == tx || py == ty || px + py == tx + ty + 28;
-                rgba[idx..idx + 4].copy_from_slice(if outline {
-                    &[0, 0, 0, 255]
-                } else {
+        for px in (tx - 20)..(tx + 60) {
+            let idx = ((ty + 10) * w as usize + px) * 4;
+            rgba[idx..idx + 4].copy_from_slice(&[240, 30, 30, 255]);
+        }
+        let glyph = ezdit_telemetry::build_cursor_mask(ezdit_core::CursorShape::Arrow, 28);
+        let mut glyph_pixels = Vec::new();
+        for gy in 0..28_usize {
+            for gx in 0..28_usize {
+                let value = glyph[gy * 28 + gx];
+                if value == 0 {
+                    continue;
+                }
+                glyph_pixels.push((tx + gx, ty + gy));
+                let idx = ((ty + gy) * w as usize + tx + gx) * 4;
+                rgba[idx..idx + 4].copy_from_slice(if value > 128 {
                     &[250, 250, 250, 255]
+                } else {
+                    &[0, 0, 0, 255]
                 });
             }
         }
-        let outside_before = rgba.clone();
+        let before = rgba.clone();
         erase_native_cursor_rgba(&mut rgba, w, h, tx as f64, ty as f64);
-        // The whole cursor box now matches the clean background exactly (border
-        // interpolation from a uniform surround), with no bright or black residue.
-        for py in (ty - 1)..(ty + 31) {
-            for px in (tx - 1)..(tx + 31) {
-                let idx = (py * w as usize + px) * 4;
-                assert_eq!(
-                    &rgba[idx..idx + 4],
-                    &[20, 120, 160, 255],
-                    "pixel ({px}, {py}) still shows the native cursor"
+        // Every glyph pixel away from the stroke is back to the clean background, with
+        // no bright or black residue.
+        for (px, py) in &glyph_pixels {
+            let idx = (*py * w as usize + *px) * 4;
+            let got = &rgba[idx..idx + 4];
+            assert!(
+                got != [250, 250, 250, 255] && got != [0, 0, 0, 255],
+                "pixel ({px}, {py}) still shows the native cursor: {got:?}"
+            );
+            if *py < ty + 8 {
+                // Above the stroke the diffusion must land back on the exact
+                // background; below it, a whisper of the stroke colour inside the
+                // glyph is legitimate (the temporal path restores those exactly).
+                let near_bg = got
+                    .iter()
+                    .zip([20_u8, 120, 160, 255])
+                    .all(|(got, want)| got.abs_diff(want) <= 8);
+                assert!(
+                    near_bg,
+                    "pixel ({px}, {py}) is not clean background: {got:?}"
                 );
             }
         }
+        // The stroke survives pixel-exact wherever it lies outside the erasure
+        // silhouette (the 32 px arrow mask at the default hotspot, dilated by 2):
+        // the old whole-box smear rewrote this entire row segment.
+        let erase_mask = ezdit_telemetry::build_cursor_mask(ezdit_core::CursorShape::Arrow, 32);
+        let in_silhouette = |px: usize, py: usize| {
+            (0..32_usize).any(|my| {
+                (0..32_usize).any(|mx| {
+                    erase_mask[my * 32 + mx] > 0
+                        && (99 + mx).abs_diff(px) <= 2
+                        && (79 + my).abs_diff(py) <= 2
+                })
+            })
+        };
+        for px in (tx - 20)..(tx + 60) {
+            if in_silhouette(px, ty + 10) {
+                continue;
+            }
+            let idx = ((ty + 10) * w as usize + px) * 4;
+            assert_eq!(
+                &rgba[idx..idx + 4],
+                &[240, 30, 30, 255],
+                "stroke pixel {px} was smeared by the erase"
+            );
+        }
         // Pixels beyond the patch box are untouched.
         let far = ((ty + 40) * w as usize + tx) * 4;
-        assert_eq!(&rgba[far..far + 4], &outside_before[far..far + 4]);
+        assert_eq!(&rgba[far..far + 4], &before[far..far + 4]);
+    }
+
+    #[test]
+    fn masked_erase_temporal_restores_the_exact_clean_background() {
+        let (w, h) = (320_u32, 240_u32);
+        let mut clean = vec![0_u8; (w * h * 4) as usize];
+        for pixel in clean.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[20, 120, 160, 255]);
+        }
+        // A vertical stroke passing under where the cursor will sit.
+        for py in 70..140_usize {
+            let idx = (py * w as usize + 112) * 4;
+            clean[idx..idx + 4].copy_from_slice(&[240, 30, 30, 255]);
+        }
+        let mut rgba = clean.clone();
+        let glyph = ezdit_telemetry::build_cursor_mask(ezdit_core::CursorShape::Arrow, 28);
+        for gy in 0..28_usize {
+            for gx in 0..28_usize {
+                if glyph[gy * 28 + gx] == 0 {
+                    continue;
+                }
+                let idx = ((80 + gy) * w as usize + 100 + gx) * 4;
+                rgba[idx..idx + 4].copy_from_slice(&[250, 250, 250, 255]);
+            }
+        }
+        erase_native_cursor_masked_temporal(
+            &mut rgba,
+            Some(&clean),
+            w,
+            h,
+            100.0,
+            80.0,
+            ezdit_core::CursorShape::Arrow,
+            0.04,
+            0.04,
+            32.0,
+        );
+        // The red stroke under the silhouette is restored exactly from the previous
+        // erased frame (diffusion alone would have faded it inside the glyph).
+        for py in 84..104_usize {
+            let idx = (py * w as usize + 112) * 4;
+            assert_eq!(
+                &rgba[idx..idx + 4],
+                &[240, 30, 30, 255],
+                "stroke pixel at row {py} was not restored exactly"
+            );
+        }
+        // And a scene change around the cursor rejects the temporal copy: the stale
+        // stroke must not ghost through the diffused fill.
+        let mut changed = clean.clone();
+        for pixel in changed.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[10, 10, 200, 255]);
+        }
+        // Current frame is the changed scene (blue) with the arrow on top; the previous
+        // frame still shows the old scene, so the ring check must fail and diffusion
+        // from the blue surround must win over the stale red stroke.
+        let mut current = changed.clone();
+        for gy in 0..28_usize {
+            for gx in 0..28_usize {
+                if glyph[gy * 28 + gx] == 0 {
+                    continue;
+                }
+                let idx = ((80 + gy) * w as usize + 100 + gx) * 4;
+                current[idx..idx + 4].copy_from_slice(&[250, 250, 250, 255]);
+            }
+        }
+        erase_native_cursor_masked_temporal(
+            &mut current,
+            Some(&clean),
+            w,
+            h,
+            100.0,
+            80.0,
+            ezdit_core::CursorShape::Arrow,
+            0.04,
+            0.04,
+            32.0,
+        );
+        let idx = (90 * w as usize + 112) * 4;
+        assert_eq!(
+            &current[idx..idx + 4],
+            &[10, 10, 200, 255],
+            "stale temporal pixel ghosted through after a scene change"
+        );
     }
 
     #[test]

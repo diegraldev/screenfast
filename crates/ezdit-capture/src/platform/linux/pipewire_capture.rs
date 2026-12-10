@@ -219,6 +219,11 @@ struct Shared {
     /// Inline detector for same-frame native-cursor erase (embedded mode).
     cursor_detector: ezdit_telemetry::CursorDetector,
     erase_native_cursor: bool,
+    /// Last forwarded (already erased) frame, kept so the next frame's masked erase can
+    /// restore the exact clean pixels from it when the scene around the cursor is static.
+    prev_erased_rgba: Vec<u8>,
+    prev_erased_width: u32,
+    prev_erased_height: u32,
     take_epoch: u64,
     last_vision_at: f64,
     logged_first_cursor: bool,
@@ -352,6 +357,9 @@ fn run(
             },
         ),
         erase_native_cursor: options.erase_native_cursor,
+        prev_erased_rgba: Vec::new(),
+        prev_erased_width: 0,
+        prev_erased_height: 0,
         take_epoch: 0,
         last_vision_at: f64::NEG_INFINITY,
         logged_first_cursor: false,
@@ -448,6 +456,9 @@ fn run(
             state.logged_no_cursor_meta = false;
             state.cursor.begin_take();
             state.cursor_detector.reset();
+            state.prev_erased_rgba.clear();
+            state.prev_erased_width = 0;
+            state.prev_erased_height = 0;
             state.take_epoch += 1;
             if let Some(tx) = state.vision_tx.as_ref() {
                 let _ = tx.try_send(VisionMsg::Reset {
@@ -676,20 +687,38 @@ fn process_buffer(
                 screen_y: tip_y,
                 visible: true,
             });
-            // Size the patch to the matched glyph: template scale is relative to a 16 px
+            // Size the mask to the matched glyph: template scale is relative to a 16 px
             // sprite at the 960 px working width, so full-res glyph ≈ scale × 16 × factor.
+            // Erasure is silhouette-tight (not a square box) and restores the exact pixels
+            // from the previous erased frame when the scene around the cursor is static.
             let factor = (f64::from(width) / 960.0).ceil().max(1.0);
-            let sprite = (detection.scale * 16.0 * factor + 8.0).clamp(32.0, 72.0);
-            crate::session::erase_native_cursor_rgba_sized(
-                &mut rgba, width, height, tip_x, tip_y, sprite,
+            let sprite = (detection.scale * 16.0 * factor).clamp(16.0, 96.0);
+            let previous = (state.prev_erased_width == width
+                && state.prev_erased_height == height
+                && state.prev_erased_rgba.len() == rgba.len())
+            .then_some(state.prev_erased_rgba.as_slice());
+            crate::session::erase_native_cursor_masked_temporal(
+                &mut rgba,
+                previous,
+                width,
+                height,
+                tip_x,
+                tip_y,
+                detection.shape,
+                detection.hotspot_x,
+                detection.hotspot_y,
+                sprite,
             );
         }
     } else if state.erase_native_cursor
         && state.cursor.mode() == CursorMetadataMode::Embedded
         && let Some(tip) = state.cursor.latest_vision()
+        && tip.t >= vision_t - 0.1
     {
-        // Erase disabled fast path fell through, or SPA samples arrived after vision locked
-        // on: keep erasing at the last detection rather than leaving the OS arrow behind.
+        // Vision-thread detection from a just-received frame: erase there tight-masked
+        // rather than leaving the OS arrow behind. The recency guard stops this from
+        // erasing at a stale position forever once SPA samples take over (the previous
+        // behaviour smeared a square at the frozen spot on every following frame).
         crate::session::erase_native_cursor_rgba(
             &mut rgba,
             width,
@@ -697,6 +726,16 @@ fn process_buffer(
             tip.x * f64::from(width),
             tip.y * f64::from(height),
         );
+    }
+    if state.erase_native_cursor && state.cursor.mode() == CursorMetadataMode::Embedded {
+        if state.prev_erased_width != width || state.prev_erased_height != height {
+            state
+                .prev_erased_rgba
+                .resize((width as usize) * (height as usize) * 4, 0);
+            state.prev_erased_width = width;
+            state.prev_erased_height = height;
+        }
+        state.prev_erased_rgba.copy_from_slice(&rgba);
     }
     drop(state);
 

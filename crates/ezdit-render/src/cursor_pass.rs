@@ -187,7 +187,8 @@ impl CursorDrawInput {
         let multiplier = if cursor.size > 0.0 {
             cursor.size
         } else {
-            layer.map_or(3.6, |layer| layer.cursor_size * 3.6)
+            // Matches `cursor_appearance`'s default arrow multiplier in ezdit-autoedit.
+            layer.map_or(2.5, |layer| layer.cursor_size * 2.5)
         };
         let metrics = cursor_sprite_metrics(
             style,
@@ -205,10 +206,13 @@ impl CursorDrawInput {
         } else {
             0.0
         };
+        // Cap at 1.5% of the short side (16 px at 1080p, a 32 px tip-to-tail streak):
+        // the previous 3% cap let velocity-gated blur ghost up to 64 px behind the
+        // cursor on fast direction changes, reading as distortion around clicks.
         let blur_pixels = clamp(
             cursor.blur_length * short_side * blur_strength,
             0.0,
-            short_side * 0.03,
+            short_side * 0.015,
         );
         let angle = if cursor.blur_angle.is_finite() {
             cursor.blur_angle
@@ -486,6 +490,52 @@ mod tests {
             1080.0,
         );
         assert!((huge.size - 108.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cursor_motion_blur_is_capped() {
+        let scene = Scene {
+            width: 1920,
+            height: 1080,
+            time: 0.0,
+            background: ezdit_scene::SceneBackground::default(),
+            layers: Vec::new(),
+            layer_count: 0,
+            blackout: 0.0,
+            motion_blur: 0.0,
+            cursor_enabled: true,
+            camera: ezdit_scene::Camera::centered(1920.0, 1080.0),
+            spotlight: ezdit_scene::SceneSpotlight::default(),
+        };
+        let cursor = RenderCursor {
+            x: 0.5,
+            y: 0.5,
+            visible: true,
+            opacity: 1.0,
+            blur_active: true,
+            blur_angle: 0.7,
+            blur_strength: 1.0,
+            blur_length: 10.0,
+            ..RenderCursor::default()
+        };
+        let mut input = CursorDrawInput::default();
+        input.write(
+            &scene,
+            Viewport {
+                offset_x: 0.0,
+                offset_y: 0.0,
+                scale: 1.0,
+            },
+            &cursor,
+            1920,
+            1080,
+        );
+        let magnitude = input.blur_x.hypot(input.blur_y);
+        assert!(
+            magnitude <= 1080.0 * 0.015 + 1e-6,
+            "blur streak {magnitude} px exceeds the 1.5% cap"
+        );
+        assert!(magnitude > 0.0, "blur should still be visible");
     }
 
     #[test]
