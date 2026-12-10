@@ -19,7 +19,7 @@ pub const AUTOSAVE_DELAY: Duration = Duration::from_millis(600);
 type SaveFn = Box<dyn Fn(&Project) -> Result<(), StorageError> + Send + 'static>;
 
 enum Command {
-    Schedule(Box<Project>),
+    Schedule(Arc<Project>),
     Flush(Sender<Result<(), StorageError>>),
     Cancel,
     Stop,
@@ -73,13 +73,14 @@ impl Autosave {
     }
 
     /// Queues a snapshot, replacing any older pending one and restarting the debounce window.
-    pub fn schedule(&self, project: &Project) {
+    ///
+    /// Takes the store's `Arc<Project>` snapshot directly: cloning the Arc is
+    /// O(1), so a 60 Hz slider drag never deep-clones the whole project on
+    /// the UI thread just to hand it to the autosave worker. The worker
+    /// derefs the Arc when serialising.
+    pub fn schedule(&self, project: Arc<Project>) {
         self.pending.store(true, Ordering::SeqCst);
-        if self
-            .sender
-            .send(Command::Schedule(Box::new(project.clone())))
-            .is_err()
-        {
+        if self.sender.send(Command::Schedule(project)).is_err() {
             self.pending.store(false, Ordering::SeqCst);
             self.set_status(SaveStatus::Error(
                 "Autosave stopped; save this project manually.".to_owned(),
@@ -149,7 +150,7 @@ fn set_shared_status(status: &Mutex<SaveStatus>, next: SaveStatus) {
 }
 
 fn save_pending(
-    pending: &mut Option<Project>,
+    pending: &mut Option<Arc<Project>>,
     save: &SaveFn,
     status: &Mutex<SaveStatus>,
     pending_flag: &AtomicBool,
@@ -187,13 +188,13 @@ fn run_worker(
     pending_flag: &AtomicBool,
     receiver: &Receiver<Command>,
 ) {
-    let mut pending: Option<Project> = None;
+    let mut pending: Option<Arc<Project>> = None;
 
     loop {
         if pending.is_some() {
             loop {
                 match receiver.recv_timeout(delay) {
-                    Ok(Command::Schedule(project)) => pending = Some(*project),
+                    Ok(Command::Schedule(project)) => pending = Some(project),
                     Ok(Command::Flush(reply)) => {
                         let result = save_pending(&mut pending, &save, status, pending_flag);
                         let _ = reply.send(result);
@@ -217,7 +218,7 @@ fn run_worker(
 
         match receiver.recv() {
             Ok(Command::Schedule(project)) => {
-                pending = Some(*project);
+                pending = Some(project);
                 pending_flag.store(true, Ordering::SeqCst);
             }
             Ok(Command::Flush(reply)) => {
@@ -254,9 +255,9 @@ mod tests {
         )
         .expect("autosave");
 
-        _autosave.schedule(&project("one"));
-        _autosave.schedule(&project("two"));
-        _autosave.schedule(&project("three"));
+        _autosave.schedule(Arc::new(project("one")));
+        _autosave.schedule(Arc::new(project("two")));
+        _autosave.schedule(Arc::new(project("three")));
         thread::sleep(Duration::from_millis(160));
 
         let names = saved.lock().expect("saved").clone();
@@ -288,9 +289,9 @@ mod tests {
         )
         .expect("autosave");
 
-        _autosave.schedule(&project("first"));
+        _autosave.schedule(Arc::new(project("first")));
         thread::sleep(Duration::from_millis(25));
-        _autosave.schedule(&project("second"));
+        _autosave.schedule(Arc::new(project("second")));
         thread::sleep(Duration::from_millis(180));
 
         let names = saved.lock().expect("saved").clone();
@@ -312,7 +313,7 @@ mod tests {
         .expect("autosave");
 
         let started = Instant::now();
-        autosave.schedule(&project("now"));
+        autosave.schedule(Arc::new(project("now")));
         autosave.flush().expect("flush");
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(saved.load(Ordering::SeqCst), 1);
@@ -339,7 +340,7 @@ mod tests {
         )
         .expect("autosave");
 
-        autosave.schedule(&project("doomed"));
+        autosave.schedule(Arc::new(project("doomed")));
         assert!(autosave.flush().is_err());
         let SaveStatus::Error(message) = autosave.status() else {
             panic!("expected an error status");
@@ -360,13 +361,13 @@ mod tests {
         )
         .expect("autosave");
 
-        autosave.schedule(&project("discarded"));
+        autosave.schedule(Arc::new(project("discarded")));
         autosave.cancel();
         thread::sleep(Duration::from_millis(220));
         assert!(saved.lock().expect("saved").is_empty());
         assert!(!autosave.is_pending());
 
-        autosave.schedule(&project("kept"));
+        autosave.schedule(Arc::new(project("kept")));
         autosave.flush().expect("flush");
         assert_eq!(
             saved.lock().expect("saved").clone(),
@@ -387,7 +388,7 @@ mod tests {
                 Duration::from_secs(60),
             )
             .expect("autosave");
-            autosave.schedule(&project("unsaved"));
+            autosave.schedule(Arc::new(project("unsaved")));
         }
         assert_eq!(saved.load(Ordering::SeqCst), 0);
     }

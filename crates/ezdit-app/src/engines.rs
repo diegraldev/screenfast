@@ -431,6 +431,55 @@ pub fn ensure_bundled_backgrounds_registered(
     Ok(count)
 }
 
+/// Releases every registered media asset the given project does not use.
+///
+/// Called when a project is loaded/switched (and would serve a close): the
+/// new project's active asset ids — its persisted `assets`, every clip's
+/// `media_id`, and its background asset — are diffed against the engine's
+/// registry, and [`MediaEngine::remove_asset`] drops the rest so FFmpeg
+/// decoders, preview pumps and cached frames from the previous project do
+/// not leak into the new one. Bundled SFX (`sfx-click`/`sfx-typing`) and
+/// bundled backgrounds are always kept: they are shared by every project
+/// and re-registering them per switch would be wasteful.
+///
+/// Returns the removed asset ids, in registry (sorted) order.
+pub fn release_stale_project_assets(
+    engine: &MediaEngine,
+    project: &ezdit_model::Project,
+) -> Vec<AssetId> {
+    let mut keep: std::collections::HashSet<AssetId> = std::collections::HashSet::new();
+    if let Some(asset) = project.background.asset_id.as_ref() {
+        keep.insert(asset.clone());
+    }
+    if let Some(assets) = project.assets.as_deref() {
+        for asset in assets {
+            keep.insert(asset.id.clone());
+        }
+    }
+    for clip in project.clips() {
+        if let Some(media_id) = clip.media_id.as_ref() {
+            keep.insert(media_id.clone());
+        }
+    }
+    keep.insert(AssetId::from(SFX_CLICK_ASSET_ID));
+    keep.insert(AssetId::from(SFX_TYPING_ASSET_ID));
+    for preset in BUNDLED_BACKGROUND_IMAGES
+        .iter()
+        .chain(BUNDLED_BACKGROUND_VIDEOS)
+    {
+        keep.insert(AssetId::from(preset.asset_id));
+    }
+
+    let mut removed = Vec::new();
+    for asset in engine.registered_asset_ids() {
+        if !keep.contains(&asset) {
+            engine.remove_asset(&asset);
+            removed.push(asset);
+        }
+    }
+    removed
+}
+
 /// Materialises and registers one bundled background on demand (export
 /// fallback for projects saved anywhere); `true` when the id is bundled.
 fn ensure_one_bundled_background(engine: &MediaEngine, asset: &AssetId) -> bool {
@@ -922,5 +971,96 @@ mod tests {
         }
         assert!(bundled_background(&AssetId::from("bg-nope")).is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_switch_removes_stale_assets_but_keeps_bundled_and_active() {
+        use ezdit_core::{ProjectId, TrackId};
+        use ezdit_model::{Extra, ProjectAsset, Track, TrackKind};
+
+        let engine = MediaEngine::new(Default::default());
+        let metadata = || AssetMetadata::image(2, 2, "image/png");
+        for id in [
+            "stale-a",
+            "stale-b",
+            "project-asset",
+            "clip-asset",
+            SFX_CLICK_ASSET_ID,
+            SFX_TYPING_ASSET_ID,
+            "bg-img-aurora",
+            "bg-vid-aurora-drift",
+        ] {
+            engine
+                .register(AssetId::from(id), "/nonexistent/test-media", metadata())
+                .expect("register");
+        }
+
+        // The new project uses `project-asset` (persisted asset), `clip-asset`
+        // (a clip's media_id) and the bundled aurora still as its background.
+        let mut project = ezdit_model::Project::blank(ProjectId::from("p"), "Next");
+        project.background.asset_id = Some(AssetId::from("bg-img-aurora"));
+        project.assets = Some(vec![ProjectAsset {
+            id: AssetId::from("project-asset"),
+            name: "project-asset.png".to_owned(),
+            rel_path: None,
+            abs_path: None,
+            fingerprint: String::new(),
+            metadata: metadata(),
+            extra: Extra::new(),
+        }]);
+        project.tracks = vec![Track {
+            id: TrackId::from("track-1"),
+            kind: TrackKind::Video,
+            name: "V1".to_owned(),
+            muted: false,
+            locked: false,
+            clips: vec![sfx_clip("clip-0", "clip-asset", 0.0, 1.0, 0.0)],
+            extra: Extra::new(),
+        }];
+
+        let removed = release_stale_project_assets(&engine, &project);
+        assert_eq!(
+            removed,
+            vec![AssetId::from("stale-a"), AssetId::from("stale-b")],
+            "only the previous project's assets are released"
+        );
+        for kept in [
+            "project-asset",
+            "clip-asset",
+            SFX_CLICK_ASSET_ID,
+            SFX_TYPING_ASSET_ID,
+            "bg-img-aurora",
+            "bg-vid-aurora-drift",
+        ] {
+            assert!(
+                engine.asset_metadata(&AssetId::from(kept)).is_some(),
+                "{kept} must stay registered"
+            );
+        }
+        for gone in ["stale-a", "stale-b"] {
+            assert!(
+                engine.asset_metadata(&AssetId::from(gone)).is_none(),
+                "{gone} must be forgotten"
+            );
+        }
+
+        // Switching to an empty project releases its project assets too, but
+        // bundled SFX/backgrounds always survive.
+        let empty = ezdit_model::Project::blank(ProjectId::from("q"), "Empty");
+        let removed = release_stale_project_assets(&engine, &empty);
+        assert_eq!(
+            removed,
+            vec![AssetId::from("clip-asset"), AssetId::from("project-asset")]
+        );
+        assert!(
+            engine
+                .asset_metadata(&AssetId::from(SFX_CLICK_ASSET_ID))
+                .is_some()
+        );
+        assert!(
+            engine
+                .asset_metadata(&AssetId::from("bg-img-aurora"))
+                .is_some()
+        );
     }
 }

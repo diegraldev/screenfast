@@ -627,6 +627,12 @@ struct PreparedFrame {
 /// [`CombinedSource::prepare_scene`] asks the engine for the current frame without blocking. The
 /// engine returns the latest decoded RGBA frame (or `None` before the first one) and schedules
 /// decoding on its own pump, so the render thread never waits on FFmpeg.
+/// How long a paused preview keeps asking for a pending frame before it
+/// stops. Without this bound a frame that never lands (`Ok(None)` forever,
+/// e.g. a missing/damaged asset) kept `animating()` true: a 60 fps redraw
+/// plus ~4 FFmpeg seeks/sec for the whole session, burning CPU while paused.
+const PENDING_FRAME_DEADLINE: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 pub(crate) struct CombinedSource {
     engine: Option<Arc<MediaEngine>>,
@@ -635,6 +641,14 @@ pub(crate) struct CombinedSource {
     frames: HashMap<AssetId, PreparedFrame>,
     wanted: std::collections::HashSet<AssetId>,
     pending_frames: bool,
+    /// `(asset, source_time_ms)` pairs the current pending wait belongs to.
+    /// A seek/scrub changes the key and restarts the deadline.
+    pending_key: Option<Vec<(AssetId, i64)>>,
+    /// When the current pending wait started (see [`PENDING_FRAME_DEADLINE`]).
+    pending_since: Option<Instant>,
+    /// Last decode failure, phrased for the preview status line. Cleared by
+    /// the next successful frame so a transient error does not stick.
+    decode_error: Option<String>,
 }
 
 impl CombinedSource {
@@ -644,6 +658,9 @@ impl CombinedSource {
 
     pub(crate) fn clear_frames(&mut self) {
         self.frames.clear();
+        self.pending_since = None;
+        self.pending_key = None;
+        self.decode_error = None;
     }
 
     /// Rebuilds the procedural demo fixtures for a new project.
@@ -651,6 +668,9 @@ impl CombinedSource {
         self.demo = Some(DemoFrameSource::new(project));
         self.demo_ready = true;
         self.frames.clear();
+        self.pending_since = None;
+        self.pending_key = None;
+        self.decode_error = None;
     }
 
     /// Updates the demo fixtures when an existing project's clips change.
@@ -662,7 +682,20 @@ impl CombinedSource {
     }
 
     pub(crate) fn has_pending_frames(&self) -> bool {
-        self.pending_frames
+        if !self.pending_frames {
+            return false;
+        }
+        // Bounded wait: once the deadline for this (asset, time) request
+        // expires, stop reporting pending so `animating()` goes false and
+        // the paused preview stops redrawing/seeking at display rate. A
+        // seek changes `pending_key` in `prepare_scene` and rearms it.
+        self.pending_since
+            .is_none_or(|since| since.elapsed() < PENDING_FRAME_DEADLINE)
+    }
+
+    /// The last decode failure, already phrased for a status line.
+    pub(crate) fn decode_error(&self) -> Option<&str> {
+        self.decode_error.as_deref()
     }
 
     pub(crate) fn prepare_scene(&mut self, scene: &ezdit_scene::Scene) {
@@ -678,11 +711,38 @@ impl CombinedSource {
         }
         self.frames.retain(|asset, _| self.wanted.contains(asset));
 
+        // Restart the pending deadline whenever the requested frames change
+        // (seek, scrub, scene cut); a paused playhead keeps the same key, so
+        // its wait is bounded by PENDING_FRAME_DEADLINE.
+        let mut key: Vec<(AssetId, i64)> = Vec::new();
+        if let Some(asset) = scene.background.asset_id.as_ref() {
+            key.push((
+                asset.clone(),
+                (scene.background.source_time * 1000.0) as i64,
+            ));
+        }
+        for layer in scene.active_layers() {
+            key.push((layer.asset_id.clone(), (layer.source_time * 1000.0) as i64));
+        }
+        if self.pending_key.as_ref() != Some(&key) {
+            self.pending_key = Some(key);
+            self.pending_since = None;
+        }
+
         if let Some(asset) = scene.background.asset_id.as_ref() {
             self.prepare(asset, scene.background.source_time);
         }
         for layer in scene.active_layers() {
             self.prepare(&layer.asset_id, layer.source_time);
+        }
+
+        if self.pending_frames {
+            let since = self.pending_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= PENDING_FRAME_DEADLINE {
+                self.pending_frames = false;
+            }
+        } else {
+            self.pending_since = None;
         }
     }
 
@@ -701,6 +761,7 @@ impl CombinedSource {
                     self.pending_frames = true;
                 }
                 Ok(Some(lease)) => {
+                    self.decode_error = None;
                     if !lease.exact {
                         self.pending_frames = true;
                     }
@@ -735,7 +796,20 @@ impl CombinedSource {
                         self.frames.remove(asset);
                     }
                 }
-                Err(_) => {}
+                Err(error) => {
+                    // Never swallow a decode failure silently: it used to
+                    // leave a black frame with no explanation. Surface it
+                    // (the GPU compositor mirrors it into `preview.status`)
+                    // and do not mark pending — a missing/damaged asset will
+                    // not heal by redrawing at 60 fps.
+                    tracing::warn!(asset = %asset, %error, "preview frame decode failed");
+                    let message = format!(
+                        "Could not show {asset}: {error}. The clip may be missing or damaged."
+                    );
+                    if self.decode_error.as_deref() != Some(message.as_str()) {
+                        self.decode_error = Some(message);
+                    }
+                }
             }
             return;
         }

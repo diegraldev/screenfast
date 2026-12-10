@@ -37,6 +37,13 @@ use crate::preview::viewport::cap_for_playback;
 /// `El::effect` tag of the preview stage's canvas slot.
 pub const PREVIEW_MARK: u32 = 0xE2D1_0001;
 
+/// How long a paused preview keeps redrawing while a decoded frame is
+/// pending. past this the pending flag stops driving `animating()` (and the
+/// scene rebuild gate), so a frame that never lands cannot spin the paused
+/// editor at display rate forever. Mirrors the source-side deadline in
+/// `render.rs`; a seek clears `pending_since` via `render_scene`.
+const PENDING_FRAME_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// One frame's visual inputs, compared to skip redundant GPU passes.
 ///
 /// Keyed on the project revision, presentation time quantized to milliseconds, the actual
@@ -318,6 +325,10 @@ pub struct PreviewCompositor {
     size: (u32, u32),
     playing: bool,
     pending_frames: bool,
+    /// When the current pending wait started; bounds `animating()` while paused.
+    pending_since: Option<std::time::Instant>,
+    /// `(project ptr, time_ms)` the pending wait belongs to; a change rearms it.
+    pending_key: Option<(usize, i64)>,
     drew: bool,
     /// Whether the last `render_scene` actually ran the GPU passes (vs. blitting the cache).
     performed_render: bool,
@@ -353,6 +364,8 @@ impl PreviewCompositor {
             size: (0, 0),
             playing: false,
             pending_frames: false,
+            pending_since: None,
+            pending_key: None,
             drew: false,
             performed_render: false,
             render_scale: 1.0,
@@ -369,6 +382,9 @@ impl PreviewCompositor {
         self.scene = None;
         self.scene_size = (0, 0);
         self.source.clear_frames();
+        self.pending_frames = false;
+        self.pending_since = None;
+        self.pending_key = None;
         self.target = None;
         self.blit = None;
         self.bind_group = None;
@@ -515,6 +531,18 @@ impl PreviewCompositor {
             .build(project, time, &build_options);
         self.source.prepare_scene(scene);
         self.pending_frames = self.source.has_pending_frames();
+        if self.pending_frames {
+            let key = (Arc::as_ptr(project) as usize, quantize(time, 1000.0));
+            if self.pending_key != Some(key) {
+                self.pending_key = Some(key);
+                self.pending_since = Some(std::time::Instant::now());
+            } else if self.pending_since.is_none() {
+                self.pending_since = Some(std::time::Instant::now());
+            }
+        } else {
+            self.pending_since = None;
+            self.pending_key = None;
+        }
         self.performed_render = false;
 
         // Full visual-input signature: skip the GPU passes entirely when nothing that
@@ -639,6 +667,15 @@ impl PreviewCompositor {
         }
     }
 
+    /// Pending-frame wait still inside its deadline (see
+    /// [`PENDING_FRAME_DEADLINE`]); past it, pending no longer drives redraws.
+    fn pending_active(&self) -> bool {
+        self.pending_frames
+            && self
+                .pending_since
+                .is_none_or(|since| since.elapsed() < PENDING_FRAME_DEADLINE)
+    }
+
     /// Tracks compositor submit cost and steps the adaptive playback scale every 30 frames.
     fn update_render_scale(&mut self, ms: f64) {
         if !self.performed_render || !ms.is_finite() {
@@ -740,7 +777,7 @@ impl RuneCompositor<App> for PreviewCompositor {
                         ]
                     })
         });
-        if !quick_match || self.target.is_none() || self.pending_frames {
+        if !quick_match || self.target.is_none() || self.pending_active() {
             let started = std::time::Instant::now();
             if let Err(error) =
                 self.render_scene(f.device, &project, time, render_pixels, viewport, engine)
@@ -748,6 +785,8 @@ impl RuneCompositor<App> for PreviewCompositor {
                 f.rt.state.preview.status = Some(error);
                 self.signature = None;
                 self.pending_frames = false;
+                self.pending_since = None;
+                self.pending_key = None;
                 self.drew = false;
                 f.draw_ui();
                 return;
@@ -756,6 +795,11 @@ impl RuneCompositor<App> for PreviewCompositor {
         }
         if f.rt.state.preview.status.is_some() {
             f.rt.state.preview.status = None;
+        }
+        // Surface decode failures recorded by the frame source instead of
+        // leaving a silent black frame. Cleared on the next good frame.
+        if let Some(error) = self.source.decode_error() {
+            f.rt.state.preview.status = Some(error.to_owned());
         }
 
         // Build the blit pipeline for the frame's target and Rune's isolated-layer format.
@@ -801,7 +845,7 @@ impl RuneCompositor<App> for PreviewCompositor {
     }
 
     fn animating(&self) -> bool {
-        self.playing || self.pending_frames
+        self.playing || self.pending_active()
     }
 
     fn draws_own(&self) -> bool {

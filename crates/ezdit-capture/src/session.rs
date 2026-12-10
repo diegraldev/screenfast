@@ -26,7 +26,8 @@ use crate::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -326,8 +327,49 @@ struct VideoPipeline {
 }
 
 struct WorkerHandle {
-    tx: Sender<MediaMessage>,
+    tx: SyncSender<MediaMessage>,
     join: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Capacity of the bounded capture→encoder channel. At 60 fps this is about
+/// half a second of frames: enough to absorb encoder jitter, small enough
+/// that a lagging encoder drops frames (see [`try_send_video_frame`]) instead
+/// of buffering the whole take in RAM.
+const MEDIA_CHANNEL_CAPACITY: usize = 32;
+
+/// Minimum spacing between dropped-frame warnings.
+const DROP_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Offers one video frame to the encoder worker without ever blocking the
+/// capture callback. When the bounded channel is full the frame is dropped,
+/// counted in `dropped_frames`, and a warning is logged at most once per
+/// [`DROP_WARN_INTERVAL`]. Audio and control messages do not use this path:
+/// they block on `send`, so audio/stop are never dropped silently.
+///
+/// Returns `true` when the frame was queued.
+fn try_send_video_frame(
+    tx: &SyncSender<MediaMessage>,
+    frame: CapturedFrame,
+    dropped_frames: &AtomicU64,
+    last_drop_warn: &Mutex<std::time::Instant>,
+) -> bool {
+    match tx.try_send(MediaMessage::Video(frame)) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            let dropped = dropped_frames.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Ok(mut last) = last_drop_warn.lock()
+                && last.elapsed() >= DROP_WARN_INTERVAL
+            {
+                *last = std::time::Instant::now();
+                tracing::warn!(
+                    dropped_frames = dropped,
+                    "capture encoder is lagging; dropping video frames to bound memory"
+                );
+            }
+            false
+        }
+        Err(TrySendError::Disconnected(_)) => false,
+    }
 }
 
 /// One recording session.
@@ -794,7 +836,9 @@ impl RecordingSession {
                 (mapping.origin_x, mapping.origin_y)
             });
         let frame_rate = self.frame_rate();
-        let (tx, rx) = channel::<MediaMessage>();
+        let (tx, rx) = sync_channel::<MediaMessage>(MEDIA_CHANNEL_CAPACITY);
+        let dropped_video_frames = Arc::new(AtomicU64::new(0));
+        let last_drop_warn = Arc::new(Mutex::new(std::time::Instant::now() - DROP_WARN_INTERVAL));
         let join = std::thread::Builder::new()
             .name("ezdit-capture-writer".to_owned())
             .spawn(move || {
@@ -846,6 +890,8 @@ impl RecordingSession {
         self.telemetry = Some(telemetry);
 
         let timeline = self.timeline.clone();
+        let sink_dropped = Arc::clone(&dropped_video_frames);
+        let sink_last_warn = Arc::clone(&last_drop_warn);
         let sink: FrameSink = Box::new(move |frame| {
             let Some(timeline) = timeline.as_ref() else {
                 return;
@@ -861,7 +907,9 @@ impl RecordingSession {
             }
             let mut frame = frame;
             frame.timestamp = timeline.adjust(frame.timestamp);
-            let _ = tx.send(MediaMessage::Video(frame));
+            // Non-blocking: a lagging encoder drops this frame (counted)
+            // rather than stalling capture or buffering without bound.
+            try_send_video_frame(&tx, frame, &sink_dropped, &sink_last_warn);
         });
 
         let request = self.capture_request();
@@ -931,6 +979,8 @@ impl RecordingSession {
                 return;
             }
             chunk.timestamp = timeline.adjust(source);
+            // Blocking send (unlike video frames): audio must never be
+            // dropped silently, so backpressure propagates to the source.
             let _ = tx.send(MediaMessage::Audio { kind, chunk });
         })
     }
@@ -1916,6 +1966,65 @@ mod tests {
     use crate::state::ManualClock;
     use crate::{CaptureSurfaceInfo, TelemetryTrack};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn captured_frame(timestamp: f64) -> CapturedFrame {
+        CapturedFrame {
+            timestamp,
+            kind: AssetKind::Screen,
+            width: 2,
+            height: 2,
+            rgba: vec![0; 16],
+        }
+    }
+
+    #[test]
+    fn bounded_channel_drops_video_frames_under_backpressure() {
+        // A channel that nobody drains: the first CAPACITY frames queue and
+        // every further frame must be dropped and counted, never buffered.
+        let (tx, rx) = sync_channel::<MediaMessage>(MEDIA_CHANNEL_CAPACITY);
+        let dropped = AtomicU64::new(0);
+        let last_warn = Mutex::new(std::time::Instant::now() - DROP_WARN_INTERVAL);
+
+        let capacity = MEDIA_CHANNEL_CAPACITY;
+        for index in 0..capacity {
+            assert!(try_send_video_frame(
+                &tx,
+                captured_frame(index as f64),
+                &dropped,
+                &last_warn
+            ));
+        }
+        for index in 0..7 {
+            assert!(!try_send_video_frame(
+                &tx,
+                captured_frame((capacity + index) as f64),
+                &dropped,
+                &last_warn
+            ));
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), 7);
+
+        // Draining one slot lets the next frame in without dropping.
+        let drained = rx.recv().expect("queued frame");
+        assert!(matches!(drained, MediaMessage::Video(_)));
+        assert!(try_send_video_frame(
+            &tx,
+            captured_frame(99.0),
+            &dropped,
+            &last_warn
+        ));
+        assert_eq!(dropped.load(Ordering::Relaxed), 7);
+
+        // A disconnected worker reports failure without counting a drop.
+        drop(rx);
+        assert!(!try_send_video_frame(
+            &tx,
+            captured_frame(100.0),
+            &dropped,
+            &last_warn
+        ));
+        assert_eq!(dropped.load(Ordering::Relaxed), 7);
+    }
 
     struct FakeBackend {
         started: Arc<AtomicBool>,
@@ -2967,6 +3076,10 @@ mod tests {
             env.clock.advance(0.1);
             let now = env.clock.now();
             push_all(now);
+            // Pace the synthetic bursts like real-time capture: pushing all
+            // rounds instantly would outrun the encoder worker and the
+            // bounded channel would (correctly) drop video frames.
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         env.clock.advance(0.1);
         session.tick().expect("tick");

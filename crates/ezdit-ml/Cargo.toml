@@ -14,11 +14,15 @@ workspace = true
 
 [features]
 default = []
+# Whisper.cpp captions are opt-in: the default caption path is the external
+# Hex app, so default builds skip the whisper.cpp C++ compilation entirely.
+# Enable with `--features whisper` (GPU backends imply it).
+whisper = ["dep:whisper-rs"]
 # GPU backends. Each forwards to whisper.cpp; the CPU path stays the default so
 # CI and low-end machines build without a GPU toolchain.
-gpu-metal = ["whisper-rs/metal"]
-gpu-vulkan = ["whisper-rs/vulkan"]
-gpu-cuda = ["whisper-rs/cuda"]
+gpu-metal = ["whisper", "whisper-rs/metal"]
+gpu-vulkan = ["whisper", "whisper-rs/vulkan"]
+gpu-cuda = ["whisper", "whisper-rs/cuda"]
 
 [dependencies]
 ezdit-core.workspace = true
@@ -31,7 +35,7 @@ sha2 = "0.10.9"
 thiserror.workspace = true
 tracing.workspace = true
 ureq = "3.5.0"
-whisper-rs = "0.16.0"
+whisper-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"

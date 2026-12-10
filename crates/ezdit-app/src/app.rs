@@ -987,6 +987,17 @@ impl App {
         self.preview
             .set_media_engine(Arc::clone(&self.media_engine));
         self.refresh_captions_summary();
+        // Release the previous project's assets (decoders, pumps, cached
+        // frames) before registering this project's, so nothing leaks
+        // across a project switch. Bundled SFX/backgrounds are kept.
+        let removed =
+            engines::release_stale_project_assets(&self.media_engine, self.store.project());
+        if !removed.is_empty() {
+            tracing::info!(
+                removed = removed.len(),
+                "released stale media assets on project switch"
+            );
+        }
         self.register_project_assets();
         self.toast_info("Opened project", name);
     }
@@ -2846,7 +2857,7 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         if app.save_enabled
             && let Some(autosave) = &app.autosave
         {
-            autosave.schedule(&arc);
+            autosave.schedule(Arc::clone(&arc));
         }
         if let Some(engine) = &app.audio_engine {
             engine.set_project(arc);

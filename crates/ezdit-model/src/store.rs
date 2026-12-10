@@ -71,6 +71,11 @@ impl Store {
         let previous = Arc::clone(&self.project);
         let project = Arc::make_mut(&mut self.project);
         if !command(project) {
+            // No-op edit: restore the previous Arc so `Arc::ptr_eq` observers
+            // (autosave scheduling, audio refit) see no change and no
+            // spurious work is triggered. `make_mut` may have cloned the
+            // project only to find nothing changed.
+            self.project = previous;
             return false;
         }
         if self.history.in_transaction() {
@@ -221,6 +226,28 @@ mod tests {
     fn unchanged_command_is_not_recorded() {
         let mut store = store();
         assert!(!store.execute("Noop", rename("Untitled")));
+        assert_eq!(store.history_len(), 0);
+    }
+
+    #[test]
+    fn noop_restores_the_previous_arc() {
+        // Holding an external snapshot forces `Arc::make_mut` to clone on the
+        // next edit; a no-op must still restore the original Arc so
+        // `ptr_eq` observers (autosave, audio) see no change.
+        let mut store = store();
+        let snapshot = store.project_arc();
+        assert!(!store.execute("Noop", rename("Untitled")));
+        assert!(Arc::ptr_eq(&snapshot, &store.project_arc()));
+        // And a mutating command that reports no change after touching the
+        // document restores the snapshot too.
+        assert!(!store.execute(
+            "TouchNoop",
+            Box::new(|project| {
+                project.name = "Untitled".to_owned();
+                false
+            })
+        ));
+        assert!(Arc::ptr_eq(&snapshot, &store.project_arc()));
         assert_eq!(store.history_len(), 0);
     }
 

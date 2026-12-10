@@ -444,6 +444,18 @@ impl MediaEngine {
         self.entry(asset).ok().map(|entry| entry.path.clone())
     }
 
+    /// Ids of every currently registered asset, sorted for determinism.
+    ///
+    /// Project switching diffs this list against the new project's active
+    /// assets so stale decoders and pump threads can be released with
+    /// [`MediaEngine::remove_asset`] instead of leaking across projects.
+    #[must_use]
+    pub fn registered_asset_ids(&self) -> Vec<AssetId> {
+        let mut ids: Vec<AssetId> = self.assets.read().keys().cloned().collect();
+        ids.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        ids
+    }
+
     /// Forgets an asset and drops its decoders and cached frames.
     pub fn remove_asset(&self, asset: &AssetId) {
         self.assets.write().remove(asset);
@@ -982,23 +994,35 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
             t += 0.05;
         }
-        thread::sleep(Duration::from_millis(200));
-        let paused = engine
-            .preview_frame(&id, 0.9)
-            .expect("paused frame")
-            .expect("a frame is decoded by the pause point");
+        // Synchronise deterministically instead of sleeping a fixed slice:
+        // under parallel test load the pump thread may be starved well past
+        // 200 ms, so poll with a generous deadline until a frame covering
+        // the pause point actually lands.
+        let paused_deadline = Instant::now() + Duration::from_secs(30);
+        let paused = loop {
+            match engine.preview_frame(&id, 0.9) {
+                Ok(Some(lease)) if lease.timestamp > 0.7 => break lease,
+                _ => {
+                    assert!(
+                        Instant::now() < paused_deadline,
+                        "no frame decoded at the pause point within 30s"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
         assert!(paused.timestamp > 0.7, "paused at {}", paused.timestamp);
 
         // Seek back and keep rendering at the new playhead (paused): the exact frame there
         // must arrive promptly instead of the layer staying on the paused frame.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let landed = loop {
             match engine.preview_frame(&id, 0.15) {
                 Ok(Some(lease)) if lease.exact && lease.timestamp < 0.3 => break lease,
                 _ => {
                     assert!(
                         Instant::now() < deadline,
-                        "no frame at the seek-back position within 5s (still frozen)"
+                        "no frame at the seek-back position within 30s (still frozen)"
                     );
                     thread::sleep(Duration::from_millis(10));
                 }

@@ -126,6 +126,7 @@ winit = { git = "https://github.com/anomalyco/rune", rev = "c48ab3926e9bd93f8ed1
 # of the link time — important for the three-OS release matrix.
 [profile.release]
 lto = "thin"
+strip = "symbols"
 
 [workspace.lints.rust]
 missing_docs = "warn"

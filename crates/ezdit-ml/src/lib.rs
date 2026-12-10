@@ -16,6 +16,7 @@ pub mod matte_cache;
 pub mod models;
 pub mod transcript;
 pub mod vad;
+#[cfg(feature = "whisper")]
 pub mod whisper;
 
 use ezdit_model::CaptionWord;
@@ -53,6 +54,7 @@ pub use transcript::{
     normalize_word_chunks, words_to_text,
 };
 pub use vad::{detect_idle, detect_speech, vad_segments};
+#[cfg(feature = "whisper")]
 pub use whisper::Transcriber;
 
 /// A person-confidence mask. Low resolution by design.
