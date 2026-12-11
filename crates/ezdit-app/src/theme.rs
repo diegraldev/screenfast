@@ -106,6 +106,8 @@ pub struct Palette {
     pub lane_blur: Color,
     /// Keystroke lane fill.
     pub lane_keys: Color,
+    /// SFX lane fill.
+    pub lane_sfx: Color,
 
     /// Screen / video clip accent.
     pub accent_screen: Color,
@@ -121,6 +123,17 @@ pub struct Palette {
     pub accent_blur: Color,
     /// Keystroke accent.
     pub accent_keys: Color,
+    /// SFX accent.
+    pub accent_sfx: Color,
+
+    /// Dark clip beds for video tracks, in track order (Video 1..4, then cycling).
+    pub video_lanes: [Color; 4],
+    /// Vivid accents for video tracks, in track order (Video 1..4, then cycling).
+    pub video_accents: [Color; 4],
+    /// Dark clip beds for audio tracks, in track order (Audio 1..4, then cycling).
+    pub audio_lanes: [Color; 4],
+    /// Vivid accents for audio tracks, in track order (Audio 1..4, then cycling).
+    pub audio_accents: [Color; 4],
 }
 
 fn css(value: &str) -> Color {
@@ -172,27 +185,235 @@ pub static PALETTE: LazyLock<Palette> = LazyLock::new(|| Palette {
     info: css("#93a9b8"),
 
     // Timeline pills: a deep saturated bed with a vivid edge, so each element type reads at a
-    // glance on the dark canvas without turning the lane into a muddy grey.
-    lane_screen: css("#1c2a5e"),
-    lane_webcam: css("#0d3f38"),
-    lane_audio: css("#35215c"),
-    lane_caption: css("#0c4257"),
-    lane_zoom: css("#573208"),
-    lane_blur: css("#4d1238"),
-    lane_keys: css("#4a3a08"),
+    // glance on the dark canvas without turning the lane into a muddy grey. Every track index
+    // and lane role owns a distinct hue (adjacent tracks never share one), and every bed stays
+    // dark enough that the bone ink text keeps a >= 4.5:1 contrast ratio on it.
+    lane_screen: css("#172b63"),
+    lane_webcam: css("#073b2f"),
+    lane_audio: css("#3a1a63"),
+    lane_caption: css("#0b364e"),
+    lane_zoom: css("#574006"),
+    lane_blur: css("#57091d"),
+    lane_keys: css("#0a4a2a"),
+    lane_sfx: css("#5c0e44"),
 
-    accent_screen: css("#6f9dff"),
-    accent_webcam: css("#34e2b0"),
-    accent_audio: css("#b184ff"),
-    accent_caption: css("#46d6f5"),
-    accent_zoom: css("#ffb347"),
-    accent_blur: css("#ff5fa8"),
-    accent_keys: css("#ffd84d"),
+    accent_screen: css("#5b9dff"),
+    accent_webcam: css("#2fe0a5"),
+    accent_audio: css("#c77dff"),
+    accent_caption: css("#7dd3fc"),
+    accent_zoom: css("#ffcf3f"),
+    accent_blur: css("#ff3355"),
+    accent_keys: css("#63f2b3"),
+    accent_sfx: css("#ff4fd8"),
+
+    // Video tracks cycle cobalt blue -> emerald -> cyan -> indigo.
+    video_lanes: [
+        css("#172b63"),
+        css("#073b2f"),
+        css("#06374a"),
+        css("#2a2160"),
+    ],
+    video_accents: [
+        css("#5b9dff"),
+        css("#2fe0a5"),
+        css("#38d9f5"),
+        css("#9a8cff"),
+    ],
+    // Audio tracks cycle violet -> amber -> coral rose -> lime.
+    audio_lanes: [
+        css("#3a1a63"),
+        css("#5e2a05"),
+        css("#5e1224"),
+        css("#2e4a07"),
+    ],
+    audio_accents: [
+        css("#c77dff"),
+        css("#ff9e45"),
+        css("#ff6b7a"),
+        css("#a3e635"),
+    ],
 });
 
 /// Returns the palette.
 pub fn palette() -> &'static Palette {
     &PALETTE
+}
+
+/// The `(bed, accent)` colour pair for the `index`-th video track (0-based, cycling).
+#[must_use]
+pub fn video_track_color(index: usize) -> (Color, Color) {
+    let p = palette();
+    let slot = index % p.video_lanes.len();
+    (p.video_lanes[slot], p.video_accents[slot])
+}
+
+/// The `(bed, accent)` colour pair for the `index`-th audio track (0-based, cycling).
+#[must_use]
+pub fn audio_track_color(index: usize) -> (Color, Color) {
+    let p = palette();
+    let slot = index % p.audio_lanes.len();
+    (p.audio_lanes[slot], p.audio_accents[slot])
+}
+
+/// The `(bed, accent)` colour pair for the unified SFX lane.
+#[must_use]
+pub fn sfx_color() -> (Color, Color) {
+    let p = palette();
+    (p.lane_sfx, p.accent_sfx)
+}
+
+/// The `(bed, accent)` colour pair for zoom blocks.
+#[must_use]
+pub fn zoom_color() -> (Color, Color) {
+    let p = palette();
+    (p.lane_zoom, p.accent_zoom)
+}
+
+/// The `(bed, accent)` colour pair for blur blocks.
+#[must_use]
+pub fn blur_color() -> (Color, Color) {
+    let p = palette();
+    (p.lane_blur, p.accent_blur)
+}
+
+/// The `(bed, accent)` colour pair for caption blocks.
+#[must_use]
+pub fn caption_color() -> (Color, Color) {
+    let p = palette();
+    (p.lane_caption, p.accent_caption)
+}
+
+/// The `(bed, accent)` colour pair for keystroke blocks.
+#[must_use]
+pub fn keys_color() -> (Color, Color) {
+    let p = palette();
+    (p.lane_keys, p.accent_keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn distance(a: Color, b: Color) -> f32 {
+        let dr = a.r - b.r;
+        let dg = a.g - b.g;
+        let db = a.b - b.b;
+        (dr * dr + dg * dg + db * db).sqrt()
+    }
+
+    fn luminance(c: Color) -> f32 {
+        // `Color` channels are linear-light, so luminance is a plain weighted sum.
+        0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+    }
+
+    fn contrast(a: Color, b: Color) -> f32 {
+        let (hi, lo) = (
+            luminance(a).max(luminance(b)),
+            luminance(a).min(luminance(b)),
+        );
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// Every channel's accent, in first-cycle order: 4 video, 4 audio, then the special lanes.
+    fn all_accents() -> Vec<(&'static str, Color)> {
+        let p = palette();
+        let mut out: Vec<(&'static str, Color)> = vec![
+            ("Video 1", p.video_accents[0]),
+            ("Video 2", p.video_accents[1]),
+            ("Video 3", p.video_accents[2]),
+            ("Video 4", p.video_accents[3]),
+            ("Audio 1", p.audio_accents[0]),
+            ("Audio 2", p.audio_accents[1]),
+            ("Audio 3", p.audio_accents[2]),
+            ("Audio 4", p.audio_accents[3]),
+            ("SFX", p.accent_sfx),
+            ("Zoom", p.accent_zoom),
+            ("Blur", p.accent_blur),
+            ("Captions", p.accent_caption),
+            ("Keys", p.accent_keys),
+        ];
+        out.dedup_by(|a, b| a.1 == b.1);
+        out
+    }
+
+    #[test]
+    fn adjacent_tracks_always_differ() {
+        for index in 0..8 {
+            let (_, a) = video_track_color(index);
+            let (_, b) = video_track_color(index + 1);
+            assert_ne!(a, b, "video tracks {index} and {} differ", index + 1);
+            assert!(
+                distance(a, b) > 0.15,
+                "adjacent video accents {index} {} are visibly distinct (distance {})",
+                index + 1,
+                distance(a, b)
+            );
+            let (_, a) = audio_track_color(index);
+            let (_, b) = audio_track_color(index + 1);
+            assert_ne!(a, b, "audio tracks {index} and {} differ", index + 1);
+            assert!(
+                distance(a, b) > 0.15,
+                "adjacent audio accents {index} {} are visibly distinct (distance {})",
+                index + 1,
+                distance(a, b)
+            );
+        }
+        // The first cycle is the documented palette, in order.
+        let p = palette();
+        assert_eq!(video_track_color(0), (p.lane_screen, p.accent_screen));
+        assert_eq!(video_track_color(1), (p.lane_webcam, p.accent_webcam));
+        assert_eq!(audio_track_color(0), (p.lane_audio, p.accent_audio));
+        assert_eq!(sfx_color(), (p.lane_sfx, p.accent_sfx));
+        assert_eq!(zoom_color(), (p.lane_zoom, p.accent_zoom));
+        assert_eq!(blur_color(), (p.lane_blur, p.accent_blur));
+        assert_eq!(caption_color(), (p.lane_caption, p.accent_caption));
+        assert_eq!(keys_color(), (p.lane_keys, p.accent_keys));
+    }
+
+    #[test]
+    fn every_channel_has_its_own_accent() {
+        let accents = all_accents();
+        assert_eq!(
+            accents.len(),
+            13,
+            "13 distinct channel accents: {accents:?}"
+        );
+        for pair in accents.windows(2) {
+            assert_ne!(
+                pair[0].1, pair[1].1,
+                "{} and {} accents differ",
+                pair[0].0, pair[1].0
+            );
+        }
+        for (index, (name, accent)) in accents.iter().enumerate() {
+            for (other_name, other) in &accents[index + 1..] {
+                assert_ne!(accent, other, "{name} accent differs from {other_name}");
+            }
+        }
+    }
+
+    #[test]
+    fn ink_text_stays_legible_on_every_bed() {
+        let p = palette();
+        let mut beds: Vec<(&str, Color)> = vec![
+            ("SFX", p.lane_sfx),
+            ("Zoom", p.lane_zoom),
+            ("Blur", p.lane_blur),
+            ("Captions", p.lane_caption),
+            ("Keys", p.lane_keys),
+        ];
+        for index in 0..4 {
+            beds.push(("video", p.video_lanes[index]));
+            beds.push(("audio", p.audio_lanes[index]));
+        }
+        for (name, bed) in beds {
+            let ratio = contrast(p.ink, bed);
+            assert!(
+                ratio >= 4.5,
+                "{name} bed keeps ink text at >= 4.5:1 contrast (got {ratio:.2})"
+            );
+        }
+    }
 }
 
 /// Fixed shell geometry in points, matching the PWA.

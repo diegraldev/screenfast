@@ -77,4 +77,5 @@ icons! {
     Layers => "layers",
     Pointer => "mouse-pointer-2",
     PanelBottom => "panel-bottom",
+    Youtube => "youtube",
 }

@@ -28,6 +28,11 @@ pub trait MediaHost: 'static {
     /// Closes the relink dialog.
     fn close_relink(&mut self);
 
+    /// Opens the YouTube import dialog.
+    ///
+    /// Default is a no-op for scratch hosts; the app overrides it to mount the dialog.
+    fn open_youtube_import(&mut self) {}
+
     /// Places the selected asset on the timeline (the shell's one-undo insert).
     ///
     /// Default is a no-op for scratch hosts; the app overrides it.
@@ -120,12 +125,24 @@ pub fn view<S: MediaHost>(host: &S) -> El {
                 .color(p.muted),
         );
     }
-    header = header.child(el().grow(1.0)).child(ui::icon_button(
-        &icons::Upload,
-        "Import media",
-        Size::Sm,
-        |s: &mut S| s.media_mut().request_import(),
-    ));
+    header = header
+        .child(el().grow(1.0))
+        .child(
+            ui::button_with_icon(
+                &icons::Youtube,
+                "YouTube",
+                Variant::Ghost,
+                Size::Sm,
+                |s: &mut S| s.open_youtube_import(),
+            )
+            .key("media/youtube"),
+        )
+        .child(ui::icon_button(
+            &icons::Upload,
+            "Import media",
+            Size::Sm,
+            |s: &mut S| s.media_mut().request_import(),
+        ));
 
     let mut body = col().w_full().min_h(0.0).grow(1.0);
     if !media.assets.is_empty() {

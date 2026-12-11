@@ -3,7 +3,16 @@
 use std::collections::{HashMap, HashSet};
 
 /// Flags that never take a value; `--json` is also extracted globally.
-pub(crate) const BOOL_FLAGS: &[&str] = &["json", "yes", "no-place", "captions-srt", "help"];
+pub(crate) const BOOL_FLAGS: &[&str] = &[
+    "json",
+    "yes",
+    "no-place",
+    "captions-srt",
+    "help",
+    "audio",
+    "video",
+    "place",
+];
 
 /// CLI errors with deterministic process exit codes.
 #[derive(Debug, Clone, PartialEq, Eq)]

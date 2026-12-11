@@ -16,17 +16,18 @@ use super::{Ctx, Globals, Outcome, asset_json, error};
 pub(crate) fn run(globals: &Globals, tail: &[String]) -> Result<Outcome, CliError> {
     let Some(command) = tail.first() else {
         return Err(usage(
-            "`media` needs a subcommand: import, list, remove, probe",
+            "`media` needs a subcommand: import, youtube, list, remove, probe",
         ));
     };
     let args = Args::parse(&tail[1..])?;
     match command.as_str() {
         "import" => import(globals, &args),
+        "youtube" => youtube(globals, &args),
         "list" => list(globals, &args),
         "remove" => remove(globals, &args),
         "probe" => probe(&args),
         other => Err(usage(format!(
-            "unknown media subcommand `{other}`; expected import, list, remove, probe"
+            "unknown media subcommand `{other}`; expected import, youtube, list, remove, probe"
         ))),
     }
 }
@@ -128,12 +129,30 @@ fn import(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
     }
     let at_flag = parse::opt_f64(args, "at")?;
     let mut ctx = Ctx::load(globals)?;
-    if let Some(track_id) = args.get("track") {
+    import_loaded(
+        &mut ctx,
+        &source,
+        !args.has("no-place"),
+        args.get("track"),
+        at_flag,
+    )
+}
+
+/// Probes, registers and (optionally) places one file in an already-loaded project.
+/// Shared by `media import` and `media youtube` so both land identically.
+fn import_loaded(
+    ctx: &mut Ctx,
+    source: &Path,
+    place: bool,
+    track: Option<&str>,
+    at_flag: Option<f64>,
+) -> Result<Outcome, CliError> {
+    if let Some(track_id) = track {
         super::require_track(&ctx.project, track_id)?;
     }
 
     // Probe first (FFmpeg), fall back to extension metadata with a warning.
-    let (metadata, probe_warning) = match probe_path(&source) {
+    let (metadata, probe_warning) = match probe_path(source) {
         Ok((value, _, _)) => {
             let probed = serde_json::from_value::<ezdit_model::AssetMetadata>(json!({
                 "kind": value["kind"],
@@ -152,11 +171,11 @@ fn import(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
                 "fileSize": value["fileSize"],
                 "mimeType": value["mimeType"],
             }))
-            .unwrap_or_else(|_| fallback_metadata(&source));
+            .unwrap_or_else(|_| fallback_metadata(source));
             (probed, None)
         }
         Err(probe_error) => (
-            fallback_metadata(&source),
+            fallback_metadata(source),
             Some(probe_error.message().to_owned()),
         ),
     };
@@ -164,7 +183,7 @@ fn import(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
     let asset_id = AssetId::from(ezdit_model::fresh_id());
     let mut registry = FileRegistry::from_project(ctx.paths(), &ctx.project);
     let mut record = registry
-        .register_asset(asset_id.clone(), &source, true)
+        .register_asset(asset_id.clone(), source, true)
         .map_err(|e| error(format!("{e}")))?;
     record.metadata = metadata.clone();
     // apply_to writes the registry back; re-insert the probed record.
@@ -185,7 +204,7 @@ fn import(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
 
     let mut placed_clip: Option<Value> = None;
     let mut placed_track: Option<String> = None;
-    if !args.has("no-place") {
+    if place {
         let at = at_flag.unwrap_or_else(|| {
             ctx.project
                 .clips()
@@ -202,7 +221,7 @@ fn import(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
             width: (metadata.width > 0).then_some(metadata.width),
             height: (metadata.height > 0).then_some(metadata.height),
         };
-        let result = if let Some(track_id) = args.get("track") {
+        let result = if let Some(track_id) = track {
             let track = ezdit_core::TrackId::from(track_id);
             let clip = ezdit_editor::placement::create_clip_for_asset(
                 &placement,
@@ -289,6 +308,82 @@ fn import(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
         );
     }
     Ok(Outcome::new(human, payload))
+}
+
+/// `media youtube <url> [--audio|--video] [--place]`: downloads with `yt-dlp` on
+/// demand (the spawn is the availability check — nothing is probed beforehand),
+/// moves the file into the project bundle and registers it exactly like
+/// `media import`. Defaults to `--video` without placing; `--place` also puts the
+/// clip on the timeline.
+fn youtube(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
+    use crate::dialogs::youtube::{Mode, validate_youtube_url};
+
+    args.require_positionals(1, "<url>")?;
+    if args.has("audio") && args.has("video") {
+        return Err(usage(
+            "choose only one of --audio or --video; run `screenfast --help` for usage",
+        ));
+    }
+    let mode = if args.has("audio") {
+        Mode::Audio
+    } else {
+        Mode::Video
+    };
+    let url = validate_youtube_url(&args.positionals[0]).map_err(usage)?;
+    let at_flag = parse::opt_f64(args, "at")?;
+    let mut ctx = Ctx::load(globals)?;
+
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+    let temp_dir = crate::work::create_youtube_temp_dir().map_err(error)?;
+    let run = crate::work::download_youtube(
+        None,
+        0,
+        &url,
+        mode,
+        &temp_dir,
+        &ctx.root.join("media"),
+        cancel_rx,
+    );
+    let watcher = run.watcher;
+    let destination = match run.outcome {
+        crate::work::YoutubeDownload::Done(path) => path,
+        crate::work::YoutubeDownload::Failed(message) => {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            drop(cancel_tx);
+            if let Some(watcher) = watcher {
+                let _ = watcher.join();
+            }
+            return Err(error(message));
+        }
+        crate::work::YoutubeDownload::Cancelled => {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            drop(cancel_tx);
+            if let Some(watcher) = watcher {
+                let _ = watcher.join();
+            }
+            return Err(error("the YouTube download was cancelled"));
+        }
+    };
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    drop(cancel_tx);
+    if let Some(watcher) = watcher {
+        let _ = watcher.join();
+    }
+
+    let mut outcome = import_loaded(
+        &mut ctx,
+        &destination,
+        args.has("place"),
+        args.get("track"),
+        at_flag,
+    )?;
+    outcome.human = format!("YouTube {}: {}", mode.slug(), outcome.human);
+    if let Some(map) = outcome.json.as_object_mut() {
+        map.insert("url".to_owned(), Value::from(url.clone()));
+        map.insert("mode".to_owned(), Value::from(mode.slug()));
+        map.insert("source".to_owned(), Value::from("youtube"));
+    }
+    Ok(outcome)
 }
 
 fn list(globals: &Globals, _args: &Args) -> Result<Outcome, CliError> {
@@ -536,6 +631,36 @@ mod tests {
         ]));
         let after_json: Value = serde_json::from_str(&after.stdout).unwrap();
         assert_eq!(after_json["count"], 0);
+    }
+
+    #[test]
+    fn youtube_rejects_invalid_urls_and_conflicting_modes_as_usage() {
+        for tokens_to_try in [
+            vec![
+                "screenfast",
+                "--json",
+                "media",
+                "youtube",
+                "https://vimeo.com/1",
+            ],
+            vec!["screenfast", "--json", "media", "youtube", "not-a-link"],
+            vec!["screenfast", "--json", "media", "youtube"],
+        ] {
+            let run = run_cli(&tokens(&tokens_to_try));
+            assert_eq!(run.code, 2, "{tokens_to_try:?}: {}", run.stderr);
+        }
+        let both = run_cli(&tokens(&[
+            "screenfast",
+            "--json",
+            "media",
+            "youtube",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "--audio",
+            "--video",
+        ]));
+        assert_eq!(both.code, 2, "{}", both.stderr);
+        let parsed: Value = serde_json::from_str(&both.stderr).unwrap();
+        assert_eq!(parsed["code"], "usage");
     }
 
     #[test]

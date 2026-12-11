@@ -679,6 +679,7 @@ Commands:
   project dump [--project <p>]
 
   media import <file> [--project <p>] [--track <id>] [--at <sec>] [--no-place]
+  media youtube <url> [--audio|--video] [--place] [--project <p>] [--track <id>] [--at <sec>]
   media list [--project <p>]
   media remove <asset-id> [--project <p>]
   media probe <file>

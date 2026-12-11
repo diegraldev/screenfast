@@ -1058,10 +1058,33 @@ pub(crate) fn crossfade_marks(app: &App, track: &Track, height: f64) -> Vec<El> 
         .collect()
 }
 
+/// The `(bed, accent)` colour pair for `track` within `project`.
+///
+/// Colour follows the track, not the clip kind: the n-th video track cycles cobalt blue →
+/// emerald → cyan → indigo and the n-th audio track cycles violet → amber → coral → lime, so
+/// adjacent tracks never share a hue. Generated SFX tracks take the fuchsia SFX pair. A track
+/// that is not in the project falls back to the first colour of its kind.
+#[must_use]
+pub fn track_colors(project: &Project, track: &Track) -> (Color, Color) {
+    if geometry::is_sfx_track(track) {
+        return crate::theme::sfx_color();
+    }
+    let index = project
+        .tracks
+        .iter()
+        .filter(|candidate| candidate.kind == track.kind && !geometry::is_sfx_track(candidate))
+        .position(|candidate| candidate.id == track.id)
+        .unwrap_or(0);
+    match track.kind {
+        TrackKind::Video => crate::theme::video_track_color(index),
+        TrackKind::Audio => crate::theme::audio_track_color(index),
+    }
+}
+
 /// The clip colour pair `(bed, accent)` for a kind.
 ///
-/// Each element type gets its own vivid hue so a glance at the timeline is enough to tell a
-/// screen take from a webcam, a caption from a zoom, or narration from music.
+/// Kept for kind-only callers: the timeline itself colours clips by track (see
+/// [`track_colors`]), so two video tracks never collapse onto one hue.
 #[must_use]
 pub fn clip_colors(kind: ezdit_model::ClipKind) -> (Color, Color) {
     let p = palette();
@@ -1144,7 +1167,7 @@ pub(crate) fn clip_view(app: &App, track: &Track, clip: &Clip, height: f64) -> E
     let p = palette();
     let (x, width) = block_span(app, clip.start, clip.start + clip.duration);
     let selected = app.timeline.clip_is_selected(&clip.id);
-    let (lane, accent) = clip_colors(clip.kind);
+    let (lane, accent) = track_colors(app.store.project(), track);
     let glyph = match clip.kind {
         ezdit_model::ClipKind::Screen => &crate::icons::Monitor,
         ezdit_model::ClipKind::Webcam => &crate::icons::Video,
@@ -1164,7 +1187,7 @@ pub(crate) fn clip_view(app: &App, track: &Track, clip: &Clip, height: f64) -> E
         .radius(5.0)
         .clip_rounded(5.0)
         .fill(lane)
-        .border(1.0, if selected { accent } else { accent.alpha(0.55) })
+        .border(1.0, if selected { accent } else { accent.alpha(0.7) })
         .role("button")
         .label(format!("{} clip, {duration_label}", clip.name))
         .focusable(true)
@@ -1193,7 +1216,7 @@ pub(crate) fn clip_view(app: &App, track: &Track, clip: &Clip, height: f64) -> E
                 .child(
                     text(duration_label)
                         .font(TextStyle::new(8.5, 460.0).mono())
-                        .color(p.faint),
+                        .color(p.muted),
                 ),
         );
     // Fade envelope + draggable pins (video and audio clips). The pin hitbox is only the
@@ -1253,7 +1276,7 @@ pub(crate) fn segment_view(
     start: f64,
     end: f64,
     title: String,
-    tone: Color,
+    colors: (Color, Color),
     height: f64,
 ) -> El {
     segment_view_at(
@@ -1262,7 +1285,7 @@ pub(crate) fn segment_view(
         start,
         end,
         title,
-        tone,
+        colors,
         (3.0, (height - 6.0).max(10.0)),
     )
 }
@@ -1275,10 +1298,11 @@ pub(crate) fn segment_view_at(
     start: f64,
     end: f64,
     title: String,
-    tone: Color,
+    colors: (Color, Color),
     rect: (f64, f64),
 ) -> El {
     let (y, pill_height) = rect;
+    let (bed, tone) = colors;
     let p = palette();
     let (x, width) = block_span(app, start, end);
     let selected = app.timeline.segment_is_selected(target);
@@ -1286,18 +1310,16 @@ pub(crate) fn segment_view_at(
     let target_for_body = target.clone();
     let target_for_start = target.clone();
     let target_for_end = target.clone();
-    el().key(key)
+    let mut block = el().key(key)
         .absolute(x, y as f32)
         .w(width)
         .h(pill_height.max(10.0) as f32)
         .radius(4.0)
         .clip_rounded(4.0)
-        .fill(if selected {
-            tone.alpha(0.4)
-        } else {
-            tone.alpha(0.26)
-        })
-        .border(1.0, if selected { tone } else { tone.alpha(0.6) })
+        // The block sits on its own dark bed, so ink text stays crisp; selection lifts the
+        // bed slightly toward the accent and takes the full-strength border plus a shadow.
+        .fill(if selected { bed.mix(tone, 0.15) } else { bed })
+        .border(1.0, if selected { tone } else { tone.alpha(0.65) })
         .role("button")
         .label(title.clone())
         .focusable(true)
@@ -1341,7 +1363,11 @@ pub(crate) fn segment_view_at(
                 .on_drag(move |s: &mut App, d, _| {
                     segment_drag(s, d, &target_for_end, Some(Edge::End))
                 }),
-        )
+        );
+    if selected {
+        block = block.shadow(6.0, 14.0, tone.alpha(0.45));
+    }
+    block
 }
 
 /// A block's display title from a keystroke chip.
@@ -2644,6 +2670,57 @@ mod tests {
             rt.find("timeline/end-marker").is_none(),
             "no phantom t=1.0s marker on an empty project"
         );
+    }
+
+    #[test]
+    fn track_colors_follow_track_order_and_role() {
+        fn track(id: &str, kind: TrackKind, name: &str) -> Track {
+            Track {
+                id: ezdit_model::TrackId::from(id),
+                kind,
+                name: name.to_owned(),
+                muted: false,
+                locked: false,
+                clips: Vec::new(),
+                extra: Default::default(),
+            }
+        }
+        let mut project = Project::blank(ezdit_model::ProjectId::from("colors"), "Colors");
+        project.tracks = vec![
+            track("v1", TrackKind::Video, "Video 1"),
+            track("v2", TrackKind::Video, "Video 2"),
+            track("v3", TrackKind::Video, "Video 3"),
+            track("v4", TrackKind::Video, "Video 4"),
+            track("a1", TrackKind::Audio, "Audio 1"),
+            track("a2", TrackKind::Audio, "Audio 2"),
+            track("a3", TrackKind::Audio, "Audio 3"),
+            track("a4", TrackKind::Audio, "Audio 4"),
+            track("sfx", TrackKind::Audio, "SFX"),
+        ];
+        let colors: Vec<(Color, Color)> = project
+            .tracks
+            .iter()
+            .map(|track| track_colors(&project, track))
+            .collect();
+        // Adjacent video and adjacent audio tracks never share an accent or a bed.
+        for pair in colors[..8].windows(2) {
+            assert_ne!(pair[0].1, pair[1].1, "adjacent accents differ");
+            assert_ne!(pair[0].0, pair[1].0, "adjacent beds differ");
+        }
+        // The documented first-cycle hues, in order.
+        assert_eq!(colors[0], crate::theme::video_track_color(0));
+        assert_eq!(colors[1], crate::theme::video_track_color(1));
+        assert_eq!(colors[2], crate::theme::video_track_color(2));
+        assert_eq!(colors[3], crate::theme::video_track_color(3));
+        assert_eq!(colors[4], crate::theme::audio_track_color(0));
+        assert_eq!(colors[5], crate::theme::audio_track_color(1));
+        assert_eq!(colors[6], crate::theme::audio_track_color(2));
+        assert_eq!(colors[7], crate::theme::audio_track_color(3));
+        // SFX ignores the audio rotation and takes the fuchsia pair.
+        assert_eq!(colors[8], crate::theme::sfx_color());
+        // A track outside the project falls back to its kind's first colour.
+        let orphan = track("v-orphan", TrackKind::Video, "Video 9");
+        assert_eq!(track_colors(&project, &orphan), colors[0]);
     }
 
     #[test]

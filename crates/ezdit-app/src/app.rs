@@ -182,6 +182,8 @@ pub struct App {
     pub captions_state: dialogs::captions::CaptionsState,
     /// Voiceover dialog state.
     pub voiceover_state: dialogs::voiceover::VoiceoverState,
+    /// YouTube import dialog state.
+    pub youtube_state: dialogs::youtube::YoutubeState,
     /// Settings dialog state.
     pub settings_state: dialogs::settings::SettingsState,
     /// Recorder setup/countdown state.
@@ -223,6 +225,10 @@ pub struct App {
     export_cancel: CancelToken,
     captions_generation: u64,
     captions_cancel: Arc<AtomicBool>,
+    youtube_generation: u64,
+    /// Sends the cancel message that kills a running `yt-dlp`; dropping it lets the
+    /// worker's watcher thread exit once the terminal event has been applied.
+    youtube_cancel: Option<Sender<()>>,
     voiceover_stop: Option<Sender<()>>,
     voiceover_started_at: f64,
     pending_voiceover_take: Option<Box<work::VoiceoverTake>>,
@@ -333,6 +339,7 @@ impl App {
             export_state,
             captions_state: dialogs::captions::CaptionsState::new(None, 0, None),
             voiceover_state: dialogs::voiceover::VoiceoverState::new(),
+            youtube_state: dialogs::youtube::YoutubeState::new(),
             settings_state: dialogs::settings::SettingsState::default(),
             recorder,
             hud_bridge: None,
@@ -362,6 +369,8 @@ impl App {
             export_cancel: CancelToken::new(),
             captions_generation: 0,
             captions_cancel: Arc::new(AtomicBool::new(false)),
+            youtube_generation: 0,
+            youtube_cancel: None,
             voiceover_stop: None,
             voiceover_started_at: 0.0,
             pending_voiceover_take: None,
@@ -610,6 +619,22 @@ impl App {
     /// Opens the voiceover dialog.
     pub fn open_voiceover(&mut self) {
         self.voiceover_state.open();
+    }
+
+    /// Opens the YouTube import dialog. Pure state change: no thread and no
+    /// subprocess start until the user clicks Import in the dialog.
+    pub fn open_youtube_dialog(&mut self) {
+        self.collapse.media = false;
+        self.youtube_state.open();
+    }
+
+    /// Cancels a running YouTube download: the message kills `yt-dlp` on its
+    /// worker at once, and the generation bump makes late events no-ops.
+    fn cancel_youtube_download(&mut self) {
+        if let Some(cancel) = self.youtube_cancel.take() {
+            let _ = cancel.send(());
+        }
+        self.youtube_generation = self.youtube_generation.wrapping_add(1);
     }
 
     /// Opens the settings dialog synced from the live shell settings.
@@ -1253,6 +1278,34 @@ impl App {
                         .error("Import failed", Some(error), self.last_clock);
                 }
             }
+            WorkerEvent::YoutubeProgress {
+                generation,
+                ratio,
+                message,
+            } => {
+                if generation == self.youtube_generation {
+                    self.youtube_state.tick(ratio, message);
+                }
+            }
+            WorkerEvent::YoutubeDone { generation } => {
+                if generation == self.youtube_generation {
+                    self.youtube_state.complete();
+                    self.youtube_state.open = false;
+                    // Dropping the sender releases the worker's watcher thread.
+                    self.youtube_cancel = None;
+                }
+            }
+            WorkerEvent::YoutubeFailed {
+                generation,
+                message,
+            } => {
+                if generation == self.youtube_generation {
+                    self.youtube_state.fail(message.clone());
+                    self.youtube_cancel = None;
+                    self.toasts
+                        .error("YouTube import failed", Some(message), self.last_clock);
+                }
+            }
             WorkerEvent::AssetsRegistered(count) => {
                 tracing::info!(count, "project media registered with the engine");
             }
@@ -1856,6 +1909,10 @@ impl media::MediaHost for App {
         self.media_library.close_relink();
     }
 
+    fn open_youtube_import(&mut self) {
+        self.open_youtube_dialog();
+    }
+
     fn insert_selected_media(&mut self) {
         self.insert_selected_media_asset();
     }
@@ -1931,6 +1988,14 @@ fn commands() -> Vec<Command<App>> {
             keys: shortcuts::label(&["Mod", "O"]),
             glyph: &icons::Upload,
             run: |s| s.import_media(),
+        },
+        Command {
+            id: "youtube-import",
+            title: "Import from YouTube",
+            hint: "File",
+            keys: shortcuts::label(&["Mod", "Shift", "Y"]),
+            glyph: &icons::Youtube,
+            run: |s| s.open_youtube_dialog(),
         },
         Command {
             id: "media",
@@ -2057,6 +2122,13 @@ fn close_captions_language(app: &mut App) {
         .apply(dialogs::captions::Msg::CloseLanguage);
 }
 
+fn close_youtube(app: &mut App) {
+    if app.youtube_state.phase == dialogs::youtube::Phase::Downloading {
+        app.cancel_youtube_download();
+    }
+    app.youtube_state.open = false;
+}
+
 fn close_voiceover(app: &mut App) {
     if app.voiceover_state.phase == dialogs::voiceover::Phase::Recording
         && let Some(stop) = app.voiceover_stop.take()
@@ -2080,6 +2152,10 @@ fn export_filename_edit(app: &mut App) -> &mut TextEdit {
 
 fn voiceover_name_edit(app: &mut App) -> &mut TextEdit {
     &mut app.voiceover_state.name
+}
+
+fn youtube_url_edit(app: &mut App) -> &mut TextEdit {
+    &mut app.youtube_state.url
 }
 
 fn on_export_msg(app: &mut App, msg: dialogs::export::Msg) {
@@ -2181,6 +2257,37 @@ fn on_voiceover_msg(app: &mut App, msg: dialogs::voiceover::Msg) {
             app.voiceover_state.apply(msg);
         }
         Msg::Confirm => app.confirm_voiceover(),
+    }
+}
+
+fn on_youtube_msg(app: &mut App, msg: dialogs::youtube::Msg) {
+    use dialogs::youtube::Msg;
+    match msg {
+        Msg::Import => {
+            // The one and only spawn point: an explicit Import click. Validation is
+            // pure and local; the worker thread and `yt-dlp` start only past it.
+            if let Some((url, mode)) = app.youtube_state.try_start() {
+                app.youtube_generation = app.youtube_generation.wrapping_add(1);
+                let generation = app.youtube_generation;
+                let (cancel_tx, cancel_rx) = channel::<()>();
+                app.youtube_cancel = Some(cancel_tx);
+                work::spawn_youtube_download(
+                    app.events_tx.clone(),
+                    generation,
+                    url,
+                    mode,
+                    app.bundle_media_dir(),
+                    Arc::clone(&app.media_engine),
+                    cancel_rx,
+                );
+            }
+        }
+        Msg::Cancel => {
+            app.cancel_youtube_download();
+            app.youtube_state.apply(dialogs::youtube::Msg::Cancel);
+            app.youtube_state.open = false;
+        }
+        other => app.youtube_state.apply(other),
     }
 }
 
@@ -2798,6 +2905,12 @@ fn view_body(app: &App) -> El {
             voiceover_name_edit,
             on_voiceover_msg,
         ))
+        .children(dialogs::youtube::view(
+            &app.youtube_state,
+            close_youtube,
+            youtube_url_edit,
+            on_youtube_msg,
+        ))
         .children(dialogs::settings::view(
             &app.settings_state,
             close_settings,
@@ -3061,6 +3174,7 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         || app.export_open
         || app.export_state.open
         || app.captions_state.open
+        || app.youtube_state.open
         || app.voiceover_state.open
         || app.settings_state.open
         || app.recorder_setup_open
@@ -3125,6 +3239,10 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             app.export_open = false;
             app.export_state.open = false;
             app.captions_state.open = false;
+            if app.youtube_state.phase == dialogs::youtube::Phase::Downloading {
+                app.cancel_youtube_download();
+            }
+            app.youtube_state.open = false;
             app.settings_state.open = false;
             app.recorder_setup_open = false;
             app.cheatsheet_open = false;

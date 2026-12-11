@@ -229,6 +229,8 @@ pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
         .gap(6.0)
         .child(rune::icon(&icons::Sparkles, 12.0).color(p.accent_blur))
         .child(tile_label("EFFECTS"))
+        .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent_zoom))
+        .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent_blur))
         .child(el().grow(1.0))
         .child(
             lane_action(
@@ -253,7 +255,7 @@ pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
                     zoom.start,
                     zoom.end,
                     zoom_title(zoom),
-                    p.accent_zoom,
+                    crate::theme::zoom_color(),
                     height,
                 ));
             }
@@ -269,7 +271,7 @@ pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
                     block.start,
                     block.start + block.duration,
                     "Blur".to_owned(),
-                    p.accent_blur,
+                    crate::theme::blur_color(),
                     height,
                 ));
             }
@@ -294,10 +296,15 @@ pub(super) fn strip_lane(
     height: f64,
     kind: TrackKind,
 ) -> El {
+    let strip_tone = match kind {
+        TrackKind::Video => crate::theme::video_track_color(0).1,
+        TrackKind::Audio => crate::theme::audio_track_color(0).1,
+    };
     let label = row()
         .grow(1.0)
         .items_center()
         .gap(6.0)
+        .child(el().size(4.0, 12.0).radius(2.0).fill(strip_tone))
         .child(tile_label(title))
         .child(el().grow(1.0))
         .child(lane_action(
@@ -328,6 +335,7 @@ fn track_header(
         .min_w(0.0)
         .items_center()
         .gap(6.0)
+        .child(el().size(4.0, 16.0).radius(2.0).fill(tone))
         .child(rune::icon(glyph, 12.0).color(tone))
         .child(
             text(name.to_owned())
@@ -396,13 +404,12 @@ pub(super) fn track_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64
     }
     let top = row_layout.top - scroll_top;
     let height = row_layout.height;
-    let (glyph, tone) = match track.kind {
-        TrackKind::Audio => (&icons::Mic, p.accent_audio),
-        TrackKind::Video if track.name.eq_ignore_ascii_case("webcam") => {
-            (&icons::Video, p.accent_webcam)
-        }
-        TrackKind::Video => (&icons::Monitor, p.accent_screen),
+    let glyph = match track.kind {
+        TrackKind::Audio => &icons::Mic,
+        TrackKind::Video if track.name.eq_ignore_ascii_case("webcam") => &icons::Video,
+        TrackKind::Video => &icons::Monitor,
     };
+    let tone = super::track_colors(app.store.project(), track).1;
     let label = track_header(
         track.id.clone(),
         (glyph, tone),
@@ -477,7 +484,7 @@ pub(super) fn sfx_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64) 
         .all(|track| track.locked);
     let label = track_header(
         primary.id.clone(),
-        (&icons::Volume, palette().accent_audio),
+        (&icons::Volume, palette().accent_sfx),
         "SFX",
         muted,
         locked,
@@ -539,6 +546,8 @@ pub(super) fn text_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> El 
         .gap(6.0)
         .child(rune::icon(&icons::Captions, 12.0).color(p.accent_caption))
         .child(tile_label("TEXT"))
+        .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent_caption))
+        .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent_keys))
         .child(el().grow(1.0))
         .child(
             lane_action(
@@ -565,7 +574,7 @@ pub(super) fn text_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> El 
                 caption.start,
                 caption.end,
                 caption.text.clone(),
-                p.accent_caption,
+                crate::theme::caption_color(),
                 rect,
             ));
         }
@@ -588,7 +597,7 @@ pub(super) fn text_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> El 
                 chip.start,
                 chip.end,
                 keystroke_title(chip),
-                p.accent_keys,
+                crate::theme::keys_color(),
                 rect,
             ));
         }

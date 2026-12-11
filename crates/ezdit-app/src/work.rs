@@ -68,6 +68,28 @@ pub enum WorkerEvent {
     },
     /// Assets from an opened project were registered with the media engine.
     AssetsRegistered(usize),
+    /// Live `yt-dlp` progress for the YouTube import dialog.
+    YoutubeProgress {
+        /// YouTube run it belongs to.
+        generation: u64,
+        /// Completed fraction, when `yt-dlp` reports one.
+        ratio: Option<f64>,
+        /// Current step label.
+        message: String,
+    },
+    /// The YouTube download landed in the project; the dialog closes and the
+    /// following [`WorkerEvent::Imported`] applies the media.
+    YoutubeDone {
+        /// YouTube run it belongs to.
+        generation: u64,
+    },
+    /// The YouTube download failed (or `yt-dlp` is unavailable), user-readable.
+    YoutubeFailed {
+        /// YouTube run it belongs to.
+        generation: u64,
+        /// User-readable message.
+        message: String,
+    },
     /// The recent-projects list changed.
     ProjectList(Vec<ProjectSummary>),
     /// A project document was loaded (new, opened, duplicated, picked).
@@ -261,6 +283,438 @@ pub fn spawn_register_assets(
             }
         }
         let _ = events.send(WorkerEvent::AssetsRegistered(count));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// YouTube import (yt-dlp subprocess on a worker thread)
+
+/// Outcome of one `yt-dlp` run, before probing.
+pub(crate) enum YoutubeDownload {
+    /// The downloaded file now lives in the project media directory.
+    Done(PathBuf),
+    /// The download failed with a user-readable message.
+    Failed(String),
+    /// The user cancelled; nothing is reported back.
+    Cancelled,
+}
+
+/// The message shown when `yt-dlp` cannot be spawned at all (its absence is only
+/// ever discovered by trying to spawn it on demand — never by probing at startup).
+fn yt_dlp_missing_message() -> String {
+    "yt-dlp is not installed. Install yt-dlp (for example `sudo apt install yt-dlp` \
+     or `pip install yt-dlp`) and try again."
+        .to_owned()
+}
+
+/// Creates a fresh, uniquely named scratch directory for one YouTube download.
+pub(crate) fn create_youtube_temp_dir() -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir();
+    for attempt in 0..16_u64 {
+        let dir = base.join(format!(
+            "ezdit-youtube-{}-{stamp}-{counter}-{attempt}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "Could not create a temporary download folder in {}: {error}",
+                    base.display()
+                ));
+            }
+        }
+    }
+    Err("Could not create a temporary download folder. Try again.".to_owned())
+}
+
+/// Moves `source` to `destination`, copying across filesystems when a rename cannot.
+pub(crate) fn move_or_copy_file(source: &Path, destination: &Path) -> Result<(), String> {
+    match std::fs::rename(source, destination) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(source, destination).map_err(|error| {
+                format!(
+                    "Could not save the download to {}: {error}",
+                    destination.display()
+                )
+            })?;
+            if let Err(error) = std::fs::remove_file(source) {
+                tracing::warn!(%error, "could not remove the temporary download file");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// A destination inside `dir` that does not overwrite an earlier download.
+fn unique_destination(dir: &Path, file_name: &str) -> PathBuf {
+    let destination = dir.join(file_name);
+    if !destination.exists() {
+        return destination;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let stem = Path::new(file_name)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_owned());
+    let extension = Path::new(file_name)
+        .extension()
+        .map(|ext| ext.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = if extension.is_empty() {
+        format!("{stem}-{stamp}")
+    } else {
+        format!("{stem}-{stamp}.{extension}")
+    };
+    dir.join(name)
+}
+
+/// Finds the file a finished `yt-dlp` run produced: the printed `after_move` filepath
+/// when it exists, otherwise the sole (or first, by name) media file in the scratch dir.
+#[must_use]
+pub(crate) fn find_downloaded_file(dir: &Path, printed: &str) -> Option<PathBuf> {
+    let printed = printed.trim();
+    if !printed.is_empty() {
+        let path = PathBuf::from(printed);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && crate::media::library::media_kind_for_path(path).is_some()
+                && !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+fn last_meaningful_line(lines: &[String]) -> String {
+    for line in lines.iter().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || crate::dialogs::youtube::parse_download_percent(trimmed).is_some()
+        {
+            continue;
+        }
+        let short: String = trimmed.chars().take(240).collect();
+        return short;
+    }
+    "yt-dlp reported no details.".to_owned()
+}
+
+/// One finished `yt-dlp` run plus the threads that served it, for the caller to join.
+pub(crate) struct YoutubeRun {
+    /// How the run ended.
+    pub(crate) outcome: YoutubeDownload,
+    /// The cancel watcher; exiting it needs the cancel sender dropped (the app drops
+    /// it when it applies the terminal event, the CLI drops it right after return).
+    pub(crate) watcher: Option<std::thread::JoinHandle<()>>,
+    /// Set by the watcher the moment cancellation is requested.
+    pub(crate) cancelled: Arc<AtomicBool>,
+}
+
+/// Runs one download strictly on demand: spawns `yt-dlp` now (its absence is reported
+/// from the spawn failure, never probed for), streams its output by blocking reads on
+/// the child pipes, reaps the child as soon as the pipes close, and moves the result
+/// into `media_dir`. A watcher thread blocks on `cancel_rx`; the moment a cancel
+/// message (or the sender dropping) arrives it kills the child, so cancellation reaps
+/// immediately instead of waiting for the next output line. No polling, no timers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_youtube(
+    events: Option<&Sender<WorkerEvent>>,
+    generation: u64,
+    url: &str,
+    mode: crate::dialogs::youtube::Mode,
+    temp_dir: &Path,
+    media_dir: &Path,
+    cancel_rx: Receiver<()>,
+) -> YoutubeRun {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::Mutex;
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let failed = |message: String| YoutubeRun {
+        outcome: YoutubeDownload::Failed(message),
+        watcher: None,
+        cancelled: Arc::clone(&cancelled),
+    };
+    let args = crate::dialogs::youtube::build_yt_dlp_args(url, temp_dir, mode);
+    let child = match Command::new(crate::dialogs::youtube::yt_dlp_program())
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return failed(yt_dlp_missing_message());
+        }
+        Err(error) => {
+            return failed(format!(
+                "Could not start yt-dlp: {error}. Check that it is installed and try again."
+            ));
+        }
+    };
+    let holder = Arc::new(Mutex::new(child));
+    let watcher_cancelled = Arc::clone(&cancelled);
+    let watcher_holder = Arc::clone(&holder);
+    let watcher = std::thread::Builder::new()
+        .name("ezdit-yt-cancel".to_owned())
+        .spawn(move || {
+            // Blocks until the app sends a cancel or drops the sender; either way the
+            // child is killed now and the pipe readers see EOF at once.
+            let _ = cancel_rx.recv();
+            watcher_cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut child) = watcher_holder.lock() {
+                let _ = child.kill();
+            }
+        })
+        .ok();
+    let mut stdout = None;
+    let mut stderr = None;
+    if let Ok(mut child) = holder.lock() {
+        stdout = child.stdout.take();
+        stderr = child.stderr.take();
+    }
+    let (line_tx, line_rx) = channel::<String>();
+    let streams: [(&str, Option<Box<dyn std::io::Read + Send>>); 2] = [
+        (
+            "stdout",
+            stdout.map(|stream| Box::new(stream) as Box<dyn std::io::Read + Send>),
+        ),
+        (
+            "stderr",
+            stderr.map(|stream| Box::new(stream) as Box<dyn std::io::Read + Send>),
+        ),
+    ];
+    for (stream_name, taken) in streams {
+        let Some(stream) = taken else {
+            if let Ok(mut child) = holder.lock() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return YoutubeRun {
+                outcome: YoutubeDownload::Failed(
+                    "yt-dlp could not be started with piped output. Please retry.".to_owned(),
+                ),
+                watcher,
+                cancelled,
+            };
+        };
+        let sender = line_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("ezdit-yt-dlp-{stream_name}"))
+            .spawn(move || {
+                let reader = BufReader::new(stream);
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    if sender.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::error!(%error, "could not start yt-dlp output reader");
+        }
+    }
+    drop(line_tx);
+
+    let mut tail: Vec<String> = Vec::new();
+    let mut printed_path: Option<String> = None;
+    let mut last_percent: f64 = -1.0;
+    let mut last_message = String::new();
+    // Blocks on the pipe readers; a cancel kills the child from the watcher thread,
+    // which closes the pipes and ends this loop at once.
+    while let Ok(line) = line_rx.recv() {
+        let trimmed = line.trim().to_owned();
+        if !trimmed.is_empty() {
+            if !trimmed.starts_with('[') && trimmed.contains('/') {
+                printed_path = Some(trimmed.clone());
+            }
+            tail.push(trimmed.clone());
+            if tail.len() > 24 {
+                tail.remove(0);
+            }
+        }
+        let percent = crate::dialogs::youtube::parse_download_percent(&line);
+        let message = crate::dialogs::youtube::progress_message(&line);
+        let step_changed = match percent {
+            Some(value) => (value - last_percent).abs() >= 0.01 || message != last_message,
+            None => message != last_message,
+        };
+        if step_changed {
+            if let Some(value) = percent {
+                last_percent = value;
+            }
+            last_message.clone_from(&message);
+            if let Some(events) = events {
+                let _ = events.send(WorkerEvent::YoutubeProgress {
+                    generation,
+                    ratio: percent,
+                    message,
+                });
+            }
+        }
+    }
+    // The pipes are at EOF: reap the child now, before anything else happens.
+    let status = match holder.lock() {
+        Ok(mut child) => child.wait().ok(),
+        Err(_) => None,
+    };
+    let outcome = if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        YoutubeDownload::Cancelled
+    } else if status.is_none() {
+        YoutubeDownload::Failed("yt-dlp did not finish cleanly. Please try again.".to_owned())
+    } else if !status.is_some_and(|status| status.success()) {
+        YoutubeDownload::Failed(format!(
+            "yt-dlp could not download that video: {}",
+            last_meaningful_line(&tail)
+        ))
+    } else {
+        match find_downloaded_file(temp_dir, printed_path.as_deref().unwrap_or(" ")) {
+            None => YoutubeDownload::Failed(
+                "yt-dlp finished but produced no media file. Check the link and try again."
+                    .to_owned(),
+            ),
+            Some(downloaded) => {
+                if let Err(error) = std::fs::create_dir_all(media_dir) {
+                    YoutubeDownload::Failed(format!(
+                        "Could not create the project media folder {}: {error}",
+                        media_dir.display()
+                    ))
+                } else {
+                    let file_name = downloaded
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "youtube-download".to_owned());
+                    let destination = unique_destination(media_dir, &file_name);
+                    match move_or_copy_file(&downloaded, &destination) {
+                        Ok(()) => YoutubeDownload::Done(destination),
+                        Err(message) => YoutubeDownload::Failed(message),
+                    }
+                }
+            }
+        }
+    };
+    YoutubeRun {
+        outcome,
+        watcher,
+        cancelled,
+    }
+}
+
+/// Downloads a YouTube URL with `yt-dlp` on a worker, moves the file into
+/// `media_dir`, probes it with the media engine and feeds it into the normal
+/// import pipeline (`WorkerEvent::Imported`, thumbnail sync included). The
+/// scratch directory is always removed, the child is reaped by
+/// [`download_youtube`], and the cancel watcher is joined before this thread exits.
+///
+/// Nothing here runs until the caller spawns it (the dialog's Import button); the
+/// watcher exits once the app drops the cancel sender, which it does when it applies
+/// the terminal event sent below — or immediately on an explicit cancel.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_youtube_download(
+    events: Sender<WorkerEvent>,
+    generation: u64,
+    url: String,
+    mode: crate::dialogs::youtube::Mode,
+    media_dir: PathBuf,
+    engine: Arc<MediaEngine>,
+    cancel_rx: Receiver<()>,
+) {
+    spawn_thread("ezdit-youtube", move || {
+        let temp_dir = match create_youtube_temp_dir() {
+            Ok(dir) => dir,
+            Err(message) => {
+                let _ = events.send(WorkerEvent::YoutubeFailed {
+                    generation,
+                    message,
+                });
+                return;
+            }
+        };
+        let run = download_youtube(
+            Some(&events),
+            generation,
+            &url,
+            mode,
+            &temp_dir,
+            &media_dir,
+            cancel_rx,
+        );
+        if let Err(error) = std::fs::remove_dir_all(&temp_dir) {
+            tracing::warn!(%error, "could not remove the YouTube scratch folder");
+        }
+        let YoutubeRun {
+            outcome,
+            watcher,
+            cancelled,
+        } = run;
+        match outcome {
+            YoutubeDownload::Cancelled => {}
+            YoutubeDownload::Failed(message) => {
+                let _ = events.send(WorkerEvent::YoutubeFailed {
+                    generation,
+                    message,
+                });
+            }
+            YoutubeDownload::Done(path) => {
+                // A cancel that raced the finish still wins: the watcher sets the
+                // flag before the app can drop the sender (that only happens when
+                // the terminal event below is applied).
+                if !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    match engine.import(&path) {
+                        Ok((asset_id, metadata)) => {
+                            let imported = imported_media(asset_id, &path, &metadata);
+                            let _ = events.send(WorkerEvent::YoutubeProgress {
+                                generation,
+                                ratio: Some(1.0),
+                                message: "Importing…".to_owned(),
+                            });
+                            let _ = events.send(WorkerEvent::YoutubeDone { generation });
+                            let _ = events.send(WorkerEvent::Imported {
+                                imported: vec![imported],
+                                skipped: 0,
+                                error: None,
+                            });
+                        }
+                        Err(error) => {
+                            let _ = events.send(WorkerEvent::YoutubeFailed {
+                                generation,
+                                message: format!(
+                                    "Downloaded {} but could not import it: {error}",
+                                    path.display()
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(watcher) = watcher {
+            let _ = watcher.join();
+        }
     });
 }
 

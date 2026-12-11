@@ -18,3 +18,4 @@ pub mod export;
 pub mod model_status;
 pub mod settings;
 pub mod voiceover;
+pub mod youtube;
