@@ -129,7 +129,7 @@ impl PreviewCursorState {
         for track in &project.tracks {
             for clip in &track.clips {
                 if clip.kind == ClipKind::Screen
-                    && clip.effects.cursor
+                    && clip.effects.cursor_visible()
                     && let Some(asset_id) = clip.media_id.as_ref()
                     && let Some(telemetry) = self.load_telemetry(asset_id, project, engine)
                 {
@@ -190,7 +190,7 @@ fn active_screen_cursor_clip(project: &Project, time: f64) -> Option<&Clip> {
         .flat_map(|track| track.clips.iter())
         .find(|clip| {
             clip.kind == ClipKind::Screen
-                && clip.effects.cursor
+                && clip.effects.cursor_visible()
                 && time >= clip.start
                 && time < clip.start + clip.duration
         })

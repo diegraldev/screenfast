@@ -5,8 +5,9 @@
 //! into input telemetry, so a take on a compositor that emits it gets exact cursor positions
 //! without pixel analysis.
 //!
-//! Not every compositor emits the metadata it advertises: niri is one that asks for
-//! [`CursorMetadataMode::Metadata`] and then sends buffers without the meta. In that case
+//! Not every compositor emits the metadata it advertises in every configuration
+//! (niri does, since 26.04 with PipeWire >= 1.4.8 and a correctly sized meta
+//! request). In that case
 //! [`CursorTelemetry::needs_vision_fallback`] reports `true`, the capture thread runs the
 //! cursor-vision detector on the captured pixels itself (see `pipewire_capture`), and the
 //! resulting [`CursorTelemetry::vision_samples`] re-anchor the relative evdev track exactly
@@ -62,6 +63,11 @@ pub struct CursorSample {
     pub screen_y: f64,
     /// Whether the buffer carried a valid cursor id; `false` means only the position was updated.
     pub visible: bool,
+    /// Cursor shape when known: classified from the `SPA_META_Cursor` bitmap on
+    /// metadata streams, or the vision matcher's shape on pixel-recovered
+    /// samples. `None` when neither source could name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<ezdit_core::CursorShape>,
 }
 
 #[derive(Default)]
@@ -69,8 +75,8 @@ struct CursorState {
     mode: CursorMetadataMode,
     samples: Vec<CursorSample>,
     vision: Vec<CursorSample>,
-    last: Option<(f64, f64, bool)>,
-    last_vision: Option<(f64, f64)>,
+    last: Option<(f64, f64, bool, Option<ezdit_core::CursorShape>)>,
+    last_vision: Option<(f64, f64, Option<ezdit_core::CursorShape>)>,
 }
 
 /// A cloneable handle to the cursor samples collected during a take.
@@ -117,10 +123,10 @@ impl CursorTelemetry {
         }
     }
 
-    /// Appends one sample, skipping repeats of the previous position.
+    /// Appends one sample, skipping repeats of the previous position and shape.
     pub(crate) fn push(&self, sample: CursorSample) {
         if let Ok(mut state) = self.state.lock() {
-            let key = (sample.x, sample.y, sample.visible);
+            let key = (sample.x, sample.y, sample.visible, sample.shape);
             if state.last == Some(key) {
                 return;
             }
@@ -129,10 +135,10 @@ impl CursorTelemetry {
         }
     }
 
-    /// Appends one cursor-vision detection, skipping repeats of the previous position.
+    /// Appends one cursor-vision detection, skipping repeats of the previous position and shape.
     pub(crate) fn push_vision(&self, sample: CursorSample) {
         if let Ok(mut state) = self.state.lock() {
-            let key = (sample.x, sample.y);
+            let key = (sample.x, sample.y, sample.shape);
             if state.last_vision == Some(key) {
                 return;
             }
@@ -419,6 +425,7 @@ mod tests {
             screen_x: x * 100.0,
             screen_y: y * 100.0,
             visible,
+            shape: None,
         }
     }
 

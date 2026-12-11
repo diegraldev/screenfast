@@ -571,6 +571,10 @@ pub struct AbsoluteSample {
     pub y: f64,
     /// Measurement confidence in `0..=1`.
     pub confidence: f64,
+    /// Cursor shape at this measurement when the source knew it (classified
+    /// from the compositor's cursor bitmap, or matched by cursor vision).
+    /// Re-anchoring emits shape-change events from consecutive changes.
+    pub shape: Option<ezdit_core::CursorShape>,
 }
 
 /// Re-anchors a dead-reckoned relative track onto absolute cursor measurements.
@@ -763,6 +767,29 @@ pub fn reanchor_track(
             });
         }
     }
+    // Shape changes measured from cursor bitmaps / vision: emit a Cursor
+    // event whenever the measured shape actually changes, so the styled (and
+    // native) overlay can follow the recorded shape (I-beam over text, hand
+    // over links…) even when no companion shape events exist.
+    let mut last_shape: Option<ezdit_core::CursorShape> = None;
+    for sample in &usable {
+        let Some(shape) = sample.shape else { continue };
+        if last_shape != Some(shape) {
+            last_shape = Some(shape);
+            // Companion shape events (already in the track) win near their
+            // timestamp; only fill gaps where no shape event exists nearby.
+            let already_there = anchored.events.iter().any(|event| {
+                matches!(event, TelemetryEvent::Cursor { t, .. }
+                    if (*t - sample.t).abs() < 0.25)
+            });
+            if !already_there {
+                inserted.push(TelemetryEvent::Cursor {
+                    t: sample.t.max(0.0),
+                    shape,
+                });
+            }
+        }
+    }
     if !inserted.is_empty() {
         anchored.events.extend(inserted);
         anchored
@@ -953,12 +980,14 @@ mod tests {
                 x: 0.1,
                 y: 0.2,
                 confidence: 1.0,
+                shape: None,
             },
             AbsoluteSample {
                 t: 0.5,
                 x: 0.3,
                 y: 0.2,
                 confidence: 1.0,
+                shape: None,
             },
         ];
         let anchored = reanchor_track(&track, &samples);
@@ -1010,6 +1039,7 @@ mod tests {
             x: 0.25,
             y: 0.75,
             confidence: 1.0,
+            shape: None,
         }];
         let anchored = reanchor_track(&track, &samples);
         match &anchored.events[0] {
@@ -1021,6 +1051,79 @@ mod tests {
             }
             other => panic!("expected move, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn reanchor_emits_shape_events_from_measured_shapes() {
+        use ezdit_core::{CursorShape, TelemetryTrack};
+        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 1000, 500);
+        track.events = vec![
+            TelemetryEvent::Move {
+                t: 0.1,
+                x: 0.5,
+                y: 0.5,
+            },
+            TelemetryEvent::Move {
+                t: 1.1,
+                x: 0.5,
+                y: 0.5,
+            },
+            TelemetryEvent::Move {
+                t: 2.1,
+                x: 0.5,
+                y: 0.5,
+            },
+        ];
+        let samples = [
+            AbsoluteSample {
+                t: 0.0,
+                x: 0.5,
+                y: 0.5,
+                confidence: 1.0,
+                shape: Some(CursorShape::Arrow),
+            },
+            AbsoluteSample {
+                t: 0.5,
+                x: 0.5,
+                y: 0.5,
+                confidence: 1.0,
+                shape: Some(CursorShape::Arrow),
+            },
+            AbsoluteSample {
+                t: 1.0,
+                x: 0.5,
+                y: 0.5,
+                confidence: 1.0,
+                shape: Some(CursorShape::Text),
+            },
+            AbsoluteSample {
+                t: 2.0,
+                x: 0.5,
+                y: 0.5,
+                confidence: 1.0,
+                shape: Some(CursorShape::Arrow),
+            },
+        ];
+        let anchored = reanchor_track(&track, &samples);
+        let shapes: Vec<(f64, CursorShape)> = anchored
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                TelemetryEvent::Cursor { t, shape } => Some((*t, *shape)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                (0.0, CursorShape::Arrow),
+                (1.0, CursorShape::Text),
+                (2.0, CursorShape::Arrow),
+            ]
+        );
+        // Events stay time-ordered after insertion.
+        let times: Vec<f64> = anchored.events.iter().map(TelemetryEvent::time).collect();
+        assert!(times.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 
     #[test]
@@ -1038,6 +1141,7 @@ mod tests {
             x: 0.9,
             y: 0.9,
             confidence: 0.1,
+            shape: None,
         }];
         assert_eq!(reanchor_track(&track, &noise), track);
     }
@@ -1183,18 +1287,21 @@ mod tests {
                 x: 0.1,
                 y: 0.2,
                 confidence: 1.0,
+                shape: None,
             },
             AbsoluteSample {
                 t: 0.5,
                 x: 0.3,
                 y: 0.2,
                 confidence: 1.0,
+                shape: None,
             },
             AbsoluteSample {
                 t: 2.0,
                 x: 0.9,
                 y: 0.8,
                 confidence: 1.0,
+                shape: None,
             },
         ];
         let anchored = reanchor_track(&track, &samples);
@@ -1255,18 +1362,21 @@ mod tests {
                 x: 0.9,
                 y: 0.9,
                 confidence: 1.0,
+                shape: None,
             },
             AbsoluteSample {
                 t: 0.5,
                 x: 0.9,
                 y: 0.9,
                 confidence: 1.0,
+                shape: None,
             },
             AbsoluteSample {
                 t: 1.0,
                 x: 0.9,
                 y: 0.9,
                 confidence: 1.0,
+                shape: None,
             },
         ];
         let anchored = reanchor_track(&track, &samples);

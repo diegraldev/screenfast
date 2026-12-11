@@ -154,7 +154,11 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
 
     let fill_alpha = select(fill * 0.92, 0.0, style == 2);
     let outline_alpha = select(outline, outline * 0.96, style == 2);
-    let color = mix(GRAPHITE, BONE, outline_alpha);
+    // Precise/Outline: graphite fill, bone outline. Native (style 3): the
+    // recorded OS cursor look — white fill, near-black outline.
+    let styled = mix(GRAPHITE, BONE, outline_alpha);
+    let native = mix(vec3<f32>(1.0, 1.0, 1.0), vec3<f32>(0.02, 0.02, 0.02), outline_alpha);
+    let color = select(styled, native, style == 3);
     let alpha = max(fill_alpha, outline_alpha) * opacity;
     return vec4<f32>(color * alpha, alpha);
 }

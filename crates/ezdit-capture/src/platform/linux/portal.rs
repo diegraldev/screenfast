@@ -60,7 +60,7 @@ pub(crate) async fn open(source: PortalSource) -> Result<PortalStream, CaptureEr
         .available_cursor_modes()
         .await
         .unwrap_or(CursorMode::EMBEDDED);
-    let cursor_mode = select_cursor_mode_for(available, running_on_niri());
+    let cursor_mode = select_cursor_mode(available);
     debug!(
         "portal cursor modes {:#b}, using {:?}",
         available.bits(),
@@ -135,52 +135,29 @@ pub(crate) async fn open(source: PortalSource) -> Result<PortalStream, CaptureEr
 
 /// Picks the most useful cursor mode the portal advertises.
 ///
-/// Metadata keeps the pointer out of the pixels *and* gives us its position; a hidden pointer is
-/// the next best (our renderer draws the cursor); embedded is the last resort.
-/// Picks the cursor mode for this desktop.
+/// Metadata keeps the pointer out of the pixels *and* gives us its position, hotspot and
+/// bitmap; a hidden pointer is the next best (our renderer draws the cursor); embedded is
+/// the last resort, burned into the pixels for cursor vision to erase.
 ///
-/// On niri the advertised metadata mode is a trap: the compositor accepts it, hides the pointer
-/// from the captured pixels, and then never sends a single `SPA_META_Cursor` buffer. Cursor
-/// vision therefore sees no pointer at all, and the only remaining track is dead-reckoned
-/// evdev deltas integrated from an arbitrary centre origin — wrong from the first click.
-/// Asking for the embedded mode instead burns the real pointer into the pixels, where the
-/// vision detector can measure its absolute position and re-anchor the relative track.
-pub(crate) const fn select_cursor_mode_for(
-    available: CursorMode,
-    prefer_embedded: bool,
-) -> CursorMode {
-    if prefer_embedded && available.contains(CursorMode::EMBEDDED) {
-        CursorMode::EMBEDDED
-    } else if available.contains(CursorMode::METADATA) {
+/// This applies to niri too. niri 26.04 advertises all three modes (`AvailableCursorModes`
+/// bitmask 7) and, when metadata is requested, its PipeWire producer offers a
+/// `SPA_META_Cursor` of `sizeof(spa_meta_cursor) + sizeof(spa_meta_bitmap) + 384*384*4`
+/// and stamps position/hotspot/bitmap into every buffer (it falls back to embedded
+/// internally only on PipeWire < 1.4.8). The earlier "niri accepts metadata but never
+/// sends the meta" behaviour came from *our* side: the stream asked for a cursor meta of
+/// just `sizeof(spa_meta_cursor)` bytes — far too small to hold the bitmap the producer
+/// writes after the struct — so no usable meta ever reached the consumer. The stream now
+/// negotiates the meta the way OBS Studio does (see
+/// `pipewire_capture::build_meta_pods`), so metadata mode is requested everywhere it is
+/// advertised.
+pub(crate) const fn select_cursor_mode(available: CursorMode) -> CursorMode {
+    if available.contains(CursorMode::METADATA) {
         CursorMode::METADATA
     } else if available.contains(CursorMode::HIDDEN) {
         CursorMode::HIDDEN
     } else {
         CursorMode::EMBEDDED
     }
-}
-
-/// Whether this session runs on the niri compositor (its socket or desktop name is present).
-#[must_use]
-pub(crate) fn running_on_niri() -> bool {
-    is_niri_desktop(
-        std::env::var_os("NIRI_SOCKET").as_deref(),
-        std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
-    )
-}
-
-/// Pure testable core of [`running_on_niri`]: a niri socket path, or `niri` among the
-/// `:`-separated desktop names, identifies the compositor.
-#[must_use]
-pub(crate) fn is_niri_desktop(socket: Option<&std::ffi::OsStr>, desktop: Option<&str>) -> bool {
-    if socket.is_some_and(|value| !value.is_empty()) {
-        return true;
-    }
-    desktop.is_some_and(|names| {
-        names
-            .split(':')
-            .any(|name| name.trim().eq_ignore_ascii_case("niri"))
-    })
 }
 
 /// Maps the portal's bit flags onto the backend's cursor mode.
@@ -219,44 +196,19 @@ mod tests {
     #[test]
     fn metadata_wins_over_hidden_and_embedded() {
         let all = CursorMode::METADATA | CursorMode::HIDDEN | CursorMode::EMBEDDED;
-        assert_eq!(select_cursor_mode_for(all, false), CursorMode::METADATA);
+        assert_eq!(select_cursor_mode(all), CursorMode::METADATA);
         assert_eq!(
-            select_cursor_mode_for(CursorMode::HIDDEN | CursorMode::EMBEDDED, false),
+            select_cursor_mode(CursorMode::HIDDEN | CursorMode::EMBEDDED),
             CursorMode::HIDDEN
         );
         assert_eq!(
-            select_cursor_mode_for(CursorMode::EMBEDDED, false),
+            select_cursor_mode(CursorMode::EMBEDDED),
             CursorMode::EMBEDDED
         );
-    }
-
-    #[test]
-    fn niri_prefers_the_embedded_cursor_over_advertised_metadata() {
-        // niri accepts metadata mode but never sends SPA_META_Cursor and hides the pointer
-        // from the pixels, so metadata leaves only a drifting dead-reckoned track. Embedded
-        // burns the real pointer into the frames for cursor vision to measure.
-        let all = CursorMode::METADATA | CursorMode::HIDDEN | CursorMode::EMBEDDED;
-        assert_eq!(select_cursor_mode_for(all, true), CursorMode::EMBEDDED);
-        assert_eq!(select_cursor_mode_for(all, false), CursorMode::METADATA);
-        // Without an embedded offer, niri still falls back to the usual preference.
         assert_eq!(
-            select_cursor_mode_for(CursorMode::METADATA | CursorMode::HIDDEN, true),
-            CursorMode::METADATA
+            select_cursor_mode(CursorMode::empty()),
+            CursorMode::EMBEDDED
         );
-    }
-
-    #[test]
-    fn niri_detection_reads_the_socket_and_desktop_name() {
-        use std::ffi::OsStr;
-        assert!(is_niri_desktop(
-            Some(OsStr::new("/run/user/1000/niri.sock")),
-            None
-        ));
-        assert!(!is_niri_desktop(Some(OsStr::new("")), None));
-        assert!(is_niri_desktop(None, Some("niri")));
-        assert!(is_niri_desktop(None, Some("GNOME:niri")));
-        assert!(!is_niri_desktop(None, Some("GNOME")));
-        assert!(!is_niri_desktop(None, None));
     }
 
     #[test]

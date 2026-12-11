@@ -381,6 +381,12 @@ pub enum CursorStyle {
     Soft,
     /// Hollow bone arrow/ring outline only.
     Outline,
+    /// The recorded native OS cursor shape (white fill, dark outline),
+    /// following the telemetry shape track. Shown even when the synthetic
+    /// cursor toggle is off, so turning the synthetic cursor off reveals the
+    /// native cursor instead of no cursor — the recorded pixels never carry
+    /// the native cursor themselves on metadata captures.
+    Native,
 }
 
 /// Keystroke chip classification.
@@ -497,6 +503,16 @@ impl Default for ClipEffects {
             matte: None,
             matte_softness: None,
         }
+    }
+}
+
+impl ClipEffects {
+    /// Whether a cursor overlay is drawn for this clip: the synthetic cursor
+    /// when toggled on, or the recorded native cursor (style [`CursorStyle::Native`])
+    /// even when the synthetic toggle is off.
+    #[must_use]
+    pub fn cursor_visible(&self) -> bool {
+        self.cursor || self.cursor_style == Some(CursorStyle::Native)
     }
 }
 

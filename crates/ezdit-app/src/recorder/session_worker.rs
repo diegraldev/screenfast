@@ -420,6 +420,7 @@ fn consistent_vision_samples(
         x: sample.x,
         y: sample.y,
         confidence: 0.8,
+        shape: sample.shape,
     };
 
     let mut accepted: Vec<ezdit_telemetry::AbsoluteSample> = Vec::new();
@@ -502,6 +503,7 @@ fn apply_cursor_samples(
             // SPA samples with a valid cursor bitmap are exact; position-only samples (no new
             // bitmap) still carry the compositor position but get less trust.
             confidence: if sample.visible { 1.0 } else { 0.65 },
+            shape: sample.shape,
         })
         .collect();
     tracing::info!(
@@ -630,6 +632,7 @@ mod tests {
             screen_x: x * 1920.0,
             screen_y: y * 1080.0,
             visible: true,
+            shape: None,
         }
     }
 

@@ -23,7 +23,7 @@ pub struct CursorMetrics {
     pub hotspot_x: f64,
     /// Hotspot y as a fraction of the sprite.
     pub hotspot_y: f64,
-    /// Style index: 0 precise, 1 soft, 2 outline.
+    /// Style index: 0 precise, 1 soft, 2 outline, 3 native.
     pub style: f32,
     /// Shape index: 0 arrow/pointer, 1 text, 2 crosshair, 3 dot/ring.
     pub shape: f32,
@@ -59,6 +59,9 @@ pub fn cursor_sprite_metrics(
         CursorStyle::Precise => 0.0,
         CursorStyle::Soft => 1.0,
         CursorStyle::Outline => 2.0,
+        // Native: white fill with a dark outline (shader style 3), drawn in
+        // the recorded shape class like the other styles.
+        CursorStyle::Native => 3.0,
     };
     let shape = if theme == 1.0 {
         3.0

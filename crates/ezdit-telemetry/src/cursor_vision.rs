@@ -1,7 +1,8 @@
 //! Cursor vision fallback.
 //!
-//! When the screen is recorded with the pointer baked into the frames (Wayland, where niri emits
-//! no cursor metadata) this module finds it: frame differencing proposes candidate regions, then a
+//! When the screen is recorded with the pointer baked into the frames (embedded portal
+//! cursor mode, where no cursor metadata exists) this module finds it: frame differencing
+//! proposes candidate regions, then a
 //! template bank is matched at several scales with normalized cross-correlation. The bank always
 //! contains the built-in arrow/pointer/I-beam silhouettes, and the Linux capture thread can add
 //! every shape from the active Xcursor theme ([`TemplateBank`]) so resize arrows, the move cross,
@@ -409,6 +410,68 @@ impl TemplateBank {
             return Vec::new();
         };
         resize_image_alpha(image, width, height)
+    }
+
+    /// Classifies a cursor bitmap (straight RGBA8, as sent in `SPA_META_Cursor`
+    /// after channel conversion) against this bank: both the bitmap and every
+    /// bank image are squashed to a 16×16 opaque-luma grid and compared by
+    /// mean squared error over the union of opaque cells. Returns the best
+    /// bank name and that error, or `None` when the bank is empty, the bitmap
+    /// is degenerate, or the best match is too poor to name confidently.
+    /// Squashing both sides equally keeps wide resize glyphs comparable.
+    #[must_use]
+    pub fn classify_rgba(&self, rgba: &[u8], width: u32, height: u32) -> Option<(String, f64)> {
+        if self.images.is_empty() || width == 0 || height == 0 {
+            return None;
+        }
+        if rgba.len() < width as usize * height as usize * 4 {
+            return None;
+        }
+        let bitmap = XcursorImage {
+            name: String::new(),
+            width,
+            height,
+            xhot: 0,
+            yhot: 0,
+            pixels_rgba: rgba.to_vec(),
+        };
+        let (mine, mine_coords) = image_grid(&bitmap, 16, 16);
+        if mine_coords.len() / 2 < 16 {
+            return None;
+        }
+        let mine_opaque: std::collections::HashSet<usize> = mine_coords
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| pair[1] as usize * 16 + pair[0] as usize)
+            .collect();
+        let mut best: Option<(String, f64)> = None;
+        for image in &self.images {
+            let (values, coords) = image_grid(image, 16, 16);
+            if coords.len() / 2 < 16 {
+                continue;
+            }
+            let theirs: std::collections::HashSet<usize> = coords
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| pair[1] as usize * 16 + pair[0] as usize)
+                .collect();
+            let union = mine_opaque.union(&theirs).count().max(1) as f64;
+            let mut error = 0.0_f64;
+            for cell in mine_opaque.union(&theirs) {
+                let diff = f64::from(mine[*cell]) - f64::from(values[*cell]);
+                error += diff * diff;
+            }
+            error /= union;
+            if best.as_ref().is_none_or(|(_, score)| error < *score) {
+                best = Some((image.name.clone(), error));
+            }
+        }
+        // A same-shape bitmap at a different render size scores in the low
+        // hundreds; unrelated glyphs are in the thousands. 2500 (~50 luma RMS)
+        // is a generous ceiling that still rejects non-matches.
+        best.filter(|(_, error)| *error <= 2500.0)
     }
 }
 
@@ -832,6 +895,48 @@ fn build_template(shape: CursorShape, base: BaseShape, scale: f64) -> Template {
     )
 }
 
+/// Area-averages an image's opaque luma into a `width`×`height` grid (a cell
+/// counts when at least a third of its source block is opaque), returning the
+/// grid values plus the opaque cell coordinates.
+fn image_grid(image: &XcursorImage, width: usize, height: usize) -> (Vec<f32>, Vec<i32>) {
+    let (sw, sh) = (image.width as usize, image.height as usize);
+    let mut values = vec![0.0_f32; width * height];
+    let mut coords = Vec::new();
+    for y in 0..height {
+        let src_y0 = y * sh / height;
+        let src_y1 = ((y + 1) * sh).div_ceil(height).max(src_y0 + 1).min(sh);
+        for x in 0..width {
+            let src_x0 = x * sw / width;
+            let src_x1 = ((x + 1) * sw).div_ceil(width).max(src_x0 + 1).min(sw);
+            let mut luma_sum = 0.0_f64;
+            let mut opaque = 0_usize;
+            let mut cells = 0_usize;
+            for sy in src_y0..src_y1 {
+                for sx in src_x0..src_x1 {
+                    cells += 1;
+                    let at = (sy * sw + sx) * 4;
+                    let alpha = image.pixels_rgba.get(at + 3).copied().unwrap_or(0);
+                    if alpha < 64 {
+                        continue;
+                    }
+                    let r = f64::from(image.pixels_rgba.get(at).copied().unwrap_or(0));
+                    let g = f64::from(image.pixels_rgba.get(at + 1).copied().unwrap_or(0));
+                    let b = f64::from(image.pixels_rgba.get(at + 2).copied().unwrap_or(0));
+                    luma_sum += 0.299 * r + 0.587 * g + 0.114 * b;
+                    opaque += 1;
+                }
+            }
+            if cells == 0 || opaque * 3 < cells {
+                continue;
+            }
+            values[y * width + x] = (luma_sum / opaque as f64) as f32;
+            coords.push(x as i32);
+            coords.push(y as i32);
+        }
+    }
+    (values, coords)
+}
+
 /// Builds scaled matcher templates from one loaded theme image. The image is
 /// area-averaged into the template grid the same way the capture working frame
 /// averages blocks (opaque pixels only, at least a third of each block), so a
@@ -854,41 +959,11 @@ fn build_templates_from_image(image: &XcursorImage, bank_index: usize) -> Vec<Te
     for scale in BANK_SCALES {
         let width = (((16.0 * scale) * sw as f64 / longest).round() as usize).max(4);
         let height = (((16.0 * scale) * sh as f64 / longest).round() as usize).max(4);
-        let mut values = vec![0.0_f32; width * height];
-        let mut coords = Vec::new();
-        for y in 0..height {
-            let src_y0 = y * sh / height;
-            let src_y1 = ((y + 1) * sh).div_ceil(height).max(src_y0 + 1).min(sh);
-            for x in 0..width {
-                let src_x0 = x * sw / width;
-                let src_x1 = ((x + 1) * sw).div_ceil(width).max(src_x0 + 1).min(sw);
-                let mut luma_sum = 0.0_f64;
-                let mut opaque = 0_usize;
-                let mut cells = 0_usize;
-                for sy in src_y0..src_y1 {
-                    for sx in src_x0..src_x1 {
-                        cells += 1;
-                        let at = (sy * sw + sx) * 4;
-                        let alpha = image.pixels_rgba.get(at + 3).copied().unwrap_or(0);
-                        if alpha < 64 {
-                            continue;
-                        }
-                        let r = f64::from(image.pixels_rgba.get(at).copied().unwrap_or(0));
-                        let g = f64::from(image.pixels_rgba.get(at + 1).copied().unwrap_or(0));
-                        let b = f64::from(image.pixels_rgba.get(at + 2).copied().unwrap_or(0));
-                        luma_sum += 0.299 * r + 0.587 * g + 0.114 * b;
-                        opaque += 1;
-                    }
-                }
-                if cells == 0 || opaque * 3 < cells {
-                    continue;
-                }
-                values[y * width + x] = (luma_sum / opaque as f64) as f32;
-                coords.push(x as i32);
-                coords.push(y as i32);
-            }
-        }
-        if coords.len() / 2 < 8 {
+        let (values, coords) = image_grid(image, width, height);
+        // Templates with only a handful of opaque cells correlate spuriously
+        // against UI texture; the smallest real glyph (a resize stem) still
+        // has well over 16 cells at scale 0.75.
+        if coords.len() / 2 < 16 {
             continue;
         }
         out.push(finish_template(
@@ -909,9 +984,14 @@ fn build_templates_from_image(image: &XcursorImage, bank_index: usize) -> Vec<Te
 }
 
 /// Template scales for loaded theme shapes, relative to the 16 px base sprite
-/// (so `scale × 16 × factor` stays the full-resolution glyph size). 0.5 covers
-/// hi-dpi downscale of a 24 px theme cursor into the 960 px working frame.
-const BANK_SCALES: [f64; 4] = [0.5, 0.75, 1.0, 1.6];
+/// (so `scale × 16 × factor` stays the full-resolution glyph size). There is
+/// deliberately no 0.5 entry: at the 960 px working width an 8 px template
+/// matches UI corner brackets and scrollbar arrows (`ll_angle`, `top_tee`,
+/// `down-arrow` in Bibata) at 0.84+ — above the 0.8 capture floor — and those
+/// false locks poisoned the track (and the inline erase) in the 01:39 take
+/// after an initial correct lock. The real 24 px glyph at 1920 px capture is
+/// 12 px in the working frame, i.e. scale 0.75.
+const BANK_SCALES: [f64; 3] = [0.75, 1.0, 1.6];
 
 fn build_template_24(
     shape: CursorShape,
@@ -1258,7 +1338,7 @@ fn component_centers(
         let delta = (current.data[index] - previous.data[index]).abs();
         *slot = u8::from(delta > threshold);
     }
-    let mut centers = Vec::new();
+    let mut sized: Vec<(usize, Center)> = Vec::new();
     let mut stack = Vec::new();
     for start in 0..mask.len() {
         if mask[start] != 1 {
@@ -1297,21 +1377,30 @@ fn component_centers(
             }
         }
         if area >= min_area {
-            centers.push(Center {
-                x: sum_x as f64 / area as f64,
-                y: sum_y as f64 / area as f64,
-            });
+            sized.push((
+                area,
+                Center {
+                    x: sum_x as f64 / area as f64,
+                    y: sum_y as f64 / area as f64,
+                },
+            ));
         }
     }
+    // Largest component first: a moving cursor sweeps a glyph-sized component,
+    // while a ticking clock or REC timer produces tiny ones. (The previous
+    // nearest-to-frame-centre order let those tiny churn components crowd the
+    // real cursor out of the truncated candidate list.)
     let center_x = width as f64 / 2.0;
     let center_y = height as f64 / 2.0;
-    centers.sort_by(|a, b| {
-        let da = (a.x - center_x).powi(2) + (a.y - center_y).powi(2);
-        let db = (b.x - center_x).powi(2) + (b.y - center_y).powi(2);
-        da.total_cmp(&db)
+    sized.sort_by(|(area_a, a), (area_b, b)| {
+        area_b.cmp(area_a).then_with(|| {
+            let da = (a.x - center_x).powi(2) + (a.y - center_y).powi(2);
+            let db = (b.x - center_x).powi(2) + (b.y - center_y).powi(2);
+            da.total_cmp(&db)
+        })
     });
-    centers.truncate(max_candidates);
-    centers
+    sized.truncate(max_candidates);
+    sized.into_iter().map(|(_, center)| center).collect()
 }
 
 struct Best {
@@ -1551,6 +1640,8 @@ const MAX_PERSIST_FRAMES: usize = 45;
 /// capture erase floor (0.8) but high enough that a nearby look-alike is not accepted on
 /// position alone; the stationary coast below covers the remaining dips.
 const REACQUIRE_CONFIDENCE: f64 = 0.55;
+/// Acceptance floor for theme-bank matches (see `detect_rgba`).
+const BANK_ACCEPT_FLOOR: f64 = 0.87;
 
 /// Stateful detector used by the cursor-vision worker.
 #[derive(Clone, Debug)]
@@ -1685,6 +1776,25 @@ impl CursorDetector {
         if let Some(last) = last_center {
             centers.push(last);
         }
+        // Reacquisition: a stationary cursor produces no motion component, so
+        // while the detector has never locked (or has been missing for a
+        // while) the motion centres may all be unrelated scene churn and the
+        // only centre that matters is never searched — the detector then
+        // stays blind indefinitely and the native cursor survives in every
+        // frame (the 01:39 take). Periodically add the whole-frame coarse
+        // scan centres alongside, not only when there are no centres at all.
+        let lost =
+            self.last.is_none() || (self.misses >= 8 && (self.misses - 8).is_multiple_of(15));
+        if lost {
+            for center in coarse_centers(&current, &self.templates) {
+                let duplicate = centers.iter().any(|kept: &Center| {
+                    (kept.x - center.x).powi(2) + (kept.y - center.y).powi(2) <= 36.0
+                });
+                if !duplicate {
+                    centers.push(center);
+                }
+            }
+        }
         if centers.is_empty() {
             centers = coarse_centers(&current, &self.templates);
         }
@@ -1702,7 +1812,17 @@ impl CursorDetector {
         let Some((detection, _, winner)) = found else {
             return self.coast(motion_near_last);
         };
-        if detection.confidence >= self.min_confidence {
+        // Bank templates must clear a higher bar than the built-in
+        // silhouettes: exact-glyph matches score 0.88+ even over busy
+        // backgrounds, while sparse corner/tee glyphs match rounded window
+        // corners at ~0.80 — right at the capture floor — and a false lock
+        // there erases (and anchors telemetry) at the wrong place.
+        let floor = if detection.bank_index.is_some() {
+            self.min_confidence.max(BANK_ACCEPT_FLOOR)
+        } else {
+            self.min_confidence
+        };
+        if detection.confidence >= floor {
             self.misses = 0;
             self.last_template = Some(winner);
             self.last = Some(detection.clone());
@@ -2357,6 +2477,91 @@ mod tests {
         assert_eq!(
             detector3.detect_rgba(&empty.data, empty.width, empty.height),
             None
+        );
+    }
+
+    #[test]
+    fn bank_classifies_spa_bitmaps_by_shape() {
+        let arrow = image_from_art24("left_ptr", &BIBATA_24, 5, 1);
+        let text = image_from_art24("xterm", &BIBATA_TEXT_24, 12, 12);
+        let bank = TemplateBank::from_images(vec![arrow.clone(), text.clone()]);
+        let hit = bank
+            .classify_rgba(&arrow.pixels_rgba, arrow.width, arrow.height)
+            .expect("arrow bitmap classifies");
+        assert_eq!(hit.0, "left_ptr");
+        assert_eq!(classify_cursor_name(&hit.0), ezdit_core::CursorShape::Arrow);
+        let hit = bank
+            .classify_rgba(&text.pixels_rgba, text.width, text.height)
+            .expect("text bitmap classifies");
+        assert_eq!(hit.0, "xterm");
+        assert_eq!(classify_cursor_name(&hit.0), ezdit_core::CursorShape::Text);
+        // Fully transparent bitmap: nothing to name.
+        assert_eq!(bank.classify_rgba(&vec![0_u8; 24 * 24 * 4], 24, 24), None);
+        assert_eq!(bank.classify_rgba(&[], 0, 0), None);
+    }
+
+    #[test]
+    fn detector_reacquires_a_stationary_cursor_behind_scene_churn() {
+        // Regression (01:39 take): with no lock yet, unrelated motion centres
+        // (here a large moving block) filled the candidate list, a stationary
+        // cursor produced no motion of its own, and the coarse whole-frame
+        // scan never ran — the detector stayed blind and the native cursor
+        // survived in every forwarded frame.
+        let mut detector = CursorDetector::new(CursorVisionOptions {
+            min_confidence: 0.8,
+            ..CursorVisionOptions::default()
+        });
+        let mut frame = bibata_frame();
+        assert_eq!(
+            detector.detect_rgba(&frame.data, frame.width, frame.height),
+            None
+        );
+        let mut found = None;
+        for step in 0..4_usize {
+            frame = bibata_frame();
+            // Large uniform block sweeping the middle rows: motion churn that
+            // is not cursor-shaped (zero template variance).
+            let bx = 700 + step * 120;
+            for y in 400..560 {
+                for x in bx..bx + 220 {
+                    let index = (y * frame.width + x) * 4;
+                    frame.data[index..index + 4].copy_from_slice(&[128, 128, 128, 255]);
+                }
+            }
+            draw_glyph_24(&mut frame, &BIBATA_24, 400, 240);
+            if let Some(detection) = detector.detect_rgba(&frame.data, frame.width, frame.height) {
+                found = Some(detection);
+                break;
+            }
+        }
+        let detection = found.expect("stationary cursor reacquired behind churn");
+        assert!(
+            (detection.x * 1920.0 - 405.0).abs() < 8.0,
+            "x {}",
+            detection.x * 1920.0
+        );
+        assert!(
+            (detection.y * 1080.0 - 241.0).abs() < 8.0,
+            "y {}",
+            detection.y * 1080.0
+        );
+    }
+
+    #[test]
+    fn no_tiny_bank_templates_match_ui_corners() {
+        // The 0.5-scale (8 px) bank templates matched window corners at >0.84
+        // in the regressed take; the bank must not build templates that small.
+        let bank = Arc::new(TemplateBank::from_images(vec![image_from_art24(
+            "ll_angle", &BIBATA_24, 5, 1,
+        )]));
+        let detector = CursorDetector::with_template_bank(CursorVisionOptions::default(), bank);
+        assert!(
+            detector
+                .templates
+                .iter()
+                .filter(|template| template.bank_index.is_some())
+                .all(|template| template.width >= 10 && template.height >= 10),
+            "bank templates must stay glyph-sized"
         );
     }
 

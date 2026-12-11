@@ -9,8 +9,9 @@
 //! Cursor metadata (`SPA_META_Cursor`) is read on the same pass and pushed into
 //! [`CursorTelemetry`]. Presses never come from here: the portal describes position only.
 //!
-//! Compositors that negotiate metadata mode but never send the meta (niri) leave the cursor
-//! burned into the pixels, so converted frames are also handed to a cursor-vision thread
+//! Compositors that negotiate metadata mode but never send the meta leave the cursor
+//! burned into the pixels (embedded mode), so converted frames are also handed to a
+//! cursor-vision thread
 //! (latest-frame mailbox, every frame) whose detections land in the same telemetry handle. Hand-off
 //! stops permanently once a real SPA sample arrives, so compositors that do emit metadata pay
 //! nothing beyond one emptiness check per frame. In embedded mode the editor draws its own
@@ -121,6 +122,7 @@ fn vision_loop(
                         screen_x: detection.x * f64::from(width),
                         screen_y: detection.y * f64::from(height),
                         visible: true,
+                        shape: Some(detection.shape),
                     });
                 }
             }
@@ -246,6 +248,12 @@ struct Shared {
     last_vision_at: f64,
     logged_first_cursor: bool,
     logged_no_cursor_meta: bool,
+    /// Theme bank for classifying `SPA_META_Cursor` bitmaps into shapes.
+    cursor_bank: Option<Arc<ezdit_telemetry::TemplateBank>>,
+    /// Most recent shape classified from a cursor bitmap; carried onto
+    /// position-only buffers (which arrive with `bitmap_offset == 0`).
+    last_cursor_shape: Option<ezdit_core::CursorShape>,
+    logged_first_bitmap: bool,
 }
 
 impl Shared {
@@ -377,6 +385,9 @@ fn run(
         last_vision_at: f64::NEG_INFINITY,
         logged_first_cursor: false,
         logged_no_cursor_meta: false,
+        cursor_bank: options.cursor_bank.clone(),
+        last_cursor_shape: None,
+        logged_first_bitmap: false,
     }));
     let sink = Arc::new(Mutex::new(sink));
 
@@ -407,7 +418,7 @@ fn run(
         }
     };
 
-    let (Some(format_bytes), Some(meta_bytes)) = (build_format_pod(frame_rate), build_meta_pod())
+    let (Some(format_bytes), Some(meta_bytes)) = (build_format_pod(frame_rate), build_meta_pods())
     else {
         let _ = ready.send(Err(CaptureError::Start {
             message: "the screen stream could not describe its video format; try another screen."
@@ -415,21 +426,31 @@ fn run(
         }));
         return;
     };
-    let (Some(format_pod), Some(meta_pod)) = (
-        pw::spa::pod::Pod::from_bytes(&format_bytes),
-        pw::spa::pod::Pod::from_bytes(&meta_bytes),
-    ) else {
+    let Some(format_pod) = pw::spa::pod::Pod::from_bytes(&format_bytes) else {
         let _ = ready.send(Err(CaptureError::Start {
             message: "the screen stream could not describe its video format; try another screen."
                 .to_owned(),
         }));
         return;
     };
+    let meta_pods: Vec<&pw::spa::pod::Pod> = meta_bytes
+        .iter()
+        .filter_map(|bytes| pw::spa::pod::Pod::from_bytes(bytes))
+        .collect();
+    if meta_pods.len() != meta_bytes.len() {
+        let _ = ready.send(Err(CaptureError::Start {
+            message: "the screen stream could not describe its video format; try another screen."
+                .to_owned(),
+        }));
+        return;
+    }
+    let mut connect_params: Vec<&pw::spa::pod::Pod> = vec![format_pod];
+    connect_params.extend(meta_pods);
     if let Err(error) = stream.connect(
         pw::spa::utils::Direction::Input,
         Some(node_id),
         pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
-        &mut [format_pod, meta_pod],
+        &mut connect_params,
     ) {
         let _ = ready.send(Err(pipewire_error("the screen stream", &error)));
         return;
@@ -468,6 +489,8 @@ fn run(
             state.last_vision_at = f64::NEG_INFINITY;
             state.logged_first_cursor = false;
             state.logged_no_cursor_meta = false;
+            state.last_cursor_shape = None;
+            state.logged_first_bitmap = false;
             state.cursor.begin_take();
             state.cursor_detector.reset();
             state.prev_erased_rgba.clear();
@@ -574,6 +597,27 @@ fn process_buffer(
                 state.logged_first_cursor = true;
                 info!(x, y, "first SPA_META_Cursor sample received");
             }
+            // A fresh bitmap (producer sets bitmap_offset only when the cursor
+            // appearance changed) names the current shape; position-only
+            // buffers carry the last classified shape forward.
+            if let Some(shape) = classify_cursor_bitmap(state.cursor_bank.as_deref(), meta) {
+                state.last_cursor_shape = Some(shape);
+            }
+            if meta.bitmap().is_some_and(|bitmap| bitmap.is_valid()) && !state.logged_first_bitmap {
+                state.logged_first_bitmap = true;
+                let hotspot = meta.hotspot();
+                if let Some(bitmap) = meta.bitmap() {
+                    let size = bitmap.size();
+                    info!(
+                        hotspot_x = hotspot.x,
+                        hotspot_y = hotspot.y,
+                        bitmap_w = size.width,
+                        bitmap_h = size.height,
+                        shape = ?state.last_cursor_shape,
+                        "first SPA_META_Cursor bitmap received"
+                    );
+                }
+            }
             state.cursor.push(CursorSample {
                 t,
                 x,
@@ -581,6 +625,7 @@ fn process_buffer(
                 screen_x,
                 screen_y,
                 visible: meta.is_valid(),
+                shape: state.last_cursor_shape,
             });
         }
     }
@@ -700,6 +745,7 @@ fn process_buffer(
                 screen_x: tip_x,
                 screen_y: tip_y,
                 visible: true,
+                shape: Some(detection.shape),
             });
             // Size the mask to the matched glyph: template width/height are working-frame
             // pixels at the 960 px width, so full-res glyph ≈ working size × factor.
@@ -800,6 +846,75 @@ fn process_buffer(
     }
 }
 
+/// Converts a `SPA_META_Cursor` bitmap to tightly packed straight RGBA.
+/// Handles the 4-byte formats producers actually send (niri sends BGRA);
+/// `x` padding bytes read as opaque. Returns `None` for other formats,
+/// negative-stride (bottom-up) bitmaps, or implausible dimensions.
+fn bitmap_to_rgba(bitmap: &pw::spa::buffer::meta::MetaBitmap) -> Option<(Vec<u8>, u32, u32)> {
+    use pw::spa::param::video::VideoFormat;
+    let size = bitmap.size();
+    let (width, height) = (size.width, size.height);
+    if width == 0 || height == 0 || width > 1024 || height > 1024 {
+        return None;
+    }
+    let stride = bitmap.stride();
+    if stride <= 0 || (stride as u32) < width * 4 {
+        return None;
+    }
+    // Channel indices of R, G, B, A within each 4-byte pixel, by format name
+    // (SPA format names spell the in-memory byte order).
+    let (r, g, b, a): (usize, usize, usize, Option<usize>) = match bitmap.format() {
+        VideoFormat::BGRA => (2, 1, 0, Some(3)),
+        VideoFormat::BGRx => (2, 1, 0, None),
+        VideoFormat::RGBA => (0, 1, 2, Some(3)),
+        VideoFormat::RGBx => (0, 1, 2, None),
+        VideoFormat::ARGB => (1, 2, 3, Some(0)),
+        VideoFormat::ABGR => (3, 2, 1, Some(0)),
+        VideoFormat::xRGB => (1, 2, 3, None),
+        VideoFormat::xBGR => (3, 2, 1, None),
+        _ => return None,
+    };
+    let data = bitmap.bitmap_data()?;
+    let stride = stride as usize;
+    if data.len() < stride * height as usize {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for row in data.chunks(stride).take(height as usize) {
+        if row.len() < width as usize * 4 {
+            break;
+        }
+        for pixel in row[..width as usize * 4].as_chunks::<4>().0 {
+            rgba.push(pixel[r]);
+            rgba.push(pixel[g]);
+            rgba.push(pixel[b]);
+            rgba.push(a.map_or(255, |alpha| pixel[alpha]));
+        }
+    }
+    if rgba.len() == width as usize * height as usize * 4 {
+        Some((rgba, width, height))
+    } else {
+        None
+    }
+}
+
+/// Names the cursor shape in a fresh `SPA_META_Cursor` bitmap by matching it
+/// against the active theme bank. `None` when the buffer carries no new
+/// bitmap, no bank is loaded, or the bitmap matches nothing confidently.
+fn classify_cursor_bitmap(
+    bank: Option<&ezdit_telemetry::TemplateBank>,
+    meta: &pw::spa::buffer::meta::MetaCursor,
+) -> Option<ezdit_core::CursorShape> {
+    let bank = bank?;
+    let bitmap = meta.bitmap()?;
+    if !bitmap.is_valid() {
+        return None;
+    }
+    let (rgba, width, height) = bitmap_to_rgba(bitmap)?;
+    let (name, _error) = bank.classify_rgba(&rgba, width, height)?;
+    Some(ezdit_telemetry::classify_cursor_name(&name))
+}
+
 /// Serialises the format pod that asks the manager for BGRx at the requested rate.
 fn build_format_pod(frame_rate: f64) -> Option<Vec<u8>> {
     use pw::spa::param::format::FormatProperties;
@@ -850,13 +965,39 @@ fn build_format_pod(frame_rate: f64) -> Option<Vec<u8>> {
     serialise_pod(pw::spa::pod::Value::Object(format))
 }
 
-/// Serialises the metadata pod that asks for cursor and PTS metadata on every buffer.
-fn build_meta_pod() -> Option<Vec<u8>> {
-    use pw::spa::pod::{Property, Value};
-    use pw::spa::sys;
-    use pw::spa::utils::{Id, SpaTypes};
+/// Cursor meta size that holds the cursor struct, the bitmap struct and a
+/// `width`×`height` RGBA bitmap — OBS Studio's `CURSOR_META_SIZE`.
+/// The bitmap follows `spa_meta_cursor` in the same allocation, so asking for
+/// merely `sizeof(spa_meta_cursor)` (the previous value) leaves no room for
+/// it: producers that honour the negotiated size then never attach a usable
+/// `SPA_META_Cursor`, which is why niri metadata mode showed no samples.
+const fn cursor_meta_size(width: i32, height: i32) -> i32 {
+    (std::mem::size_of::<pw::spa::sys::spa_meta_cursor>()
+        + std::mem::size_of::<pw::spa::sys::spa_meta_bitmap>()
+        + (width * height * 4) as usize) as i32
+}
 
-    let metas = pw::spa::pod::object!(
+/// `(default, min, max)` cursor meta sizes negotiated with the producer,
+/// matching OBS Studio: prefer room for a 64×64 cursor, accept anything from
+/// a 1×1 placeholder up to 1024×1024.
+const fn cursor_meta_range() -> (i32, i32, i32) {
+    (
+        cursor_meta_size(64, 64),
+        cursor_meta_size(1, 1),
+        cursor_meta_size(1024, 1024),
+    )
+}
+
+/// Serialises the metadata pods that ask for header and cursor metadata on
+/// every buffer: one `ObjectParamMeta` per meta type, as OBS Studio sends.
+/// (A single object carrying two `SPA_PARAM_META_type`/`size` pairs is not
+/// reliably parsed by producers — property lookup finds the first pair.)
+fn build_meta_pods() -> Option<Vec<Vec<u8>>> {
+    use pw::spa::pod::{ChoiceValue, Property, Value};
+    use pw::spa::sys;
+    use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Id, SpaTypes};
+
+    let header = pw::spa::pod::object!(
         SpaTypes::ObjectParamMeta,
         pw::spa::param::ParamType::Meta,
         Property::new(
@@ -867,16 +1008,27 @@ fn build_meta_pod() -> Option<Vec<u8>> {
             sys::SPA_PARAM_META_size,
             Value::Int(std::mem::size_of::<sys::spa_meta_header>() as i32)
         ),
+    );
+    let (default, min, max) = cursor_meta_range();
+    let cursor = pw::spa::pod::object!(
+        SpaTypes::ObjectParamMeta,
+        pw::spa::param::ParamType::Meta,
         Property::new(
             sys::SPA_PARAM_META_type,
             Value::Id(Id(sys::SPA_META_Cursor))
         ),
         Property::new(
             sys::SPA_PARAM_META_size,
-            Value::Int(std::mem::size_of::<sys::spa_meta_cursor>() as i32)
+            Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range { default, min, max },
+            )))
         ),
     );
-    serialise_pod(pw::spa::pod::Value::Object(metas))
+    Some(vec![
+        serialise_pod(pw::spa::pod::Value::Object(header))?,
+        serialise_pod(pw::spa::pod::Value::Object(cursor))?,
+    ])
 }
 
 /// Serialises one pod, returning the raw bytes the connection call borrows.
@@ -907,5 +1059,38 @@ fn pipewire_error(action: &str, error: &pw::Error) -> CaptureError {
         message: format!(
             "{action} could not start: {error}. Restart your desktop session and try again."
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_meta_range_matches_obs_and_fits_niri() {
+        // OBS Studio: CHOICE_RANGE(CURSOR_META_SIZE(64,64), (1,1), (1024,1024)).
+        assert_eq!(cursor_meta_range().0, cursor_meta_size(64, 64));
+        assert_eq!(cursor_meta_range().1, cursor_meta_size(1, 1));
+        assert_eq!(cursor_meta_range().2, cursor_meta_size(1024, 1024));
+        // niri 26.04 offers a fixed Int of cursor+bitmap+384*384*4; the
+        // negotiated range must contain it so fixation can pick it.
+        let niri = cursor_meta_size(384, 384);
+        let (_, min, max) = cursor_meta_range();
+        assert!(
+            min <= niri && niri <= max,
+            "niri meta {niri} outside {min}..={max}"
+        );
+        // And it must be far larger than the old struct-only request.
+        assert!(niri > std::mem::size_of::<pw::spa::sys::spa_meta_cursor>() as i32);
+    }
+
+    #[test]
+    fn meta_pods_are_separate_parseable_objects() {
+        let pods = build_meta_pods().expect("meta pods serialise");
+        assert_eq!(pods.len(), 2, "one pod per meta type, like OBS");
+        for bytes in &pods {
+            assert!(pw::spa::pod::Pod::from_bytes(bytes).is_some());
+        }
+        assert_ne!(pods[0], pods[1]);
     }
 }

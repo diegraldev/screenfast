@@ -1084,8 +1084,9 @@ fn parse_cursor_style(raw: &str) -> Result<CursorStyle, CliError> {
         "precise" => Ok(CursorStyle::Precise),
         "soft" | "soft-dot" | "dot" => Ok(CursorStyle::Soft),
         "outline" => Ok(CursorStyle::Outline),
+        "native" => Ok(CursorStyle::Native),
         other => Err(usage(format!(
-            "--style must be precise, soft or outline, got `{other}`"
+            "--style must be precise, soft, outline or native, got `{other}`"
         ))),
     }
 }

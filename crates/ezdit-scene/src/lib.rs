@@ -460,7 +460,7 @@ impl SceneBuilder {
                 if layer.opacity <= 0.0 {
                     continue;
                 }
-                if clip.effects.cursor {
+                if clip.effects.cursor_visible() {
                     scene.cursor_enabled = true;
                 }
                 scene.blackout = scene

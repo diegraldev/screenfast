@@ -9,6 +9,7 @@ const STYLES: &[(&str, &str)] = &[
     ("precise", "Precise"),
     ("soft", "Soft dot"),
     ("outline", "Outline"),
+    ("native", "Native"),
 ];
 
 fn style_index(style: CursorStyle) -> usize {
@@ -16,6 +17,7 @@ fn style_index(style: CursorStyle) -> usize {
         CursorStyle::Precise => 0,
         CursorStyle::Soft => 1,
         CursorStyle::Outline => 2,
+        CursorStyle::Native => 3,
     }
 }
 
@@ -23,6 +25,7 @@ fn style_at(index: usize) -> CursorStyle {
     match index {
         1 => CursorStyle::Soft,
         2 => CursorStyle::Outline,
+        3 => CursorStyle::Native,
         _ => CursorStyle::Precise,
     }
 }
