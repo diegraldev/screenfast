@@ -714,7 +714,9 @@ mod tests {
     #[test]
     fn yt_dlp_args_match_the_documented_commands() {
         let dir = Path::new("/tmp/ezdit-test");
-        let template = "/tmp/ezdit-test/%(title).80s.%(ext)s";
+        // Join the filename the same way `output_template` does so the expected separator
+        // follows the host OS (`\` on Windows, `/` elsewhere).
+        let template = dir.join("%(title).80s.%(ext)s").display().to_string();
         assert_eq!(
             build_yt_dlp_args("https://youtu.be/abc", dir, Mode::Video),
             vec![
@@ -725,7 +727,7 @@ mod tests {
                 "--no-playlist",
                 "--no-part",
                 "-o",
-                template,
+                template.as_str(),
                 "--print",
                 "after_move:filepath",
                 "https://youtu.be/abc",
@@ -744,7 +746,7 @@ mod tests {
                 "--no-playlist",
                 "--no-part",
                 "-o",
-                template,
+                template.as_str(),
                 "--print",
                 "after_move:filepath",
                 "https://youtu.be/abc",

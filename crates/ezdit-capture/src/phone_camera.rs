@@ -47,6 +47,14 @@ const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// Window over which the live frame rate is measured.
 const FPS_WINDOW: Duration = Duration::from_secs(2);
+/// Per-read socket timeout for pairing clients.
+///
+/// `stop` normally wakes a blocked reader by shutting its socket down, but that is not
+/// guaranteed to interrupt a read parked inside the TLS record layer on every platform (Windows
+/// CI left the WebSocket thread blocked until the client disconnected). Reads retry this timeout
+/// while the server is running, so an idle or slow phone link is never dropped; it only bounds
+/// how long a stopped server waits for its connection threads.
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Whether `device_id` names the virtual phone camera.
 #[must_use]
@@ -510,7 +518,9 @@ impl PhoneCameraServer {
     /// Stops the server immediately: sets the stop flag, wakes the blocking accept with a
     /// loopback connection, shuts down every live client socket (waking threads blocked in
     /// `read`), then joins the accept thread and waits on a condvar until the last client
-    /// thread has exited. No leaked threads and no open port on return. Idempotent.
+    /// thread has exited. A client reader that survives its socket shutdown is bounded by
+    /// [`CLIENT_READ_TIMEOUT`], so the wait normally ends in milliseconds. No leaked threads
+    /// and no open port on return. Idempotent.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Ok(mut shared) = self.shared.lock() {
@@ -539,6 +549,10 @@ impl PhoneCameraServer {
             while *count > 0 {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
+                    tracing::debug!(
+                        clients = *count,
+                        "phone camera stopped with a connection thread still winding down"
+                    );
                     break;
                 }
                 match condvar.wait_timeout(count, remaining) {
@@ -944,20 +958,62 @@ fn accept_loop(
     }
 }
 
-/// Reads one byte (blocking; a socket shutdown during `stop` surfaces as EOF/error here).
-fn read_byte<S: Read>(stream: &mut S) -> std::io::Result<Option<u8>> {
+/// Whether an I/O error is the configured [`CLIENT_READ_TIMEOUT`] firing.
+///
+/// Unix reports a socket read timeout as `WouldBlock`; Windows reports `TimedOut`. rustls passes
+/// both through unchanged from the record layer.
+fn is_read_timeout(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// Reads one byte, retrying read timeouts until the server stops or the peer closes.
+fn read_byte<S: Read>(stream: &mut S, stop: &AtomicBool) -> std::io::Result<Option<u8>> {
     let mut byte = [0_u8; 1];
-    match stream.read(&mut byte) {
-        Ok(1) => Ok(Some(byte[0])),
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => read_byte(stream),
-        Err(error) => Err(error),
+    loop {
+        match stream.read(&mut byte) {
+            Ok(1) => return Ok(Some(byte[0])),
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if is_read_timeout(&error) => {
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
+}
+
+/// Fills `buf` completely, retrying read timeouts until the server stops or the peer closes.
+fn read_exact_until_stopped<S: Read>(
+    stream: &mut S,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+) -> Option<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => return None,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if is_read_timeout(&error) => {
+                if stop.load(Ordering::SeqCst) {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(())
 }
 
 /// Serves one TLS connection: the pairing page, the WebSocket upgrade, or a plain rejection.
 /// The socket is registered first so `stop` can shut it down and wake this thread's blocking
-/// reads immediately; registration is dropped on every exit path via the wrapper below.
+/// reads immediately; registration is dropped on every exit path via the wrapper below. A read
+/// timeout additionally bounds how long a reader parked in the TLS layer can outlive `stop`.
 fn serve_connection(
     stream: TcpStream,
     config: Arc<rustls::ServerConfig>,
@@ -969,6 +1025,7 @@ fn serve_connection(
         state.register_client(&stream);
     }
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
     serve_connection_inner(stream, config, &shared, &stop);
     if let (Some(peer), Ok(mut state)) = (peer, shared.lock()) {
         state.unregister_client(peer);
@@ -986,7 +1043,7 @@ fn serve_connection_inner(
         return;
     };
     let mut stream = rustls::StreamOwned::new(tls, stream);
-    let Some(head) = read_http_head(&mut stream) else {
+    let Some(head) = read_http_head(&mut stream, stop) else {
         return;
     };
     let (request_line, headers) = parse_head(&head);
@@ -1047,10 +1104,10 @@ fn serve_connection_inner(
 }
 
 /// Reads one HTTP request head (request line + headers) up to the blank line.
-fn read_http_head<S: Read>(stream: &mut S) -> Option<String> {
+fn read_http_head<S: Read>(stream: &mut S, stop: &AtomicBool) -> Option<String> {
     let mut head = Vec::with_capacity(1024);
     while head.len() < MAX_HEADER_BYTES {
-        match read_byte(stream) {
+        match read_byte(stream, stop) {
             Ok(Some(byte)) => {
                 head.push(byte);
                 if head.ends_with(b"\r\n\r\n") || head.ends_with(b"\n\n") {
@@ -1086,22 +1143,26 @@ struct WsFrame {
 }
 
 /// Reads one masked client frame into the reused `payload` buffer, or `None` on
-/// EOF/shutdown/oversized payload. Blocking reads only: `stop` wakes the thread by shutting
-/// the socket down, never by polling.
-fn read_ws_frame<S: Read>(stream: &mut S, payload: &mut Vec<u8>) -> Option<WsFrame> {
+/// EOF/shutdown/oversized payload. Reads block and only retry the configured timeout so `stop`
+/// reclaims the thread even if the socket shutdown does not wake a reader parked in the TLS layer.
+fn read_ws_frame<S: Read>(
+    stream: &mut S,
+    payload: &mut Vec<u8>,
+    stop: &AtomicBool,
+) -> Option<WsFrame> {
     let mut head = [0_u8; 2];
-    stream.read_exact(&mut head).ok()?;
+    read_exact_until_stopped(stream, &mut head, stop)?;
     let fin = head[0] & 0x80 != 0;
     let opcode = head[0] & 0x0F;
     let masked = head[1] & 0x80 != 0;
     let mut len = u64::from(head[1] & 0x7F);
     if len == 126 {
         let mut ext = [0_u8; 2];
-        stream.read_exact(&mut ext).ok()?;
+        read_exact_until_stopped(stream, &mut ext, stop)?;
         len = u64::from(u16::from_be_bytes(ext));
     } else if len == 127 {
         let mut ext = [0_u8; 8];
-        stream.read_exact(&mut ext).ok()?;
+        read_exact_until_stopped(stream, &mut ext, stop)?;
         len = u64::from_be_bytes(ext);
     }
     if len > MAX_FRAME_BYTES as u64 {
@@ -1109,12 +1170,12 @@ fn read_ws_frame<S: Read>(stream: &mut S, payload: &mut Vec<u8>) -> Option<WsFra
     }
     let mut mask = [0_u8; 4];
     if masked {
-        stream.read_exact(&mut mask).ok()?;
+        read_exact_until_stopped(stream, &mut mask, stop)?;
     }
     payload.clear();
     payload.resize(len as usize, 0);
     if !payload.is_empty() {
-        stream.read_exact(payload).ok()?;
+        read_exact_until_stopped(stream, payload, stop)?;
     }
     if masked {
         for (index, byte) in payload.iter_mut().enumerate() {
@@ -1153,7 +1214,7 @@ fn websocket_loop<S: Read + Write>(stream: &mut S, shared: &Arc<Mutex<Shared>>, 
     let mut payload: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut fragments: Vec<u8> = Vec::with_capacity(64 * 1024);
     while !stop.load(Ordering::SeqCst) {
-        let Some(frame) = read_ws_frame(stream, &mut payload) else {
+        let Some(frame) = read_ws_frame(stream, &mut payload, stop) else {
             break;
         };
         match frame.opcode {

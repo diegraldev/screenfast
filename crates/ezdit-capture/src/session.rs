@@ -2571,15 +2571,42 @@ mod tests {
         };
         session.start(&options).expect("start");
         assert_eq!(session.snapshot().phase, RecorderPhase::Recording);
+        // Telemetry starts when the start gate opens on the first captured frame (or its
+        // timeout), not when the take is armed: deliver the screen frame that opens it.
+        if let Some(sink) = env.sink.lock().expect("sink").as_mut() {
+            sink(CapturedFrame {
+                timestamp: env.clock.now(),
+                width: 64,
+                height: 36,
+                kind: AssetKind::Screen,
+                rgba: vec![1, 2, 3, 4],
+            });
+        }
+        session.tick().expect("tick");
+        assert_eq!(
+            session.snapshot().phase,
+            RecorderPhase::Recording,
+            "a telemetry failure never cancels the take"
+        );
         // Linux input capture often lacks group/evdev access; that degradation stays quiet so a
         // take is never interrupted by a permission nag. Other platforms keep the warning.
-        if cfg!(not(target_os = "linux")) {
+        if cfg!(target_os = "linux") {
+            assert!(
+                !session
+                    .snapshot()
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("telemetry")),
+                "Linux input telemetry degrades without a warning"
+            );
+        } else {
             assert!(
                 session
                     .snapshot()
                     .warnings
                     .iter()
-                    .any(|warning| warning.contains("telemetry"))
+                    .any(|warning| warning.contains("telemetry")),
+                "the telemetry failure is surfaced as a warning"
             );
         }
         session.cancel().expect("cancel");

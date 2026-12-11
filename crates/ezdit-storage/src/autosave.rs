@@ -271,6 +271,8 @@ mod tests {
         let saved = Arc::new(Mutex::new(Vec::<String>::new()));
         let in_write = Arc::new(AtomicBool::new(false));
         let overlap = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = mpsc::channel::<String>();
+        let (done_tx, done_rx) = mpsc::channel::<String>();
 
         let sink = Arc::clone(&saved);
         let flag = Arc::clone(&in_write);
@@ -280,19 +282,39 @@ mod tests {
                 if flag.swap(true, Ordering::SeqCst) {
                     raced.store(true, Ordering::SeqCst);
                 }
+                let _ = started_tx.send(project.name.clone());
                 thread::sleep(Duration::from_millis(40));
                 sink.lock().expect("sink").push(project.name.clone());
                 flag.store(false, Ordering::SeqCst);
+                let _ = done_tx.send(project.name.clone());
                 Ok(())
             },
             Duration::from_millis(10),
         )
         .expect("autosave");
 
+        // Queue the second snapshot only once the first write is actually running. A fixed sleep
+        // is inherently racy: it can land inside the debounce window (both snapshots coalesce into
+        // "second") or expire before the worker thread is scheduled (only "first" is written).
         _autosave.schedule(Arc::new(project("first")));
-        thread::sleep(Duration::from_millis(25));
+        let first_started = started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first write starts");
+        assert_eq!(first_started, "first");
+
         _autosave.schedule(Arc::new(project("second")));
-        thread::sleep(Duration::from_millis(180));
+        let first_done = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first write finishes");
+        assert_eq!(first_done, "first");
+        let second_started = started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the second write starts");
+        assert_eq!(second_started, "second");
+        let second_done = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the second write finishes");
+        assert_eq!(second_done, "second");
 
         let names = saved.lock().expect("saved").clone();
         assert_eq!(names, vec!["first".to_owned(), "second".to_owned()]);

@@ -988,6 +988,7 @@ mod tests {
         let project = Arc::new(store.project().clone());
         let surface = rune::NativeSurface::new();
         let mut renderer = PreviewRenderer::new();
+        let software = software_adapter();
         // Warm up shader compilation and texture uploads.
         for step in 0..3 {
             renderer
@@ -1015,11 +1016,29 @@ mod tests {
         }
         let average = started.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
         // Debug builds run the compositor unoptimised; the release budget is the card's 16.6 ms.
-        let budget = if cfg!(debug_assertions) { 60.0 } else { 16.6 };
+        // A CPU rasteriser (WARP on Windows CI, lavapipe/SwiftShader elsewhere) has no frame-rate
+        // contract at all and runs at a few hundred milliseconds per frame, so it only gets a
+        // runaway-regression guard; the real 60 fps budget stays on hardware adapters.
+        let budget = if software {
+            1000.0
+        } else if cfg!(debug_assertions) {
+            60.0
+        } else {
+            16.6
+        };
         assert!(
             average < budget,
-            "average frame took {average:.2} ms, budget {budget:.1} ms"
+            "average frame took {average:.2} ms, budget {budget:.1} ms (software adapter: {software})"
         );
+    }
+
+    /// Whether [`PreviewRenderer`]'s worker will pick a CPU adapter.
+    ///
+    /// The worker uses [`GpuContext::new`] and only falls back to `new_software` when that fails,
+    /// so probing the same constructor reports the adapter the measurement actually runs on.
+    /// [`GpuContext::summary`] ends with `", Cpu)"` for software device types.
+    fn software_adapter() -> bool {
+        GpuContext::new().map_or(true, |gpu| gpu.summary.ends_with(", Cpu)"))
     }
 
     #[test]
