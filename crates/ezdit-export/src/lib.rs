@@ -1110,6 +1110,7 @@ fn render_video_inner(
     let canvas_width = f64::from(project.canvas.width.max(1));
     let canvas_height = f64::from(project.canvas.height.max(1));
     let zoom_plan = ZoomPlan {
+        default_effect: project.zoom_effect(),
         segments: project.zooms.clone().unwrap_or_default(),
         keyframes: Vec::new(),
         duration: project.duration(),
@@ -1146,6 +1147,9 @@ fn render_video_inner(
             velocity_x: 0.0,
             velocity_y: 0.0,
             velocity_scale: 0.0,
+            tilt_x: camera_state.tilt_x,
+            tilt_y: camera_state.tilt_y,
+            perspective: camera_state.perspective,
         });
         let spotlight =
             (camera_state.spotlight.intensity > 0.0).then_some(ezdit_scene::ZoomSpotlightSample {

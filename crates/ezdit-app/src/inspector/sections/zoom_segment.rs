@@ -1,6 +1,6 @@
 //! Zoom segment card: scale, focus, ease and spotlight for the selected Effects block.
 
-use ezdit_model::{ZoomEase, ZoomFocusMode, ZoomId, ZoomSegment};
+use ezdit_model::{ZoomEase, ZoomEffect, ZoomFocusMode, ZoomId, ZoomSegment};
 use rune::{El, col, row};
 
 use super::super::pure;
@@ -11,6 +11,15 @@ const EASES: &[(&str, &str)] = &[
     ("spring", "Spring"),
     ("ease", "Smooth"),
     ("linear", "Linear"),
+];
+
+const EFFECTS: &[(&str, &str)] = &[
+    ("inherit", "Inherit"),
+    ("classic", "Classic"),
+    ("tilt-3d", "Tilt 3D"),
+    ("dynamic-3d", "Dynamic 3D"),
+    ("dolly", "Dolly"),
+    ("float", "Float"),
 ];
 
 fn ease_index(ease: ZoomEase) -> usize {
@@ -114,6 +123,29 @@ pub fn view<S: Host>(state: &S, segment: &ZoomSegment) -> El {
         move |s, value| {
             update(s, &focus_y_id, "Zoom focus", |segment| {
                 segment.focus.y = value / 100.0;
+            });
+        },
+    );
+
+    let effect_index = segment.effect.map_or(0, |effect| {
+        ZoomEffect::ALL
+            .iter()
+            .position(|candidate| *candidate == effect)
+            .map_or(0, |position| position + 1)
+    });
+    let effect_id = id.clone();
+    let effect_tabs = widgets::tabs(
+        state,
+        "zoom-segment/effect",
+        EFFECTS,
+        effect_index,
+        move |s, index| {
+            update(s, &effect_id, "Zoom effect", |segment| {
+                segment.effect = if index == 0 {
+                    None
+                } else {
+                    ZoomEffect::ALL.get(index - 1).copied()
+                };
             });
         },
     );
@@ -279,6 +311,8 @@ pub fn view<S: Host>(state: &S, segment: &ZoomSegment) -> El {
                 .child(crate::ui::section_label("EASE"))
                 .child(ease_tabs)
                 .child(widgets::pair(lead_in, tail))
+                .child(crate::ui::section_label("3D EFFECT"))
+                .child(effect_tabs)
                 .child(crate::ui::hairline())
                 .child(spot_toggle)
                 .child(dim)

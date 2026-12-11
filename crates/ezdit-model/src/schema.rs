@@ -370,6 +370,139 @@ pub enum ZoomEase {
     Spring,
 }
 
+/// Visual treatment of a zoom: flat, or a perspective tilt of the screen plane.
+///
+/// Stored per segment ([`ZoomSegment::effect`], `None` inherits the project default from
+/// [`Project::zoom_effect`]) and as the project-wide default for new/inheriting segments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ZoomEffect {
+    /// Clean flat 2D spring zoom (the original behaviour, no tilt).
+    #[default]
+    Classic,
+    /// Smooth 3D perspective tilt angled toward the zoom focus point.
+    #[serde(rename = "tilt-3d")]
+    Tilt3d,
+    /// Stronger cinematic orbit that leans with the focus offset.
+    #[serde(rename = "dynamic-3d")]
+    Dynamic3d,
+    /// Subtle push-in with a gentle upward pitch (dolly/crane depth feel).
+    Dolly,
+    /// Organic micro-drift with a soft perspective tilt while zoomed in.
+    Float,
+}
+
+impl ZoomEffect {
+    /// Every effect, in picker order.
+    pub const ALL: [ZoomEffect; 5] = [
+        ZoomEffect::Classic,
+        ZoomEffect::Tilt3d,
+        ZoomEffect::Dynamic3d,
+        ZoomEffect::Dolly,
+        ZoomEffect::Float,
+    ];
+
+    /// Short picker label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            ZoomEffect::Classic => "Classic",
+            ZoomEffect::Tilt3d => "Tilt 3D",
+            ZoomEffect::Dynamic3d => "Dynamic 3D",
+            ZoomEffect::Dolly => "Dolly",
+            ZoomEffect::Float => "Float",
+        }
+    }
+
+    /// Stable machine name, identical to the serde form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ZoomEffect::Classic => "classic",
+            ZoomEffect::Tilt3d => "tilt-3d",
+            ZoomEffect::Dynamic3d => "dynamic-3d",
+            ZoomEffect::Dolly => "dolly",
+            ZoomEffect::Float => "float",
+        }
+    }
+
+    /// Eased perspective tilt for one frame.
+    ///
+    /// `weight` is the zoom envelope (`0` at 1×, `1` fully zoomed); `focus_x`/`focus_y` are the
+    /// normalized zoom focus (`0.5` = canvas centre); `time` drives only the [`Self::Float`]
+    /// micro-drift. Pitch/yaw are radians about the layer centre and `perspective` is a distance
+    /// factor relative to the layer's long side (`0.0` = orthographic, never divide by it).
+    /// At `weight <= 0` every effect is exactly the identity, so zoom-out can never snap.
+    #[must_use]
+    pub fn tilt(self, weight: f64, focus_x: f64, focus_y: f64, time: f64) -> ZoomTilt {
+        let w = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if w <= 0.0 || self == ZoomEffect::Classic {
+            return ZoomTilt::IDENTITY;
+        }
+        let offset = |value: f64| {
+            if value.is_finite() {
+                ((value - 0.5) * 2.0).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let ox = offset(focus_x);
+        let oy = offset(focus_y);
+        let t = if time.is_finite() { time } else { 0.0 };
+        let (pitch, yaw, perspective) = match self {
+            ZoomEffect::Classic => (0.0, 0.0, 0.0),
+            ZoomEffect::Tilt3d => (-oy * 0.07 + 0.045, ox * 0.10, 3.4),
+            ZoomEffect::Dynamic3d => (-oy * 0.15 + 0.07, ox * 0.20, 2.7),
+            ZoomEffect::Dolly => (0.075 - oy * 0.02, ox * 0.03, 4.2),
+            ZoomEffect::Float => (
+                0.03 - oy * 0.04 + (t * 0.47).cos() * 0.014,
+                ox * 0.05 + (t * 0.6).sin() * 0.018,
+                3.8,
+            ),
+        };
+        ZoomTilt {
+            pitch: pitch * w,
+            yaw: yaw * w,
+            perspective,
+        }
+    }
+}
+
+/// One frame of perspective tilt derived from a [`ZoomEffect`].
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZoomTilt {
+    /// Rotation about the horizontal axis, radians.
+    #[serde(default)]
+    pub pitch: f64,
+    /// Rotation about the vertical axis, radians.
+    #[serde(default)]
+    pub yaw: f64,
+    /// Perspective distance as a multiple of the layer's long side; `0.0` disables division.
+    #[serde(default)]
+    pub perspective: f64,
+}
+
+impl ZoomTilt {
+    /// No tilt, no perspective division.
+    pub const IDENTITY: Self = Self {
+        pitch: 0.0,
+        yaw: 0.0,
+        perspective: 0.0,
+    };
+
+    /// `true` when this tilt leaves every point where it found it.
+    #[must_use]
+    pub fn is_identity(self) -> bool {
+        self.pitch == 0.0 && self.yaw == 0.0 && self.perspective == 0.0
+    }
+}
+
 /// Minimalist cursor theme rendered by the compositor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1268,6 +1401,9 @@ pub struct ZoomSegment {
     pub spotlight: Option<ZoomSpotlight>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ease: Option<ZoomEase>,
+    /// Per-segment zoom effect; `None` inherits [`Project::zoom_effect`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<ZoomEffect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ramp_in: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1281,6 +1417,17 @@ pub struct ZoomSegment {
     /// Unknown fields preserved for round-tripping.
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// Extra-map key holding the project-wide default [`ZoomEffect`].
+pub const ZOOM_EFFECT_KEY: &str = "zoomEffect";
+
+impl ZoomSegment {
+    /// The effect that actually renders: this segment's override, else the project default.
+    #[must_use]
+    pub fn resolved_effect(&self, global: ZoomEffect) -> ZoomEffect {
+        self.effect.unwrap_or(global)
+    }
 }
 
 /// Project canvas dimensions.
@@ -1475,6 +1622,29 @@ impl Project {
             keystroke_style: None,
             assets: None,
             extra: Extra::new(),
+        }
+    }
+
+    /// The project-wide default zoom effect for segments without their own override.
+    ///
+    /// Persisted in the extra map under [`ZOOM_EFFECT_KEY`] (the same backwards-compatible
+    /// home as the CLI zoom settings), so projects written before this field existed read
+    /// back as [`ZoomEffect::Classic`] and round-trip unchanged apart from the new key
+    /// when a non-default effect is chosen.
+    #[must_use]
+    pub fn zoom_effect(&self) -> ZoomEffect {
+        self.extra
+            .get(ZOOM_EFFECT_KEY)
+            .and_then(|value| serde_json::from_value::<ZoomEffect>(value.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Sets the project-wide default zoom effect; [`ZoomEffect::Classic`] removes the key.
+    pub fn set_zoom_effect(&mut self, effect: ZoomEffect) {
+        if effect == ZoomEffect::Classic {
+            self.extra.remove(ZOOM_EFFECT_KEY);
+        } else if let Ok(value) = serde_json::to_value(effect) {
+            self.extra.insert(ZOOM_EFFECT_KEY.to_owned(), value);
         }
     }
 
@@ -1733,5 +1903,94 @@ mod tests {
         let parsed: ClipEffects =
             serde_json::from_value(legacy_json).expect("legacy effects parse");
         assert!(parsed.background_blur_enabled());
+    }
+
+    #[test]
+    fn zoom_effect_serde_names_round_trip() {
+        for effect in ZoomEffect::ALL {
+            let value = serde_json::to_value(effect).expect("serialises");
+            assert_eq!(value, serde_json::json!(effect.as_str()));
+            let back: ZoomEffect = serde_json::from_value(value).expect("parses");
+            assert_eq!(back, effect);
+        }
+        // The 3D names keep their hyphen (not `tilt3d`).
+        assert_eq!(
+            serde_json::to_value(ZoomEffect::Tilt3d).expect("serialises"),
+            serde_json::json!("tilt-3d")
+        );
+        assert_eq!(
+            serde_json::from_value::<ZoomEffect>(serde_json::json!("dynamic-3d")).expect("parses"),
+            ZoomEffect::Dynamic3d
+        );
+    }
+
+    #[test]
+    fn zoom_effect_missing_fields_default_to_classic_and_inherit() {
+        // A pre-effect project: no `zoomEffect` key, segments without `effect`.
+        let mut project: Project =
+            serde_json::from_value(serde_json::json!({ "id": "p1", "name": "Old" }))
+                .expect("old project parses");
+        assert_eq!(project.zoom_effect(), ZoomEffect::Classic);
+        let segment: ZoomSegment = serde_json::from_value(serde_json::json!({
+            "id": "z1", "start": 0.0, "end": 2.0, "scale": 1.5
+        }))
+        .expect("old segment parses");
+        assert_eq!(segment.effect, None);
+        let json = serde_json::to_value(&segment).expect("serialises");
+        assert!(json.get("effect").is_none(), "None stays omitted: {json}");
+        project.set_zoom_effect(ZoomEffect::Tilt3d);
+        assert_eq!(project.zoom_effect(), ZoomEffect::Tilt3d);
+        let round_tripped: Project =
+            serde_json::from_value(serde_json::to_value(&project).expect("serialises"))
+                .expect("round-trips");
+        assert_eq!(round_tripped.zoom_effect(), ZoomEffect::Tilt3d);
+        let mut classic = round_tripped;
+        classic.set_zoom_effect(ZoomEffect::Classic);
+        assert_eq!(classic.zoom_effect(), ZoomEffect::Classic);
+        assert!(classic.extra.get(ZOOM_EFFECT_KEY).is_none());
+    }
+
+    #[test]
+    fn zoom_segment_effect_overrides_the_global_default() {
+        let segment: ZoomSegment = serde_json::from_value(serde_json::json!({
+            "id": "z1", "start": 0.0, "end": 2.0, "scale": 1.5, "effect": "dolly"
+        }))
+        .expect("parses");
+        assert_eq!(segment.effect, Some(ZoomEffect::Dolly));
+        assert_eq!(
+            segment.resolved_effect(ZoomEffect::Classic),
+            ZoomEffect::Dolly
+        );
+        assert_eq!(
+            segment.resolved_effect(ZoomEffect::Dynamic3d),
+            ZoomEffect::Dolly
+        );
+        let inheriting: ZoomSegment = serde_json::from_value(serde_json::json!({
+            "id": "z2", "start": 0.0, "end": 2.0, "scale": 1.5
+        }))
+        .expect("parses");
+        assert_eq!(
+            inheriting.resolved_effect(ZoomEffect::Float),
+            ZoomEffect::Float
+        );
+    }
+
+    #[test]
+    fn zoom_tilt_is_identity_at_rest_and_symmetric_in_focus() {
+        for effect in ZoomEffect::ALL {
+            assert!(
+                effect.tilt(0.0, 0.25, 0.75, 3.0).is_identity(),
+                "{effect:?} must be flat at weight 0"
+            );
+        }
+        assert!(ZoomEffect::Classic.tilt(1.0, 0.0, 1.0, 3.0).is_identity());
+        let right = ZoomEffect::Dynamic3d.tilt(1.0, 1.0, 0.5, 0.0);
+        let left = ZoomEffect::Dynamic3d.tilt(1.0, 0.0, 0.5, 0.0);
+        assert!(right.yaw > 0.0 && left.yaw < 0.0);
+        assert!((right.yaw + left.yaw).abs() < 1e-12);
+        let top = ZoomEffect::Tilt3d.tilt(1.0, 0.5, 0.0, 0.0);
+        let bottom = ZoomEffect::Tilt3d.tilt(1.0, 0.5, 1.0, 0.0);
+        assert!(top.pitch > bottom.pitch);
+        assert!(right.perspective > 0.0);
     }
 }

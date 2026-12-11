@@ -2,8 +2,8 @@
 
 use ezdit_core::{AssetId, BlurBlockId};
 use ezdit_model::{
-    BackgroundType, BlurBlock, ClipKind, CursorStyle, GradientPreset, Project, ZoomFocusMode,
-    ZoomSegment,
+    BackgroundType, BlurBlock, ClipKind, CursorStyle, GradientPreset, Project, ZoomEffect,
+    ZoomFocusMode, ZoomSegment,
 };
 use serde_json::{Value, json};
 
@@ -437,6 +437,15 @@ struct ZoomSettings {
     default_scale: f64,
     spotlight: bool,
     motion_blur: f64,
+    effect: ZoomEffect,
+}
+
+fn parse_zoom_effect(value: &str) -> Result<ZoomEffect, CliError> {
+    serde_json::from_value::<ZoomEffect>(Value::String(value.to_owned())).map_err(|_| {
+        usage(format!(
+            "unknown zoom effect `{value}`; expected classic, tilt-3d, dynamic-3d, dolly or float"
+        ))
+    })
 }
 
 impl Default for ZoomSettings {
@@ -446,17 +455,26 @@ impl Default for ZoomSettings {
             default_scale: crate::inspector::pure::ZOOM_DEFAULT_SCALE,
             spotlight: false,
             motion_blur: 0.0,
+            effect: ZoomEffect::Classic,
         }
     }
 }
 
 fn zoom_settings(project: &Project) -> ZoomSettings {
-    let mut settings = ZoomSettings::default();
+    let mut settings = ZoomSettings {
+        effect: project.zoom_effect(),
+        ..ZoomSettings::default()
+    };
     if let Some(map) = extra_object(project, ZOOM_KEY) {
         settings.enabled = obj_bool(&map, "enabled").unwrap_or(settings.enabled);
         settings.default_scale = obj_f64(&map, "defaultScale").unwrap_or(settings.default_scale);
         settings.spotlight = obj_bool(&map, "spotlight").unwrap_or(settings.spotlight);
         settings.motion_blur = obj_f64(&map, "motionBlur").unwrap_or(settings.motion_blur);
+        if let Some(effect) =
+            obj_string(&map, "effect").and_then(|value| parse_zoom_effect(&value).ok())
+        {
+            settings.effect = effect;
+        }
     }
     settings
 }
@@ -467,6 +485,7 @@ fn zoom_settings_json(settings: &ZoomSettings) -> Value {
         "defaultScale": settings.default_scale,
         "spotlight": settings.spotlight,
         "motionBlur": settings.motion_blur,
+        "effect": settings.effect.as_str(),
     })
 }
 
@@ -620,6 +639,13 @@ fn zoom_update(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
         segment.focus.y = unit01("y", y)?;
         segment.focus.mode = ZoomFocusMode::Fixed;
     }
+    if let Some(effect) = args.get("effect") {
+        segment.effect = if effect == "inherit" {
+            None
+        } else {
+            Some(parse_zoom_effect(effect)?)
+        };
+    }
     let updated = zoom_json(segment);
     segments.sort_by(|a, b| a.start.total_cmp(&b.start));
     let before = ctx.arc();
@@ -752,6 +778,10 @@ fn zoom_settings_cmd(globals: &Globals, args: &Args) -> Result<Outcome, CliError
         settings.spotlight = spotlight;
         changed = true;
     }
+    if let Some(effect) = args.get("effect") {
+        settings.effect = parse_zoom_effect(effect)?;
+        changed = true;
+    }
     if let Some(motion_blur) = parse::opt_f64(args, "motion-blur")? {
         if motion_blur < 0.0 {
             return Err(usage("--motion-blur must be >= 0"));
@@ -762,13 +792,18 @@ fn zoom_settings_cmd(globals: &Globals, args: &Args) -> Result<Outcome, CliError
     if changed {
         let mut project = ctx.project.clone();
         put_extra_object(&mut project, ZOOM_KEY, zoom_settings_json(&settings));
+        project.set_zoom_effect(settings.effect);
         project.updated_at = ezdit_model::now_iso8601();
         ctx.save(project)?;
     }
     Ok(Outcome::new(
         format!(
-            "zoom: enabled={} defaultScale={} spotlight={} motionBlur={}",
-            settings.enabled, settings.default_scale, settings.spotlight, settings.motion_blur
+            "zoom: enabled={} defaultScale={} spotlight={} motionBlur={} effect={}",
+            settings.enabled,
+            settings.default_scale,
+            settings.spotlight,
+            settings.motion_blur,
+            settings.effect.as_str()
         ),
         json!({"settings": zoom_settings_json(&settings)}),
     ))
@@ -1496,8 +1531,8 @@ mod tests {
         assert_eq!(presets.code, 0);
         let presets_json: Value = serde_json::from_str(&presets.stdout).unwrap();
         assert!(!presets_json["gradient"].as_array().unwrap().is_empty());
-        assert_eq!(presets_json["image"].as_array().unwrap().len(), 5);
-        assert_eq!(presets_json["video"].as_array().unwrap().len(), 5);
+        assert_eq!(presets_json["image"].as_array().unwrap().len(), 8);
+        assert_eq!(presets_json["video"].as_array().unwrap().len(), 3);
 
         let settings = run_cli(&tokens(&[
             "screenfast",

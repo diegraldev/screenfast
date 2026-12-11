@@ -1433,6 +1433,7 @@ dependencies = [
  "ezdit-storage",
  "ezdit-telemetry",
  "global-hotkey",
+ "image",
  "profiling",
  "qrcode",
  "rfd",

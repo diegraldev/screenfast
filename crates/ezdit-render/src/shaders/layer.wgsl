@@ -29,6 +29,8 @@ struct LayerUniform {
     // Webcam background blur: x = enabled, y = strength in 0..=1. The person
     // (matte alpha near 1) stays sharp; only the background is blurred.
     background_blur: vec4<f32>,
+    // 3D zoom tilt: pitch rad, yaw rad, perspective distance px (0 = flat), reserved.
+    tilt: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: LayerUniform;
@@ -82,14 +84,36 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
     let c = cos(rotation);
     let s = sin(rotation);
     let rotated = vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+    // 3D perspective tilt of the screen plane (zoom effects): yaw about the vertical axis,
+    // then pitch about the horizontal axis, then the homography division w = 1 - z/persp.
+    // Mirrored exactly by `ezdit_scene::project_tilt_point` for cursor placement. Feeding
+    // the clip position as (ndc * w, w) makes the rasterizer perspective-correctly
+    // interpolate `local`, so the SDF mask/texture stay glued to the tilted plane.
+    var projected = rotated;
+    var wgt = 1.0;
+    let pitch = u.tilt.x;
+    let yaw = u.tilt.y;
+    let persp = u.tilt.z;
+    if (persp > 0.0 && (pitch != 0.0 || yaw != 0.0)) {
+        let cy = cos(yaw);
+        let sy = sin(yaw);
+        let cp = cos(pitch);
+        let sp = sin(pitch);
+        let x1 = rotated.x * cy;
+        let z1 = -rotated.x * sy;
+        let y2 = rotated.y * cp - z1 * sp;
+        let z2 = rotated.y * sp + z1 * cp;
+        wgt = max(1.0 - z2 / persp, 0.2);
+        projected = vec2<f32>(x1 / wgt, y2 / wgt);
+    }
     let center = u.rect.xy + content * 0.5;
-    let px = center + rotated;
+    let px = center + projected;
     var out: VertexOut;
     out.position = vec4<f32>(
-        px.x / max(u.resolution.x, 1.0) * 2.0 - 1.0,
-        1.0 - px.y / max(u.resolution.y, 1.0) * 2.0,
+        (px.x / max(u.resolution.x, 1.0) * 2.0 - 1.0) * wgt,
+        (1.0 - px.y / max(u.resolution.y, 1.0) * 2.0) * wgt,
         0.0,
-        1.0,
+        wgt,
     );
     out.local = local;
     return out;

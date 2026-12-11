@@ -370,6 +370,7 @@ pub fn create_zoom_segment(time: f64, duration: f64, scale: f64) -> ZoomSegment 
         focus: ZoomFocus::default(),
         spotlight: Some(default_spotlight()),
         ease: Some(ZoomEase::Spring),
+        effect: None,
         ramp_in: Some(ZOOM_DEFAULT_LEAD_IN),
         ramp_out: Some(ZOOM_DEFAULT_TAIL),
         clicks: None,

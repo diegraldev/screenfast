@@ -180,6 +180,12 @@ the wall clock.
   and thumbnails. Velocity is a deterministic finite difference from one frame earlier.
 - **Spotlight**: a zoom segment can dim and blur everything outside a circular focus region, tied to
   the zoom envelope so it fades in and out with the zoom.
+- **Zoom effects**: `ZoomEffect` (`classic`/`tilt-3d`/`dynamic-3d`/`dolly`/`float`) is a project
+  default (`Project::zoom_effect`) with an optional per-segment override (`ZoomSegment.effect`,
+  `None` inherits). `ZoomEffect::tilt` turns the eased envelope + focus offset into pitch/yaw +
+  a perspective factor; the factors ride `Camera` → `SceneLayer` into the existing clip uniform,
+  and the clip shader applies the same homography `ezdit_scene::project_tilt_point` uses for
+  cursor placement — one draw call, no allocations, exactly flat at 1×.
 - **Masks**: `rounded`, `circle`, `square`, `rectangle` and `full`, with border and feather.
   `mask.keyframes` morphs between shapes by blending SDFs, so webcam masks animate without a shader
   permutation.
@@ -446,8 +452,9 @@ and headless tests share the same values.
 - `plan_auto_zoom`, `build_zoom_segments`, `zoom_segments_for_clip` and `apply_auto_zoom_to_project`
   turn click clusters into editable `ZoomSegment`s, remapped onto one clip's visible window.
   Generated blocks carry resolved `rampIn`/`rampOut`; user blocks are never modified.
-- `camera_at` samples the camera (scale, focus, velocity, spotlight) from the current user-edited
-  segments; it is a pure function of `t`, so seeking is exact.
+- `camera_at` samples the camera (scale, focus, velocity, spotlight, resolved zoom effect and its
+  eased tilt) from the current user-edited segments; the plan carries the project default effect
+  (`ZoomPlan.default_effect`). It is a pure function of `t`, so seeking is exact.
 - `build_cursor_path` / `sample_cursor` / `CursorOverlay` produce the offline, spring-smoothed
   cursor; `cursor_motion_blur` and `cursor_appearance` own ripple/squash timing.
 - `plan_speed_segments` / `create_speed_map` are the only output↔source time mapping.

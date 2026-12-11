@@ -79,6 +79,11 @@ pub fn camera_at(plan: &ZoomPlan, time: f64, out: &mut CameraState) {
         cy: 0.5,
         velocity: 0.0,
         spotlight: crate::types::CameraSpotlightState::default(),
+        effect: ezdit_model::ZoomEffect::Classic,
+        weight: 0.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        perspective: 0.0,
     };
     if !time.is_finite() {
         return;
@@ -164,6 +169,16 @@ pub fn camera_at(plan: &ZoomPlan, time: f64, out: &mut CameraState) {
     out.cx = clamp(cx, half, 1.0 - half);
     out.cy = clamp(cy, half, 1.0 - half);
     out.velocity = velocity;
+
+    // 3D tilt follows the same eased envelope as the zoom itself, so it eases back to
+    // exactly flat at 1×. The focus offset leans the plane toward/away from the click.
+    let effect = segment.resolved_effect(plan.default_effect);
+    let tilt = effect.tilt(weight, out.cx, out.cy, time);
+    out.effect = effect;
+    out.weight = weight;
+    out.tilt_x = tilt.pitch;
+    out.tilt_y = tilt.yaw;
+    out.perspective = tilt.perspective;
 
     if let Some(spotlight) = segment.spotlight.as_ref()
         && spotlight.enabled
@@ -260,6 +275,7 @@ pub fn build_camera_keyframes(
     let dt = 1.0 / rate;
 
     let plan = ZoomPlan {
+        default_effect: ezdit_model::ZoomEffect::Classic,
         segments: segments.to_vec(),
         keyframes: Vec::new(),
         duration,
@@ -303,6 +319,79 @@ mod tests {
         let mut state = CameraState::default();
         camera_at(&plan, 2.0, &mut state);
         assert!((state.scale - 1.38).abs() < 1e-6);
+    }
+
+    fn segment_with(effect: Option<ezdit_model::ZoomEffect>) -> ZoomSegment {
+        ZoomSegment {
+            id: "z1".into(),
+            start: 0.0,
+            end: 4.0,
+            scale: 2.0,
+            focus: ezdit_model::ZoomFocus {
+                mode: ezdit_model::ZoomFocusMode::Fixed,
+                x: 0.25,
+                y: 0.75,
+            },
+            spotlight: None,
+            ease: Some(ZoomEase::Spring),
+            effect,
+            ramp_in: Some(0.5),
+            ramp_out: Some(0.5),
+            clicks: None,
+            focus_width: None,
+            focus_height: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    fn plan_with(segments: Vec<ZoomSegment>, default_effect: ezdit_model::ZoomEffect) -> ZoomPlan {
+        ZoomPlan {
+            default_effect,
+            segments,
+            keyframes: Vec::new(),
+            duration: 4.0,
+            cursor: crate::types::CursorPath::default(),
+        }
+    }
+
+    #[test]
+    fn tilt_follows_the_zoom_envelope_and_returns_to_flat() {
+        let plan = plan_with(
+            vec![segment_with(Some(ezdit_model::ZoomEffect::Tilt3d))],
+            ezdit_model::ZoomEffect::Classic,
+        );
+        let mut state = CameraState::default();
+        camera_at(&plan, 2.0, &mut state);
+        assert_eq!(state.effect, ezdit_model::ZoomEffect::Tilt3d);
+        assert!(state.scale > 1.9 && state.weight > 0.99, "{state:?}");
+        assert!(state.perspective > 0.0);
+        assert!(state.tilt_x != 0.0 || state.tilt_y != 0.0, "{state:?}");
+        // Back at the segment edge the zoom is 1× and the tilt is exactly flat.
+        camera_at(&plan, 0.0, &mut state);
+        assert_eq!(state.scale, 1.0);
+        assert_eq!(
+            (state.tilt_x, state.tilt_y, state.perspective),
+            (0.0, 0.0, 0.0)
+        );
+        camera_at(&plan, 3.999, &mut state);
+        assert!(state.perspective == 0.0 || state.weight < 0.01, "{state:?}");
+    }
+
+    #[test]
+    fn segment_without_override_inherits_the_plan_default_effect() {
+        let plan = plan_with(vec![segment_with(None)], ezdit_model::ZoomEffect::Dynamic3d);
+        let mut state = CameraState::default();
+        camera_at(&plan, 2.0, &mut state);
+        assert_eq!(state.effect, ezdit_model::ZoomEffect::Dynamic3d);
+        assert!(state.perspective > 0.0);
+
+        let classic = plan_with(vec![segment_with(None)], ezdit_model::ZoomEffect::Classic);
+        camera_at(&classic, 2.0, &mut state);
+        assert_eq!(state.effect, ezdit_model::ZoomEffect::Classic);
+        assert_eq!(
+            (state.tilt_x, state.tilt_y, state.perspective),
+            (0.0, 0.0, 0.0)
+        );
     }
 
     #[test]

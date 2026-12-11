@@ -42,8 +42,8 @@ pub use layout::{
     CameraResolution, CrossfadeWindow, MaskResolution, UvRect, ZoomSpotlightSample,
     background_preset_index, clip_alpha_at, clip_blackout_at, crossfade_duration, crossfade_window,
     device_frame_index, fit_cover_uv, frame_pad_for, mask_kind_index, padding_scale,
-    select_camera_clip, write_cover_uv, write_mask_resolution, write_scene_layer_placement,
-    write_spotlight,
+    project_tilt_point, select_camera_clip, write_cover_uv, write_mask_resolution,
+    write_scene_layer_placement, write_spotlight,
 };
 
 /// Screen-space camera driven by timeline keyframes or auto-edit zoom blocks.
@@ -57,6 +57,20 @@ pub struct Camera {
     pub velocity_x: f64,
     pub velocity_y: f64,
     pub velocity_scale: f64,
+    /// Perspective pitch in radians (rotation about the horizontal axis); `0` = flat.
+    /// Omitted from JSON while flat, keeping pre-tilt payloads byte-identical.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub tilt_x: f64,
+    /// Perspective yaw in radians (rotation about the vertical axis); `0` = flat.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub tilt_y: f64,
+    /// Perspective distance as a multiple of the layer's long side; `0` = no division.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub perspective: f64,
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
 }
 
 impl Default for Camera {
@@ -76,6 +90,9 @@ impl Camera {
             velocity_x: 0.0,
             velocity_y: 0.0,
             velocity_scale: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            perspective: 0.0,
         }
     }
 
@@ -144,6 +161,15 @@ pub struct SceneLayer {
     pub background_blur_strength: f64,
     pub cursor_style: CursorStyle,
     pub cursor_size: f64,
+    /// Perspective pitch in radians about the layer centre; `0` = flat.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub tilt_x: f64,
+    /// Perspective yaw in radians about the layer centre; `0` = flat.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub tilt_y: f64,
+    /// Perspective distance in layer pixels for the homography division; `0` = none.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub perspective: f64,
 }
 
 impl Default for SceneLayer {
@@ -182,6 +208,9 @@ impl Default for SceneLayer {
             background_blur_strength: 0.5,
             cursor_style: CursorStyle::Precise,
             cursor_size: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            perspective: 0.0,
         }
     }
 }
@@ -554,17 +583,38 @@ pub fn cursor_scene_point(scene: &Scene, x: f64, y: f64, clip_id: Option<&ClipId
         let dx = (u - 0.5) * layer.width;
         let dy = (v - 0.5) * layer.height;
         let (sin, cos) = layer.rotation.sin_cos();
-        return (
-            layer.x + layer.width * 0.5 + dx * cos - dy * sin,
-            layer.y + layer.height * 0.5 + dx * sin + dy * cos,
+        let rotated_x = dx * cos - dy * sin;
+        let rotated_y = dx * sin + dy * cos;
+        // Same rotation-then-tilt order as the clip shader, so the tip stays on its pixel
+        // even while the plane is perspective-tilted by a 3D zoom effect.
+        return layout::project_tilt_point(
+            layer.x + layer.width * 0.5,
+            layer.y + layer.height * 0.5,
+            rotated_x,
+            rotated_y,
+            layer.tilt_x,
+            layer.tilt_y,
+            layer.perspective,
         );
     }
     let camera = scene.camera;
-    (
-        f64::from(scene.width) * 0.5
-            + (x * f64::from(scene.width) - camera.center_x) * camera.scale,
-        f64::from(scene.height) * 0.5
-            + (y * f64::from(scene.height) - camera.center_y) * camera.scale,
+    let flat_x = f64::from(scene.width) * 0.5
+        + (x * f64::from(scene.width) - camera.center_x) * camera.scale;
+    let flat_y = f64::from(scene.height) * 0.5
+        + (y * f64::from(scene.height) - camera.center_y) * camera.scale;
+    let long_side = f64::from(scene.width).max(f64::from(scene.height));
+    layout::project_tilt_point(
+        f64::from(scene.width) * 0.5,
+        f64::from(scene.height) * 0.5,
+        flat_x - f64::from(scene.width) * 0.5,
+        flat_y - f64::from(scene.height) * 0.5,
+        camera.tilt_x,
+        camera.tilt_y,
+        if camera.perspective > 0.0 {
+            camera.perspective * long_side
+        } else {
+            0.0
+        },
     )
 }
 
@@ -783,6 +833,100 @@ mod tests {
         assert!(
             (px - 500.0).abs() < 0.5 && (py + 150.0).abs() < 0.5,
             "rotated crop-edge cursor ({px}, {py})"
+        );
+    }
+
+    #[test]
+    fn tilt_projection_is_identity_without_tilt_and_symmetric() {
+        // No pitch/yaw: the point lands exactly where the flat quad put it.
+        assert_eq!(
+            layout::project_tilt_point(960.0, 540.0, 300.0, -120.0, 0.0, 0.0, 3000.0),
+            (1260.0, 420.0)
+        );
+        // Mirrored yaw mirrors the projected point about the centre.
+        let right = layout::project_tilt_point(960.0, 540.0, 400.0, 0.0, 0.0, 0.12, 2600.0);
+        let left = layout::project_tilt_point(960.0, 540.0, -400.0, 0.0, 0.0, -0.12, 2600.0);
+        assert!((right.0 - (1920.0 - left.0)).abs() < 1e-9);
+        assert!((right.1 - left.1).abs() < 1e-9);
+        // The centre itself never moves, whatever the tilt.
+        assert_eq!(
+            layout::project_tilt_point(960.0, 540.0, 0.0, 0.0, 0.2, -0.15, 1800.0),
+            (960.0, 540.0)
+        );
+    }
+
+    #[test]
+    fn cursor_stays_on_its_pixel_under_3d_tilt() {
+        let project = screen_project(full_transform());
+        let options = BuildSceneOptions {
+            camera: Some(Camera {
+                scale: 2.0,
+                center_x: 480.0,
+                center_y: 810.0,
+                tilt_x: 0.07,
+                tilt_y: -0.11,
+                perspective: 3.0,
+                ..Camera::identity()
+            }),
+            use_keyframe_camera: false,
+            spotlight: None,
+        };
+        let scene = build_scene(&project, 5.0, &options);
+        let layer = find_scene_layer(&scene, &ClipId::from("clip-screen")).expect("screen layer");
+        assert!(
+            layer.tilt_x.abs() > 0.0 && layer.perspective > 0.0,
+            "{layer:?}"
+        );
+        let (px, py) = cursor_scene_point(&scene, 0.25, 0.75, Some(&ClipId::from("clip-screen")));
+        // Manual expectation: flat layer point, then the same tilt the shader applies.
+        let flat = (layer.x + 0.25 * layer.width, layer.y + 0.75 * layer.height);
+        let expected = layout::project_tilt_point(
+            layer.x + layer.width * 0.5,
+            layer.y + layer.height * 0.5,
+            flat.0 - (layer.x + layer.width * 0.5),
+            flat.1 - (layer.y + layer.height * 0.5),
+            layer.tilt_x,
+            layer.tilt_y,
+            layer.perspective,
+        );
+        assert!(
+            (px - expected.0).abs() < 0.5 && (py - expected.1).abs() < 0.5,
+            "tilted cursor ({px}, {py}) must match the shader projection {expected:?}"
+        );
+        // And the tilt genuinely moved it off the flat position.
+        assert!(
+            (px - flat.0).abs() > 1.0 || (py - flat.1).abs() > 1.0,
+            "tilt should displace the corner point from flat {flat:?}"
+        );
+    }
+
+    #[test]
+    fn webcam_layer_never_tilts() {
+        use ezdit_model::ClipKind;
+        let mut project = screen_project(full_transform());
+        if let Some(clip) = project
+            .tracks
+            .first_mut()
+            .and_then(|track| track.clips.first_mut())
+        {
+            clip.kind = ClipKind::Webcam;
+        }
+        let options = BuildSceneOptions {
+            camera: Some(Camera {
+                scale: 2.0,
+                tilt_x: 0.1,
+                tilt_y: 0.1,
+                perspective: 3.0,
+                ..Camera::identity()
+            }),
+            use_keyframe_camera: false,
+            spotlight: None,
+        };
+        let scene = build_scene(&project, 5.0, &options);
+        let layer = find_scene_layer(&scene, &ClipId::from("clip-screen")).expect("webcam layer");
+        assert_eq!(
+            (layer.tilt_x, layer.tilt_y, layer.perspective),
+            (0.0, 0.0, 0.0)
         );
     }
 }

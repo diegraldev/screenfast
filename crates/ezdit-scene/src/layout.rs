@@ -278,6 +278,40 @@ pub fn write_spotlight(
     target.dim = dim;
 }
 
+/// Projects a layer-plane offset through the 3D perspective tilt about the layer centre.
+///
+/// `(dx, dy)` is the offset from the centre *after* the layer's 2D rotation, in layer pixels —
+/// exactly the order the clip shader applies (rotate, then tilt). Yaw is applied first, then
+/// pitch, then the homography division `w = 1 - z / perspective` (`perspective <= 0` disables
+/// it). The identical math runs in WGSL (`layer.wgsl`) and here, so cursor points mapped through
+/// this function land on the exact pixels the shader drew.
+#[must_use]
+pub fn project_tilt_point(
+    center_x: f64,
+    center_y: f64,
+    dx: f64,
+    dy: f64,
+    pitch: f64,
+    yaw: f64,
+    perspective: f64,
+) -> (f64, f64) {
+    if pitch == 0.0 && yaw == 0.0 {
+        return (center_x + dx, center_y + dy);
+    }
+    let (sin_yaw, cos_yaw) = yaw.sin_cos();
+    let (sin_pitch, cos_pitch) = pitch.sin_cos();
+    let x1 = dx * cos_yaw;
+    let z1 = -dx * sin_yaw;
+    let y2 = dy * cos_pitch - z1 * sin_pitch;
+    let z2 = dy * sin_pitch + z1 * cos_pitch;
+    let w = if perspective > EPSILON {
+        (1.0 - z2 / perspective).max(0.2)
+    } else {
+        1.0
+    };
+    (center_x + x1 / w, center_y + y2 / w)
+}
+
 /// Minimal spotlight input resolved from a zoom segment.
 #[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -698,6 +732,21 @@ pub fn write_layer(
     layer.matte_softness = clamp(clip.effects.matte_softness.unwrap_or(0.35), 0.0, 1.0);
     layer.cursor_style = clip.effects.cursor_style.unwrap_or_default();
     layer.cursor_size = clamp(clip.effects.cursor_size.unwrap_or(1.0), 0.2, 4.0);
+    // 3D zoom tilt rides on the camera, so pinned overlays (webcam bubble) stay flat.
+    if apply_camera {
+        layer.tilt_x = camera.tilt_x;
+        layer.tilt_y = camera.tilt_y;
+        let long_side = layer.width.max(layer.height);
+        layer.perspective = if camera.perspective > EPSILON && long_side > EPSILON {
+            camera.perspective * long_side
+        } else {
+            0.0
+        };
+    } else {
+        layer.tilt_x = 0.0;
+        layer.tilt_y = 0.0;
+        layer.perspective = 0.0;
+    }
 }
 
 fn assign_clip_id(target: &mut ClipId, source: &ClipId) {
@@ -754,6 +803,9 @@ pub(crate) fn resolve_camera(
     canvas_width: f64,
     canvas_height: f64,
 ) -> CameraResolution {
+    camera.tilt_x = 0.0;
+    camera.tilt_y = 0.0;
+    camera.perspective = 0.0;
     if let Some(source) = options.camera {
         camera.scale = source.scale.max(EPSILON);
         camera.center_x = source.center_x;
@@ -761,6 +813,9 @@ pub(crate) fn resolve_camera(
         camera.velocity_x = source.velocity_x;
         camera.velocity_y = source.velocity_y;
         camera.velocity_scale = source.velocity_scale;
+        camera.tilt_x = source.tilt_x;
+        camera.tilt_y = source.tilt_y;
+        camera.perspective = source.perspective;
         return CameraResolution {
             focus_x: source.center_x,
             focus_y: source.center_y,

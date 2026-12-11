@@ -116,7 +116,7 @@ fn apply_bundled<S: Host>(state: &mut S, preset: &'static BundledBackground, kin
         project.background.asset_id = Some(ezdit_model::AssetId::from(asset_id.as_str()));
         project.background.url = None;
         // Video presets store their loop length: the scene builder wraps
-        // `time % duration`, so the 4 s loops play seamlessly forever.
+        // `time % duration`, so the seamless loops play forever.
         project.background.duration = duration;
         true
     });
@@ -149,6 +149,21 @@ fn bundled_grid<S: Host>(kind: BackgroundType, background: &ezdit_model::Backgro
                 .asset_id
                 .as_ref()
                 .is_some_and(|id| id.as_str() == preset.asset_id);
+            // Real preview when the embedded thumbnail decoded, dominant-colour
+            // blocks only as the fallback.
+            let thumb = match crate::engines::bundled_thumbnail(preset.asset_id) {
+                Some(surface) => el()
+                    .w_full()
+                    .h(38.0)
+                    .radius(3.0)
+                    .native_surface(surface, rune::SurfaceFit::Fill),
+                None => el()
+                    .w_full()
+                    .h(38.0)
+                    .radius(3.0)
+                    .fill(from)
+                    .child(el().w_full().h_full().radius(3.0).fill(to.alpha(0.45))),
+            };
             line = line.child(
                 col()
                     .key(format!("background/bundled/{}", preset.asset_id))
@@ -171,13 +186,7 @@ fn bundled_grid<S: Host>(kind: BackgroundType, background: &ezdit_model::Backgro
                     )
                     .hover_border(p.steel_bright)
                     .on_press(move |s: &mut S| apply_bundled(s, preset, kind))
-                    .child(
-                        el().w_full()
-                            .h(38.0)
-                            .radius(3.0)
-                            .fill(from)
-                            .child(el().w_full().h_full().radius(3.0).fill(to.alpha(0.45))),
-                    )
+                    .child(thumb)
                     .child(
                         rune::text(preset.name)
                             .font(rune::tok::TextStyle::new(8.5, 500.0))

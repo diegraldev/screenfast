@@ -4,7 +4,7 @@
 //! the captured surface: `(0, 0)` top-left, `(1, 1)` bottom-right, times in seconds.
 
 use ezdit_core::{ClipId, CursorShape, MouseButton};
-use ezdit_model::ZoomSegment;
+use ezdit_model::{ZoomEffect, ZoomSegment};
 use serde::{Deserialize, Serialize};
 
 /// A normalized 2D point.
@@ -53,6 +53,10 @@ impl Default for CameraPose {
     }
 }
 
+fn is_classic_zoom_effect(effect: &ZoomEffect) -> bool {
+    *effect == ZoomEffect::Classic
+}
+
 /// A sampled camera keyframe in source seconds.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,12 +97,36 @@ pub struct CameraState {
     pub velocity: f64,
     /// Spotlight state.
     pub spotlight: CameraSpotlightState,
+    /// Resolved zoom effect for the active segment (override, else the plan default).
+    /// Omitted from JSON while classic/flat, keeping pre-effect payloads byte-identical.
+    #[serde(default, skip_serializing_if = "is_classic_zoom_effect")]
+    pub effect: ZoomEffect,
+    /// Eased zoom envelope (`0` at 1×, `1` fully zoomed) that drives the tilt.
+    /// Session-only: recomputed by `camera_at` every frame, never persisted.
+    #[serde(skip)]
+    pub weight: f64,
+    /// Perspective pitch in radians about the screen centre.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub tilt_x: f64,
+    /// Perspective yaw in radians about the screen centre.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub tilt_y: f64,
+    /// Perspective distance as a multiple of the layer's long side; `0` = flat.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub perspective: f64,
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
 }
 
 /// The full result of auto-zoom planning.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ZoomPlan {
+    /// Project-wide default zoom effect for segments without their own override.
+    #[serde(default, skip_serializing_if = "is_classic_zoom_effect")]
+    pub default_effect: ZoomEffect,
     /// Authoring regions, sorted and non-overlapping.
     pub segments: Vec<ZoomSegment>,
     /// Sampled camera, ready for preview and export.

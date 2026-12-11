@@ -1,9 +1,17 @@
 //! Zoom card: the general defaults every new zoom segment starts from.
 
-use ezdit_model::ZoomSegment;
+use ezdit_model::{ZoomEffect, ZoomSegment};
 use rune::{El, col};
 
 use super::super::{Host, Section, widgets};
+
+const EFFECTS: &[(&str, &str)] = &[
+    ("classic", "Classic"),
+    ("tilt-3d", "Tilt 3D"),
+    ("dynamic-3d", "Dynamic 3D"),
+    ("dolly", "Dolly"),
+    ("float", "Float"),
+];
 
 /// Builds the general zoom defaults card.
 pub fn general<S: Host>(state: &S) -> El {
@@ -12,6 +20,10 @@ pub fn general<S: Host>(state: &S) -> El {
     let default_lead_in = state.ui().zoom_default_lead_in;
     let default_tail = state.ui().zoom_default_tail;
     let segments: Vec<ZoomSegment> = state.project().zooms.clone().unwrap_or_default();
+    let effect_index = ZoomEffect::ALL
+        .iter()
+        .position(|effect| *effect == state.project().zoom_effect())
+        .unwrap_or(0);
 
     let add_segment = {
         let segments = segments.clone();
@@ -73,12 +85,28 @@ pub fn general<S: Host>(state: &S) -> El {
         },
     );
 
+    let effect_tabs = widgets::tabs(
+        state,
+        "zoom/default-effect",
+        EFFECTS,
+        effect_index,
+        |s, index| {
+            let effect = ZoomEffect::ALL[index.min(ZoomEffect::ALL.len() - 1)];
+            s.edit_project("Zoom effect", move |project| {
+                project.set_zoom_effect(effect);
+                true
+            });
+        },
+    );
+
     widgets::section(state, Section::Zoom, None, None, move || {
         col()
             .w_full()
             .gap(8.0)
             .child(scale)
             .child(widgets::pair(lead_in, tail))
+            .child(crate::ui::section_label("ZOOM EFFECT"))
+            .child(effect_tabs)
             .child(widgets::action(
                 state,
                 "Add segment here",
@@ -86,7 +114,8 @@ pub fn general<S: Host>(state: &S) -> El {
                 add_segment,
             ))
             .child(widgets::note(
-                "Defaults for every new zoom segment. Select a segment on the timeline to edit it.",
+                "Defaults for every new zoom segment. Select a segment on the timeline to override \
+                 its 3D effect. Tilted effects ease back to flat at 1×.",
             ))
     })
 }

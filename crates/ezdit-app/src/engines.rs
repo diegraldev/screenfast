@@ -208,7 +208,7 @@ pub fn ensure_bundled_sfx_registered(
 /// picker works from any working directory and in any project.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BundledBackground {
-    /// Deterministic media id projects reference (`bg-img-aurora`, …).
+    /// Deterministic media id projects reference (`bg-img-calm-ocean`, …).
     pub asset_id: &'static str,
     /// Picker label.
     pub name: &'static str,
@@ -218,147 +218,220 @@ pub struct BundledBackground {
     pub kind: MediaKind,
     /// Embedded bytes.
     pub bytes: &'static [u8],
+    /// 480×270 WebP preview shown in the picker tile.
+    pub thumbnail: &'static [u8],
     /// Loop length in seconds for videos; `0.0` for still images.
     pub duration: f64,
     /// Pixel width of the source media.
     pub width: u32,
     /// Pixel height of the source media.
     pub height: u32,
-    /// Dominant tile colours for the picker swatch.
+    /// Dominant tile colours for the picker swatch fallback.
     pub from: &'static str,
-    /// Dominant tile colours for the picker swatch.
+    /// Dominant tile colours for the picker swatch fallback.
     pub to: &'static str,
 }
 
-/// Built-in still backgrounds: smooth mesh wallpapers (1920×1080 WebP).
+/// Built-in still backgrounds: real CC0 / public-domain minimalist photography,
+/// centre-cropped to 1920×1080 WebP (see `assets/backgrounds/CREDITS.md`).
 pub const BUNDLED_BACKGROUND_IMAGES: &[BundledBackground] = &[
     BundledBackground {
-        asset_id: "bg-img-aurora",
-        name: "Aurora Mesh",
-        file_name: "aurora.webp",
+        asset_id: "bg-img-misty-mountains",
+        name: "Misty Mountains",
+        file_name: "misty-mountains.webp",
         kind: MediaKind::Image,
-        bytes: include_bytes!("../../../assets/backgrounds/images/aurora.webp"),
+        bytes: include_bytes!("../../../assets/backgrounds/images/misty-mountains.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/misty-mountains.webp"),
         duration: 0.0,
         width: 1920,
         height: 1080,
-        from: "#0f766e",
-        to: "#7c3aed",
+        from: "#8496a6",
+        to: "#56676e",
     },
     BundledBackground {
-        asset_id: "bg-img-sunset",
-        name: "Sunset Mesh",
-        file_name: "sunset.webp",
+        asset_id: "bg-img-calm-ocean",
+        name: "Calm Ocean",
+        file_name: "calm-ocean.webp",
         kind: MediaKind::Image,
-        bytes: include_bytes!("../../../assets/backgrounds/images/sunset.webp"),
+        bytes: include_bytes!("../../../assets/backgrounds/images/calm-ocean.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/calm-ocean.webp"),
         duration: 0.0,
         width: 1920,
         height: 1080,
-        from: "#f97316",
-        to: "#db2777",
+        from: "#9ba0a7",
+        to: "#5b5d62",
     },
     BundledBackground {
-        asset_id: "bg-img-cobalt",
-        name: "Cobalt Mesh",
-        file_name: "cobalt.webp",
+        asset_id: "bg-img-desert-dunes",
+        name: "Desert Dunes",
+        file_name: "desert-dunes.webp",
         kind: MediaKind::Image,
-        bytes: include_bytes!("../../../assets/backgrounds/images/cobalt.webp"),
+        bytes: include_bytes!("../../../assets/backgrounds/images/desert-dunes.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/desert-dunes.webp"),
         duration: 0.0,
         width: 1920,
         height: 1080,
-        from: "#2563eb",
-        to: "#06b6d4",
+        from: "#184677",
+        to: "#a3908a",
     },
     BundledBackground {
-        asset_id: "bg-img-ember",
-        name: "Ember Studio",
-        file_name: "ember.webp",
+        asset_id: "bg-img-twilight-ridge",
+        name: "Twilight Ridge",
+        file_name: "twilight-ridge.webp",
         kind: MediaKind::Image,
-        bytes: include_bytes!("../../../assets/backgrounds/images/ember.webp"),
+        bytes: include_bytes!("../../../assets/backgrounds/images/twilight-ridge.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/twilight-ridge.webp"),
         duration: 0.0,
         width: 1920,
         height: 1080,
-        from: "#b45309",
-        to: "#991b1b",
+        from: "#827a8e",
+        to: "#a38988",
     },
     BundledBackground {
-        asset_id: "bg-img-emerald",
-        name: "Emerald Mesh",
-        file_name: "emerald.webp",
+        asset_id: "bg-img-alpine-lake",
+        name: "Alpine Lake",
+        file_name: "alpine-lake.webp",
         kind: MediaKind::Image,
-        bytes: include_bytes!("../../../assets/backgrounds/images/emerald.webp"),
+        bytes: include_bytes!("../../../assets/backgrounds/images/alpine-lake.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/alpine-lake.webp"),
         duration: 0.0,
         width: 1920,
         height: 1080,
-        from: "#059669",
-        to: "#0d9488",
+        from: "#9fa1a9",
+        to: "#48545c",
+    },
+    BundledBackground {
+        asset_id: "bg-img-night-fjord",
+        name: "Night Fjord",
+        file_name: "night-fjord.webp",
+        kind: MediaKind::Image,
+        bytes: include_bytes!("../../../assets/backgrounds/images/night-fjord.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/night-fjord.webp"),
+        duration: 0.0,
+        width: 1920,
+        height: 1080,
+        from: "#424d58",
+        to: "#616666",
+    },
+    BundledBackground {
+        asset_id: "bg-img-dark-forest",
+        name: "Dark Forest",
+        file_name: "dark-forest.webp",
+        kind: MediaKind::Image,
+        bytes: include_bytes!("../../../assets/backgrounds/images/dark-forest.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/dark-forest.webp"),
+        duration: 0.0,
+        width: 1920,
+        height: 1080,
+        from: "#49524e",
+        to: "#333423",
+    },
+    BundledBackground {
+        asset_id: "bg-img-arid-delta",
+        name: "Arid Delta",
+        file_name: "arid-delta.webp",
+        kind: MediaKind::Image,
+        bytes: include_bytes!("../../../assets/backgrounds/images/arid-delta.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/arid-delta.webp"),
+        duration: 0.0,
+        width: 1920,
+        height: 1080,
+        from: "#8e8064",
+        to: "#858475",
     },
 ];
 
-/// Built-in looping video backgrounds: seamless 4 s H.264 ambient loops
-/// (1280×720, yuv420p). The scene builder wraps `time % duration`, so a
-/// stored `duration` of 4.0 loops them forever in preview and export.
+/// Built-in looping video backgrounds: real CC0 / public-domain footage cut into
+/// seamless ping-pong loops (forward, then the same frames in reverse), H.264
+/// yuv420p at 30 fps. The scene builder wraps `time % duration`, so the stored
+/// `duration` (the full loop length) repeats them forever in preview and export.
 pub const BUNDLED_BACKGROUND_VIDEOS: &[BundledBackground] = &[
     BundledBackground {
-        asset_id: "bg-vid-aurora-drift",
-        name: "Aurora Drift",
-        file_name: "aurora-drift.mp4",
+        asset_id: "bg-vid-ocean-sunset",
+        name: "Ocean Sunset",
+        file_name: "ocean-sunset.mp4",
         kind: MediaKind::Video,
-        bytes: include_bytes!("../../../assets/backgrounds/videos/aurora-drift.mp4"),
-        duration: 4.0,
+        bytes: include_bytes!("../../../assets/backgrounds/videos/ocean-sunset.mp4"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/ocean-sunset.webp"),
+        duration: 5.933_333_3,
         width: 1280,
         height: 720,
-        from: "#0f766e",
-        to: "#7c3aed",
+        from: "#e0814d",
+        to: "#a3624c",
     },
     BundledBackground {
-        asset_id: "bg-vid-sunset-breathe",
-        name: "Sunset Breathe",
-        file_name: "sunset-breathe.mp4",
+        asset_id: "bg-vid-calm-ocean",
+        name: "Calm Ocean",
+        file_name: "calm-ocean.mp4",
         kind: MediaKind::Video,
-        bytes: include_bytes!("../../../assets/backgrounds/videos/sunset-breathe.mp4"),
-        duration: 4.0,
+        bytes: include_bytes!("../../../assets/backgrounds/videos/calm-ocean.mp4"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/calm-ocean.webp"),
+        duration: 5.933_333_3,
         width: 1280,
         height: 720,
-        from: "#f97316",
-        to: "#db2777",
+        from: "#7b91ac",
+        to: "#70829e",
     },
     BundledBackground {
-        asset_id: "bg-vid-cobalt-flow",
-        name: "Cobalt Flow",
-        file_name: "cobalt-flow.mp4",
+        asset_id: "bg-vid-twilight-clouds",
+        name: "Twilight Clouds",
+        file_name: "twilight-clouds.mp4",
         kind: MediaKind::Video,
-        bytes: include_bytes!("../../../assets/backgrounds/videos/cobalt-flow.mp4"),
-        duration: 4.0,
-        width: 1280,
-        height: 720,
-        from: "#2563eb",
-        to: "#06b6d4",
-    },
-    BundledBackground {
-        asset_id: "bg-vid-ember-glow",
-        name: "Ember Glow",
-        file_name: "ember-glow.mp4",
-        kind: MediaKind::Video,
-        bytes: include_bytes!("../../../assets/backgrounds/videos/ember-glow.mp4"),
-        duration: 4.0,
-        width: 1280,
-        height: 720,
-        from: "#b45309",
-        to: "#991b1b",
-    },
-    BundledBackground {
-        asset_id: "bg-vid-violet-mesh",
-        name: "Violet Mesh",
-        file_name: "violet-mesh.mp4",
-        kind: MediaKind::Video,
-        bytes: include_bytes!("../../../assets/backgrounds/videos/violet-mesh.mp4"),
-        duration: 4.0,
-        width: 1280,
-        height: 720,
-        from: "#9333ea",
-        to: "#db2777",
+        bytes: include_bytes!("../../../assets/backgrounds/videos/twilight-clouds.mp4"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/twilight-clouds.webp"),
+        duration: 7.933_333_3,
+        width: 1152,
+        height: 648,
+        from: "#7391a1",
+        to: "#798886",
     },
 ];
+
+/// Lazily decoded picker thumbnails, built once from the embedded 480×270
+/// previews (decoding eleven tiny WebPs on first use, never per frame).
+static BUNDLED_THUMBNAILS: std::sync::OnceLock<
+    std::collections::HashMap<&'static str, rune::NativeSurface>,
+> = std::sync::OnceLock::new();
+
+/// The decoded preview surface for a bundled background, when it has one.
+///
+/// The first call decodes every embedded thumbnail once and caches the surfaces
+/// for the process; the picker then draws real previews instead of swatches.
+#[must_use]
+pub fn bundled_thumbnail(asset_id: &str) -> Option<&'static rune::NativeSurface> {
+    let cache = BUNDLED_THUMBNAILS.get_or_init(|| {
+        let mut surfaces = std::collections::HashMap::new();
+        for preset in BUNDLED_BACKGROUND_IMAGES
+            .iter()
+            .chain(BUNDLED_BACKGROUND_VIDEOS)
+        {
+            let surface = rune::NativeSurface::new();
+            let decoded =
+                image::load_from_memory_with_format(preset.thumbnail, image::ImageFormat::WebP)
+                    .ok()
+                    .map(|image| image.to_rgba8());
+            if let Some(rgba) = decoded {
+                let (width, height) = (rgba.width(), rgba.height());
+                let mut bgra = Vec::with_capacity(rgba.as_raw().len());
+                for pixel in rgba.pixels() {
+                    bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+                }
+                let frame = rune::native_surface::ByteFrame {
+                    width,
+                    height,
+                    format: rune::native_surface::Format::Bgra,
+                    color: rune::native_surface::ColorInfo::default(),
+                    planes: [bgra, Vec::new()],
+                };
+                if surface.push_bytes(frame, 1).is_ok() {
+                    surfaces.insert(preset.asset_id, surface);
+                }
+            }
+        }
+        surfaces
+    });
+    cache.get(asset_id)
+}
 
 /// The bundled background preset for a deterministic id, when it is one.
 #[must_use]
@@ -970,9 +1043,9 @@ mod tests {
         ));
         let engine = MediaEngine::new(Default::default());
         let count = ensure_bundled_backgrounds_registered(&engine, &base).expect("bgs prepared");
-        assert_eq!(count, 10);
-        assert_eq!(BUNDLED_BACKGROUND_IMAGES.len(), 5);
-        assert_eq!(BUNDLED_BACKGROUND_VIDEOS.len(), 5);
+        assert_eq!(count, 11);
+        assert_eq!(BUNDLED_BACKGROUND_IMAGES.len(), 8);
+        assert_eq!(BUNDLED_BACKGROUND_VIDEOS.len(), 3);
 
         for preset in BUNDLED_BACKGROUND_IMAGES
             .iter()
@@ -989,7 +1062,7 @@ mod tests {
             assert_eq!(metadata.kind, preset.kind);
             assert_eq!(metadata.duration, preset.duration);
             if preset.kind == MediaKind::Video {
-                assert_eq!(metadata.duration, 4.0, "video loops need their duration");
+                assert!(metadata.duration > 0.0, "video loops need their duration");
                 assert!(metadata.has_video);
             }
         }
@@ -1011,8 +1084,8 @@ mod tests {
             "clip-asset",
             SFX_CLICK_ASSET_ID,
             SFX_TYPING_ASSET_ID,
-            "bg-img-aurora",
-            "bg-vid-aurora-drift",
+            "bg-img-calm-ocean",
+            "bg-vid-ocean-sunset",
         ] {
             engine
                 .register(AssetId::from(id), "/nonexistent/test-media", metadata())
@@ -1020,9 +1093,9 @@ mod tests {
         }
 
         // The new project uses `project-asset` (persisted asset), `clip-asset`
-        // (a clip's media_id) and the bundled aurora still as its background.
+        // (a clip's media_id) and the bundled calm-ocean still as its background.
         let mut project = ezdit_model::Project::blank(ProjectId::from("p"), "Next");
-        project.background.asset_id = Some(AssetId::from("bg-img-aurora"));
+        project.background.asset_id = Some(AssetId::from("bg-img-calm-ocean"));
         project.assets = Some(vec![ProjectAsset {
             id: AssetId::from("project-asset"),
             name: "project-asset.png".to_owned(),
@@ -1053,8 +1126,8 @@ mod tests {
             "clip-asset",
             SFX_CLICK_ASSET_ID,
             SFX_TYPING_ASSET_ID,
-            "bg-img-aurora",
-            "bg-vid-aurora-drift",
+            "bg-img-calm-ocean",
+            "bg-vid-ocean-sunset",
         ] {
             assert!(
                 engine.asset_metadata(&AssetId::from(kept)).is_some(),
@@ -1083,8 +1156,71 @@ mod tests {
         );
         assert!(
             engine
-                .asset_metadata(&AssetId::from("bg-img-aurora"))
+                .asset_metadata(&AssetId::from("bg-img-calm-ocean"))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn bundled_backgrounds_are_real_decodable_assets_with_real_previews() {
+        assert_eq!(BUNDLED_BACKGROUND_IMAGES.len(), 8);
+        assert_eq!(BUNDLED_BACKGROUND_VIDEOS.len(), 3);
+        let mut ids = std::collections::HashSet::new();
+        for preset in BUNDLED_BACKGROUND_IMAGES
+            .iter()
+            .chain(BUNDLED_BACKGROUND_VIDEOS)
+        {
+            assert!(ids.insert(preset.asset_id), "duplicate {}", preset.asset_id);
+            assert!(
+                !preset.bytes.is_empty() && preset.bytes.len() < 2_000_000,
+                "{} bytes out of budget: {}",
+                preset.asset_id,
+                preset.bytes.len()
+            );
+            assert!(
+                !preset.thumbnail.is_empty() && preset.thumbnail.len() < 100_000,
+                "{} thumbnail out of budget: {}",
+                preset.asset_id,
+                preset.thumbnail.len()
+            );
+            let thumb =
+                image::load_from_memory_with_format(preset.thumbnail, image::ImageFormat::WebP)
+                    .unwrap_or_else(|error| {
+                        panic!("{} thumbnail decodes: {error}", preset.asset_id)
+                    });
+            assert_eq!(
+                (thumb.width(), thumb.height()),
+                (480, 270),
+                "{}",
+                preset.asset_id
+            );
+            assert!(
+                bundled_thumbnail(preset.asset_id).is_some(),
+                "{} picker surface",
+                preset.asset_id
+            );
+        }
+        for preset in BUNDLED_BACKGROUND_IMAGES {
+            let image = image::load_from_memory_with_format(preset.bytes, image::ImageFormat::WebP)
+                .unwrap_or_else(|error| panic!("{} decodes: {error}", preset.asset_id));
+            assert_eq!(
+                (image.width(), image.height()),
+                (preset.width, preset.height),
+                "{}",
+                preset.asset_id
+            );
+            assert_eq!((preset.width, preset.height), (1920, 1080));
+            assert_eq!(preset.duration, 0.0);
+        }
+        for preset in BUNDLED_BACKGROUND_VIDEOS {
+            assert!(preset.duration > 0.0, "{} loop length", preset.asset_id);
+            assert!(
+                preset.width >= 1152 && preset.height >= 648,
+                "{} is at least 648p",
+                preset.asset_id
+            );
+            // MP4 container: `ftyp` box at offset 4.
+            assert_eq!(&preset.bytes[4..8], b"ftyp", "{}", preset.asset_id);
+        }
     }
 }

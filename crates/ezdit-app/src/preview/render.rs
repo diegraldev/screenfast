@@ -449,6 +449,9 @@ impl WorkerState {
             velocity_x: 0.0,
             velocity_y: 0.0,
             velocity_scale: 0.0,
+            tilt_x: self.camera_state.tilt_x,
+            tilt_y: self.camera_state.tilt_y,
+            perspective: self.camera_state.perspective,
         });
         let spotlight =
             (self.camera_state.spotlight.intensity > 0.0).then_some(ZoomSpotlightSample {
@@ -589,6 +592,7 @@ impl WorkerState {
 
 pub(crate) fn zoom_plan(project: &Project) -> ZoomPlan {
     ZoomPlan {
+        default_effect: project.zoom_effect(),
         segments: project.zooms.clone().unwrap_or_default(),
         keyframes: Vec::new(),
         duration: project.duration(),

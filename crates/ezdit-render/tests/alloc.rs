@@ -67,6 +67,9 @@ fn scene() -> Scene {
             velocity_x: 120.0,
             velocity_y: -80.0,
             velocity_scale: 0.1,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            perspective: 0.0,
         },
         spotlight: SceneSpotlight {
             enabled: true,

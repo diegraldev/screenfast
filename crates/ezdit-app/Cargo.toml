@@ -36,6 +36,8 @@ ezdit-export.workspace = true
 ezdit-input.workspace = true
 thiserror.workspace = true
 profiling.workspace = true
+# Bundled-background picker thumbnails (already in the tree via ezdit-media).
+image = { workspace = true, features = ["jpeg", "webp"] }
 rfd.workspace = true
 global-hotkey.workspace = true
 serde.workspace = true

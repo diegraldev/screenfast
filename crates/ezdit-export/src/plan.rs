@@ -430,6 +430,7 @@ pub fn build_auto_reframe(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let count = ((duration * rate).ceil() as usize + 1).max(2);
     let plan = ZoomPlan {
+        default_effect: ezdit_model::ZoomEffect::Classic,
         segments: zooms.to_vec(),
         keyframes: Vec::new(),
         duration,
@@ -854,6 +855,7 @@ mod tests {
             },
             spotlight: None,
             ease: None,
+            effect: None,
             ramp_in: Some(0.01),
             ramp_out: Some(0.01),
             clicks: None,

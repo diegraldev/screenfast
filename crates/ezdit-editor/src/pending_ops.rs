@@ -326,6 +326,7 @@ pub fn create_zoom_segment(id: ZoomId, start: f64, duration: f64) -> ZoomSegment
         focus: ZoomFocus::default(),
         spotlight: Some(default_zoom_spotlight()),
         ease: Some(ZoomEase::Spring),
+        effect: None,
         ramp_in: None,
         ramp_out: None,
         clicks: None,

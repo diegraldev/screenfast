@@ -352,6 +352,7 @@ impl PreviewCompositor {
             blit: None,
             bind_group: None,
             zoom_plan: ZoomPlan {
+                default_effect: ezdit_model::ZoomEffect::Classic,
                 segments: Vec::new(),
                 keyframes: Vec::new(),
                 duration: 0.0,
@@ -488,6 +489,9 @@ impl PreviewCompositor {
             velocity_x: 0.0,
             velocity_y: 0.0,
             velocity_scale: 0.0,
+            tilt_x: self.camera_state.tilt_x,
+            tilt_y: self.camera_state.tilt_y,
+            perspective: self.camera_state.perspective,
         });
         let spotlight =
             (self.camera_state.spotlight.intensity > 0.0).then_some(ZoomSpotlightSample {
@@ -1037,7 +1041,7 @@ mod tests {
         app.store.execute(
             "Set background",
             Box::new(|project| {
-                project.background.asset_id = Some(AssetId::from("bg-img-aurora"));
+                project.background.asset_id = Some(AssetId::from("bg-img-calm-ocean"));
                 true
             }),
         );

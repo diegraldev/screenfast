@@ -393,6 +393,7 @@ fn segment_from_shot(
             focus: ZoomFocus::default(),
             spotlight: None,
             ease: Some(ZoomEase::Spring),
+            effect: None,
             ramp_in: Some(0.0),
             ramp_out: Some(0.0),
             clicks: Some(0),
@@ -434,6 +435,7 @@ fn segment_from_shot(
             feather: 0.35,
         }),
         ease: Some(ZoomEase::Spring),
+        effect: None,
         ramp_in: Some(ramp_in),
         ramp_out: Some(tail),
         clicks: Some(shot.clicks.len() as u32),
@@ -533,6 +535,7 @@ pub fn plan_auto_zoom(track: &TelemetryTrack, options: &AutoZoomOptions) -> crat
     );
     let keyframes = build_camera_keyframes(track, &segments, options, &cursor);
     crate::types::ZoomPlan {
+        default_effect: ezdit_model::ZoomEffect::Classic,
         segments,
         keyframes,
         duration: track_duration(track, options.end_time),
@@ -656,6 +659,7 @@ pub fn zoom_segments_for_clip_with_options(
             focus: segment.focus,
             spotlight: spotlight.or(segment.spotlight),
             ease: Some(options.ease.or(segment.ease).unwrap_or(ZoomEase::Spring)),
+            effect: segment.effect,
             ramp_in,
             ramp_out,
             clicks: segment.clicks,
