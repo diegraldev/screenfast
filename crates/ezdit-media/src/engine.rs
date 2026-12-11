@@ -603,12 +603,19 @@ impl MediaEngine {
             return Ok(Arc::clone(pump));
         }
         let worker = self.worker(asset, entry)?;
+        // Never decode further ahead than the cache can hold alongside the playhead frame;
+        // otherwise the pump immediately evicts the playhead it just decoded (livelock under
+        // small `max_frame_entries`).
+        let look_ahead_frames = self
+            .options
+            .look_ahead_frames
+            .min(self.options.max_frame_entries.saturating_sub(1).max(1));
         let pump = PreviewPump::spawn(
             asset.clone(),
             worker,
             Arc::clone(&self.cache),
             entry.metadata.fps.unwrap_or(30.0),
-            self.options.look_ahead_frames,
+            look_ahead_frames,
         );
         pumps.insert(asset.clone(), Arc::clone(&pump));
         Ok(pump)
