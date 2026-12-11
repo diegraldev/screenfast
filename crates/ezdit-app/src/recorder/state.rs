@@ -7,8 +7,9 @@
 use std::collections::BTreeMap;
 
 use ezdit_capture::{
-    CaptureSurface, DeviceCatalog, PanelMode, RecorderPhase, RecordingOptions, RecordingResult,
-    format_elapsed,
+    CaptureSurface, DeviceCatalog, PHONE_CAMERA_DEVICE_ID, PHONE_CAMERA_LABEL, PanelMode,
+    PhoneCameraStatus, RecorderPhase, RecordingOptions, RecordingResult, format_elapsed,
+    is_phone_camera_id,
 };
 use serde::{Deserialize, Serialize};
 
@@ -624,6 +625,53 @@ impl SurfaceThumb {
     }
 }
 
+/// The phone pairing panel's data: the QR payload URL plus the live server status.
+///
+/// The QR module grid is computed once when the panel data is built (see
+/// [`PhoneCameraUi::new`]) and cached, so `view` never re-encodes it per frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhoneCameraUi {
+    /// Pairing URL (QR payload).
+    pub url: String,
+    /// Live server status (connected, resolution, fps).
+    pub status: PhoneCameraStatus,
+    /// QR module grid (`true` = dark module), without the quiet zone.
+    pub qr: Vec<Vec<bool>>,
+}
+
+impl PhoneCameraUi {
+    /// Builds panel data from a server status snapshot, encoding the QR grid once.
+    #[must_use]
+    pub fn new(url: String, status: PhoneCameraStatus) -> Self {
+        let qr = qr_modules(&url);
+        Self { url, status, qr }
+    }
+
+    /// One-line status for the panel badge (`Waiting for phone…`, `Phone connected · …`).
+    #[must_use]
+    pub fn status_label(&self) -> String {
+        self.status.label()
+    }
+}
+
+/// Encodes `payload` as a QR module grid (`true` = dark). Returns an empty grid when the
+/// payload cannot be encoded (the panel then shows the URL text only).
+#[must_use]
+pub fn qr_modules(payload: &str) -> Vec<Vec<bool>> {
+    let Ok(code) = qrcode::QrCode::new(payload.as_bytes()) else {
+        return Vec::new();
+    };
+    let width = code.width();
+    let colors = code.to_colors();
+    (0..width)
+        .map(|y| {
+            (0..width)
+                .map(|x| colors.get(y * width + x) == Some(&qrcode::Color::Dark))
+                .collect()
+        })
+        .collect()
+}
+
 /// Messages the recorder UI sends to its owner.
 #[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq)]
@@ -640,6 +688,12 @@ pub enum Msg {
     SetDevices(Devices),
     /// Choose a camera.
     SetCamera(SourceChoice),
+    /// The phone pairing server's live panel data (`None` when it is not running).
+    ///
+    /// Pushed by the shell from the server's status channel (event-driven): the shell starts
+    /// the server only while the phone camera is picked, and stops it the moment the user
+    /// switches away, closes the dialog, or stops recording.
+    SetPhoneCamera(Option<PhoneCameraUi>),
     /// Choose a microphone.
     SetMicrophone(SourceChoice),
     /// Toggle system audio.
@@ -702,6 +756,8 @@ pub struct Recorder {
     pub surfaces: Vec<SurfaceItem>,
     /// Devices reported by the backend.
     pub devices: Devices,
+    /// Phone pairing panel data while the phone camera server runs; `None` otherwise.
+    pub phone_camera: Option<PhoneCameraUi>,
     /// Selected surface id.
     pub selected_surface: Option<String>,
     /// Saved preferences, including sources and toggles.
@@ -751,6 +807,7 @@ impl Recorder {
             tab: SourceTab::Screen,
             surfaces: Vec::new(),
             devices: Devices::default(),
+            phone_camera: None,
             selected_surface: None,
             preferences,
             phase: RecorderPhase::Idle,
@@ -855,10 +912,33 @@ impl Recorder {
         }
     }
 
-    /// Camera rows for the dropdown, with `Off` and the default first.
+    /// Whether the virtual phone (Wi-Fi / QR) camera is the current pick.
+    #[must_use]
+    pub fn phone_camera_selected(&self) -> bool {
+        is_phone_camera_id(self.preferences.camera.device_id())
+    }
+
+    /// Status text for the phone pairing panel.
+    #[must_use]
+    pub fn phone_status_label(&self) -> String {
+        match &self.phone_camera {
+            Some(ui) => ui.status_label(),
+            None if self.phone_camera_selected() => "Starting phone camera…".to_owned(),
+            None => "Phone camera is off".to_owned(),
+        }
+    }
+
+    /// Camera rows for the dropdown, with `Off`, the default and the virtual phone camera.
     #[must_use]
     pub fn camera_rows(&self) -> Vec<(String, String)> {
-        source_rows(&self.devices.cameras, DeviceKind::Camera)
+        let mut rows = source_rows(&self.devices.cameras, DeviceKind::Camera);
+        if !rows.iter().any(|(id, _)| id == PHONE_CAMERA_DEVICE_ID) {
+            rows.push((
+                PHONE_CAMERA_DEVICE_ID.to_owned(),
+                PHONE_CAMERA_LABEL.to_owned(),
+            ));
+        }
+        rows
     }
 
     /// Microphone rows for the dropdown.
@@ -952,7 +1032,15 @@ impl Recorder {
                 self.surfaces = surfaces;
             }
             Msg::SetDevices(devices) => self.devices = devices,
-            Msg::SetCamera(camera) => self.preferences.camera = camera,
+            Msg::SetCamera(camera) => {
+                let phone = is_phone_camera_id(camera.device_id());
+                self.preferences.camera = camera;
+                if !phone {
+                    // Switching away hides the pairing panel; the shell stops the server.
+                    self.phone_camera = None;
+                }
+            }
+            Msg::SetPhoneCamera(ui) => self.phone_camera = ui,
             Msg::SetMicrophone(microphone) => self.preferences.microphone = microphone,
             Msg::ToggleSystemAudio(on) => {
                 self.preferences.system_audio = on;
@@ -1230,6 +1318,63 @@ mod tests {
             1080,
         )]));
         assert!(recorder.can_start());
+    }
+
+    #[test]
+    fn camera_rows_end_with_the_virtual_phone_camera() {
+        let mut recorder = recorder();
+        recorder.apply(Msg::SetDevices(Devices {
+            cameras: vec![("cam-1".to_owned(), "Studio Camera".to_owned())],
+            microphones: Vec::new(),
+            system_audio: Vec::new(),
+        }));
+        let rows = recorder.camera_rows();
+        assert_eq!(
+            rows.last().map(|(id, label)| (id.as_str(), label.as_str())),
+            Some(("phone-lan", "Phone (Wi-Fi / QR)"))
+        );
+        assert!(!recorder.phone_camera_selected());
+        recorder.apply(Msg::SetCamera(SourceChoice::Device {
+            id: PHONE_CAMERA_DEVICE_ID.to_owned(),
+            label: PHONE_CAMERA_LABEL.to_owned(),
+        }));
+        assert!(recorder.phone_camera_selected());
+        assert_eq!(recorder.phone_status_label(), "Starting phone camera…");
+        assert_eq!(
+            recorder.recording_options().cam_device_id.as_deref(),
+            Some("phone-lan")
+        );
+        assert!(recorder.recording_options().webcam);
+    }
+
+    #[test]
+    fn phone_panel_data_clears_when_switching_away() {
+        let mut recorder = recorder();
+        recorder.apply(Msg::SetCamera(SourceChoice::Device {
+            id: PHONE_CAMERA_DEVICE_ID.to_owned(),
+            label: PHONE_CAMERA_LABEL.to_owned(),
+        }));
+        recorder.apply(Msg::SetPhoneCamera(Some(PhoneCameraUi::new(
+            "https://192.168.1.2:47471/camera?t=tok".to_owned(),
+            PhoneCameraStatus {
+                running: true,
+                ..PhoneCameraStatus::default()
+            },
+        ))));
+        assert_eq!(recorder.phone_status_label(), "Waiting for phone…");
+        assert!(recorder.phone_camera.is_some());
+        recorder.apply(Msg::SetCamera(SourceChoice::Off));
+        assert!(recorder.phone_camera.is_none());
+    }
+
+    #[test]
+    fn qr_grid_is_square_with_dark_modules() {
+        let url = "https://192.168.1.2:47471/camera?t=0123456789abcdef0123456789abcdef";
+        let grid = qr_modules(url);
+        assert!(!grid.is_empty());
+        assert!(grid.iter().all(|row| row.len() == grid.len()));
+        assert!(grid.iter().flatten().any(|dark| *dark));
+        assert!(grid.iter().flatten().any(|dark| !*dark));
     }
 
     #[test]

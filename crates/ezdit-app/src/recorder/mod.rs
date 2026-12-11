@@ -33,7 +33,7 @@ pub use hotkeys::{HotkeyAction, HotkeyError, HotkeyMap, NativeHotkeys, Shortcut}
 pub use hud::{HudMsg, HudState};
 pub use onboarding::{Onboarding, Permission, PermissionState};
 pub use state::{
-    DeviceKind, Devices, HudMode, KeysPreferences, MemoryPreferences, Msg, Platform,
+    DeviceKind, Devices, HudMode, KeysPreferences, MemoryPreferences, Msg, PhoneCameraUi, Platform,
     PreferenceStore, Recorder, RecorderPreferences, SavedTake, SourceChoice, SourceTab,
-    SurfaceItem, SurfaceThumb,
+    SurfaceItem, SurfaceThumb, qr_modules,
 };

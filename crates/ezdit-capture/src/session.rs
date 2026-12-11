@@ -10,6 +10,7 @@ use crate::errors::{
     backlog_warning, device_error_message, missing_screen_error, storage_error_message,
     transition_error,
 };
+use crate::phone_camera::{PhoneCameraServer, is_phone_camera_id};
 use crate::state::{
     Clock, RecorderClock, SystemClock, assert_transition, begin_clock, countdown_remaining,
     elapsed_seconds, freeze_clock, pause_clock, resume_clock,
@@ -94,6 +95,11 @@ pub struct SessionConfig {
     pub hud_origin: (f64, f64),
     /// Fixed HUD mapping; when missing it is derived from the first screen frame.
     pub hud_mapping: Option<HudRectMapping>,
+    /// Phone-over-LAN webcam server; the webcam source when the user picked
+    /// [`PHONE_CAMERA_DEVICE_ID`](crate::PHONE_CAMERA_DEVICE_ID). The server is created on
+    /// demand by the shell (only while that camera is selected) and stays running across the
+    /// take; the session attaches its sink at record start and detaches it at stop.
+    pub phone_camera: Option<Arc<PhoneCameraServer>>,
 }
 
 impl SessionConfig {
@@ -109,7 +115,15 @@ impl SessionConfig {
             clock: Arc::new(SystemClock::new()),
             hud_origin: (0.0, 0.0),
             hud_mapping: None,
+            phone_camera: None,
         }
+    }
+
+    /// Supplies the phone camera server used when the phone device id is picked.
+    #[must_use]
+    pub fn with_phone_camera(mut self, server: Arc<PhoneCameraServer>) -> Self {
+        self.phone_camera = Some(server);
+        self
     }
 
     /// Sets the encoder factory.
@@ -493,6 +507,13 @@ impl RecordingSession {
                 message: "video encoding is unavailable. Install the platform capture backend and try again.".to_owned(),
             });
         }
+        if is_phone_camera_id(options.cam_device_id.as_deref())
+            && self.config.phone_camera.is_none()
+        {
+            return Err(CaptureError::Start {
+                message: "the phone camera server is not running. Pick \"Phone (Wi-Fi / QR)\" again and scan the QR code before recording.".to_owned(),
+            });
+        }
         self.options = options.clone();
         self.surface = options.prefer_surface.unwrap_or(CaptureSurface::Unknown);
         self.panel_mode = if options.floating_panel.unwrap_or(true) {
@@ -537,10 +558,13 @@ impl RecordingSession {
     }
 
     /// The request handed to the platform backend for both preparing and starting capture.
+    /// The phone camera never opens a local device: the backend is told there is no webcam and
+    /// the phone server feeds the same sink instead.
     fn capture_request(&self) -> CaptureRequest {
         CaptureRequest {
             surface_id: self.options.surface_id.clone(),
-            include_webcam: self.options.webcam,
+            include_webcam: self.options.webcam
+                && !is_phone_camera_id(self.options.cam_device_id.as_deref()),
             include_mic: false,
             include_system_audio: self.options.system_audio,
             system_audio_device_id: self.options.system_audio_device_id.clone(),
@@ -667,6 +691,7 @@ impl RecordingSession {
         let (clock, duration) = freeze_clock(self.clock, self.config.clock.now());
         self.clock = clock;
         self.set_timeline_active(false);
+        self.detach_phone_camera();
         if let Some(telemetry) = self.telemetry.as_mut() {
             telemetry.set_phase(RecorderPhase::Stopping);
         }
@@ -762,6 +787,7 @@ impl RecordingSession {
         self.phase = RecorderPhase::Cancelled;
         self.clock = RecorderClock::idle();
         self.set_timeline_active(false);
+        self.detach_phone_camera();
         if let Some(telemetry) = self.telemetry.as_mut() {
             telemetry.set_phase(RecorderPhase::Stopping);
         }
@@ -912,11 +938,42 @@ impl RecordingSession {
             try_send_video_frame(&tx, frame, &sink_dropped, &sink_last_warn);
         });
 
+        // The platform backend and (in phone mode) the phone server share one Timeline sink:
+        // both call into the same gate/encoder path, so phone frames are indistinguishable
+        // from local webcam frames downstream.
+        let shared_sink = Arc::new(Mutex::new(sink));
+        let backend_sink: FrameSink = {
+            let shared = Arc::clone(&shared_sink);
+            Box::new(move |frame| {
+                if let Ok(mut sink) = shared.lock() {
+                    sink(frame);
+                }
+            })
+        };
         let request = self.capture_request();
-        if let Err(error) = self.backend.start(&request, sink) {
+        if let Err(error) = self.backend.start(&request, backend_sink) {
             self.warn(format!("Screen capture could not start: {error}"));
             self.fail_start();
             return Err(error);
+        }
+
+        if self.phone_mode()
+            && let Some(server) = self.config.phone_camera.clone()
+        {
+            let shared = Arc::clone(&shared_sink);
+            server.attach(
+                Box::new(move |frame| {
+                    if let Ok(mut sink) = shared.lock() {
+                        sink(frame);
+                    }
+                }),
+                Arc::clone(&self.config.clock),
+            );
+            if !server.status().connected {
+                self.warn(
+                    "The phone camera is not connected yet; connect the phone before the countdown ends or the take records the screen only.",
+                );
+            }
         }
 
         if self.options.system_audio {
@@ -950,6 +1007,19 @@ impl RecordingSession {
         self.sync_gate_bookkeeping();
         self.emit();
         Ok(())
+    }
+
+    /// Whether this take takes its webcam from the phone server.
+    fn phone_mode(&self) -> bool {
+        self.options.webcam && is_phone_camera_id(self.options.cam_device_id.as_deref())
+    }
+
+    /// Detaches the session sink from the phone server (the server itself keeps running for
+    /// the next pairing unless the shell stops it).
+    fn detach_phone_camera(&self) {
+        if let Some(server) = &self.config.phone_camera {
+            server.detach();
+        }
     }
 
     fn audio_sink(&self, kind: AssetKind) -> AudioSink {
@@ -1162,6 +1232,7 @@ impl RecordingSession {
     fn fail_start(&mut self) {
         self.phase = RecorderPhase::Cancelled;
         self.set_timeline_active(false);
+        self.detach_phone_camera();
         self.stop_mic();
         let _ = self.backend.stop();
         self.abort_worker();

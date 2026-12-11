@@ -12,6 +12,7 @@ use thiserror::Error;
 
 mod devices;
 mod errors;
+pub mod phone_camera;
 mod session;
 mod state;
 mod telemetry_recorder;
@@ -48,6 +49,11 @@ pub use devices::{
 pub use errors::{
     CaptureFailure, RecorderErrorCode, cancelled_error, describe_capture_failure,
     device_error_message, missing_screen_error, storage_error_message,
+};
+pub use phone_camera::{
+    PHONE_CAMERA_DEFAULT_PORT, PHONE_CAMERA_DEVICE_ID, PHONE_CAMERA_LABEL, PhoneCameraServer,
+    PhoneCameraStatus, decode_jpeg_frame, format_phone_url, is_phone_camera_id, lan_ipv4,
+    query_token, validate_token,
 };
 pub use session::{
     EncoderFactory, RecordingSession, SessionConfig, VideoEncoder, default_hud_position,

@@ -237,6 +237,12 @@ pub struct App {
     import_in_flight: bool,
     recorder_media_dir: PathBuf,
     recorder_warnings_seen: usize,
+    /// Live phone pairing server, present only while "Phone (Wi-Fi / QR)" is picked (created
+    /// on demand at selection, stopped the instant the pick changes, the dialog closes without
+    /// recording, or a take ends — zero startup cost otherwise).
+    phone_camera: Option<Arc<ezdit_capture::PhoneCameraServer>>,
+    /// Status events pushed by the phone server (event-driven UI updates, drained in `poll`).
+    phone_status_rx: Option<std::sync::mpsc::Receiver<ezdit_capture::PhoneCameraStatus>>,
 
     resize: Resize,
     resize_origin: f32,
@@ -379,6 +385,8 @@ impl App {
             import_in_flight: false,
             recorder_media_dir: app_data.join("recordings"),
             recorder_warnings_seen: 0,
+            phone_camera: None,
+            phone_status_rx: None,
             resize: Resize::None,
             resize_origin: 0.0,
             last_clock: 0.0,
@@ -747,6 +755,11 @@ impl App {
     pub fn open_recorder_setup(&mut self) {
         self.recorder_setup_open = true;
         self.onboarding = recorder::Onboarding::for_platform(self.recorder.platform);
+        // On-demand only: a persisted phone pick counts as the user's explicit selection, but
+        // a normal camera (or no camera) starts nothing — no cert, socket, or thread.
+        if self.recorder.phone_camera_selected() {
+            self.ensure_phone_camera();
+        }
         self.ensure_recorder_worker();
         self.send_recorder(recorder::session_worker::RecorderCommand::RefreshSources);
     }
@@ -786,19 +799,111 @@ impl App {
         }
     }
 
+    /// Starts the phone pairing server on demand (only when the phone camera is explicitly
+    /// picked — never at app start or dialog open) and mirrors its status into the recorder.
+    fn ensure_phone_camera(&mut self) {
+        if self.phone_camera.is_none() {
+            let cert_dir = self.app_data.join("phone-camera");
+            match ezdit_capture::PhoneCameraServer::start(cert_dir) {
+                Ok(server) => {
+                    self.phone_status_rx = Some(server.subscribe());
+                    if let Some(wake) = self.app_wake.clone() {
+                        server.set_wake_callback(move || {
+                            wake();
+                        });
+                    }
+                    self.phone_camera = Some(server);
+                }
+                Err(error) => {
+                    self.recorder.apply(recorder::Msg::Error(error.to_string()));
+                    self.toasts.error(
+                        "Phone camera unavailable",
+                        Some(error.to_string()),
+                        self.last_clock,
+                    );
+                    return;
+                }
+            }
+        }
+        self.drain_phone_status();
+    }
+
+    /// Stops the phone pairing server immediately (listener, sockets, threads) and clears the
+    /// pairing panel. Called when switching away from the phone camera, closing the dialog
+    /// without recording, or when a take ends.
+    fn stop_phone_camera(&mut self) {
+        self.phone_status_rx = None;
+        if let Some(server) = self.phone_camera.take() {
+            server.stop();
+        }
+        if self.recorder.phone_camera.is_some() {
+            self.recorder.apply(recorder::Msg::SetPhoneCamera(None));
+        }
+    }
+
+    /// Drains pushed phone status events (never polls the server): applies the latest snapshot
+    /// to the recorder panel. Returns whether anything changed.
+    fn drain_phone_status(&mut self) -> bool {
+        let Some(rx) = self.phone_status_rx.take() else {
+            return false;
+        };
+        let mut latest: Option<ezdit_capture::PhoneCameraStatus> = None;
+        while let Ok(status) = rx.try_recv() {
+            latest = Some(status);
+        }
+        self.phone_status_rx = Some(rx);
+        let Some(status) = latest else {
+            return false;
+        };
+        let url = status.url.clone().unwrap_or_default();
+        let unchanged = self.recorder.phone_camera.as_ref().is_some_and(|ui| {
+            ui.url == url
+                && ui.status.connected == status.connected
+                && ui.status.width == status.width
+                && ui.status.height == status.height
+                && (ui.status.fps.round() - status.fps.round()).abs() < f64::EPSILON
+                && ui.status.running == status.running
+        });
+        if unchanged {
+            return false;
+        }
+        self.recorder.apply(recorder::Msg::SetPhoneCamera(Some(
+            recorder::PhoneCameraUi::new(url, status),
+        )));
+        true
+    }
+
     /// Routes one recorder UI message: local state first, session second.
     pub fn handle_recorder_msg(&mut self, msg: recorder::Msg) {
         use recorder::session_worker::RecorderCommand;
         match &msg {
+            recorder::Msg::SetCamera(choice) => {
+                let phone = ezdit_capture::is_phone_camera_id(choice.device_id());
+                self.recorder.apply(msg);
+                if phone {
+                    self.ensure_phone_camera();
+                } else {
+                    self.stop_phone_camera();
+                }
+            }
             recorder::Msg::Start => {
                 self.recorder.apply(msg);
                 self.recorder_setup_open = false;
                 let options = self.recorder.recording_options();
                 let media_dir = self.bundle_media_dir();
                 self.recorder_media_dir = media_dir.clone();
+                // A fresh on-demand start when the phone is picked (e.g. after a prior take
+                // stopped the server); a no-op while it is already running.
+                let phone_camera = if self.recorder.phone_camera_selected() {
+                    self.ensure_phone_camera();
+                    self.phone_camera.clone()
+                } else {
+                    None
+                };
                 self.send_recorder(RecorderCommand::Start {
                     options: Box::new(options),
                     media_dir,
+                    phone_camera,
                 });
                 self.recording = true;
             }
@@ -814,6 +919,7 @@ impl App {
                 self.recorder.apply(msg);
                 self.recorder_setup_open = false;
                 self.recording = false;
+                self.stop_phone_camera();
                 self.send_recorder(RecorderCommand::Cancel);
             }
             recorder::Msg::RefreshSources => {
@@ -1551,6 +1657,7 @@ impl App {
                 self.recording = self.recorder.is_active();
             }
             RecorderEvent::Finished(result) => {
+                self.stop_phone_camera();
                 self.recording = false;
                 self.recorder_warnings_seen = 0;
                 let saved = recorder::SavedTake::from_result(&result);
@@ -1625,12 +1732,14 @@ impl App {
             }
             RecorderEvent::Cancelled => {
                 // Dismissing the OS screen picker is a normal choice, not an error.
+                self.stop_phone_camera();
                 self.recording = false;
                 self.recorder_warnings_seen = 0;
                 self.recorder
                     .apply(recorder::Msg::SetPhase(ezdit_capture::RecorderPhase::Idle));
             }
             RecorderEvent::Failed(message) => {
+                self.stop_phone_camera();
                 self.recording = false;
                 self.recorder.apply(recorder::Msg::Error(message.clone()));
                 self.toasts
@@ -2144,6 +2253,11 @@ fn close_settings(app: &mut App) {
 
 fn close_recorder_setup(app: &mut App) {
     app.recorder_setup_open = false;
+    // Closing the dialog without recording releases the phone server immediately (no-op when
+    // it never started, i.e. a normal camera was picked).
+    if !app.recorder.is_active() {
+        app.stop_phone_camera();
+    }
 }
 
 fn export_filename_edit(app: &mut App) -> &mut TextEdit {
@@ -2999,6 +3113,11 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         app.recorder_events_rx = Some(receiver);
     }
+    // Phone pairing status is pushed over a channel by the server (connect/resolution/FPS
+    // transitions); drain it here instead of polling the server.
+    if app.drain_phone_status() {
+        changed = true;
+    }
     // Mirror the take into the real floating HUD window and apply its button presses.
     if app.sync_hud() {
         changed = true;
@@ -3244,7 +3363,7 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
             app.youtube_state.open = false;
             app.settings_state.open = false;
-            app.recorder_setup_open = false;
+            close_recorder_setup(app);
             app.cheatsheet_open = false;
             app.project_menu_open = false;
             app.project_menu_state.close();

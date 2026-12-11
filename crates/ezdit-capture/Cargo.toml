@@ -21,6 +21,13 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# Phone camera over LAN: a local HTTPS/WSS server in `phone_camera.rs`. Mobile browsers only
+# allow `getUserMedia` on secure origins, so the page must be served over TLS. `rcgen` mints the
+# persisted self-signed certificate (MIT OR Apache-2.0); `rustls` with the `ring` provider serves
+# it (Apache-2.0/ISC/MIT); `image`'s JPEG decoder (zune-jpeg) turns phone frames into RGBA.
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+image = { workspace = true, features = ["jpeg"] }
 
 # ScreenCaptureKit + AVFoundation. Target-gated so Linux and Windows builds stay free of
 # Objective-C frameworks. Licences: objc2 crates are Zlib OR Apache-2.0 OR MIT.

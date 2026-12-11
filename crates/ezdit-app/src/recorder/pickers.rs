@@ -8,7 +8,9 @@
 use std::rc::Rc;
 
 use rune::tok::TextStyle;
-use rune::{Align, El, Side, SurfaceFit, col, el, icon, row, text};
+use rune::{Align, Color, El, Side, SurfaceFit, col, el, icon, row, text};
+
+use crate::recorder::state::PhoneCameraUi;
 
 use crate::icons;
 use crate::recorder::onboarding::{self, Onboarding, Permission};
@@ -401,6 +403,112 @@ fn segmented_keyed<S: 'static>(
     group
 }
 
+/// The QR pairing code drawn as native squares on a white quiet-zone box.
+///
+/// Modules are emitted as horizontal runs (one element per same-colour stretch) rather than one
+/// element per module, so a ~45×45 code costs a few hundred elements, not thousands. The cell
+/// size is fractional and sized to a fixed total, keeping every module square at any density.
+fn phone_qr(ui: &PhoneCameraUi) -> El {
+    let p = palette();
+    let n = ui.qr.len();
+    if n == 0 {
+        return el()
+            .key("recorder/phone-qr")
+            .w(150.0)
+            .h(150.0)
+            .radius(8.0)
+            .fill(Color::WHITE)
+            .items_center()
+            .justify_center()
+            .child(text("…").font(TextStyle::new(20.0, 520.0)).color(p.faint));
+    }
+    const QUIET: usize = 4;
+    let total = (n + QUIET * 2) as f32;
+    let cell = 150.0 / total;
+    let width = cell * total;
+    let quiet_w = cell * QUIET as f32;
+    let run = |dark: bool, count: usize, h: f32| {
+        el().w(cell * count as f32)
+            .h(h)
+            .fill(if dark { Color::BLACK } else { Color::WHITE })
+    };
+    let mut grid = col().key("recorder/phone-qr").gap(0.0);
+    grid = grid.child(el().w(width).h(quiet_w).fill(Color::WHITE));
+    for row_modules in &ui.qr {
+        let mut strip = row().h(cell).gap(0.0).child(run(false, QUIET, cell));
+        let mut idx = 0;
+        while idx < row_modules.len() {
+            let dark = row_modules[idx];
+            let mut count = 1;
+            while idx + count < row_modules.len() && row_modules[idx + count] == dark {
+                count += 1;
+            }
+            strip = strip.child(run(dark, count, cell));
+            idx += count;
+        }
+        strip = strip.child(run(false, QUIET, cell));
+        grid = grid.child(strip);
+    }
+    grid = grid.child(el().w(width).h(quiet_w).fill(Color::WHITE));
+    el().radius(8.0).fill(Color::WHITE).padding(8.0).child(grid)
+}
+
+/// Phone pairing panel shown while "Phone (Wi-Fi / QR)" is the picked camera: QR code, pairing
+/// URL, the one-line certificate note, and the live connection status.
+pub fn phone_camera_panel(recorder: &Recorder) -> El {
+    let p = palette();
+    let (url, connected) = match &recorder.phone_camera {
+        Some(ui) => (ui.url.clone(), ui.status.connected),
+        None => (String::new(), false),
+    };
+    let qr = match &recorder.phone_camera {
+        Some(ui) => phone_qr(ui),
+        None => phone_qr(&PhoneCameraUi {
+            url: String::new(),
+            status: ezdit_capture::PhoneCameraStatus::default(),
+            qr: Vec::new(),
+        }),
+    };
+    col()
+        .key("recorder/phone-panel")
+        .w_full()
+        .gap(8.0)
+        .child(
+            text("Phone camera")
+                .font(TextStyle::new(11.0, 560.0))
+                .color(p.ink),
+        )
+        .child(
+            row().w_full().gap(12.0).child(qr).child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .child(
+                        text(if url.is_empty() {
+                            "Starting phone camera…".to_owned()
+                        } else {
+                            url
+                        })
+                        .font(TextStyle::new(10.5, 480.0))
+                        .color(p.muted)
+                        .wrap(),
+                    )
+                    .child(
+                        text("Same Wi-Fi · First time: tap Advanced → Proceed")
+                            .font(TextStyle::new(10.0, 430.0))
+                            .color(p.faint)
+                            .wrap(),
+                    )
+                    .child(
+                        text(recorder.phone_status_label())
+                            .font(TextStyle::new(11.0, 540.0))
+                            .color(if connected { p.success } else { p.muted }),
+                    ),
+            ),
+        )
+}
+
 /// The full setup card: source grid, devices, recording options, onboarding and start button.
 pub fn setup<S: 'static>(
     recorder: &Recorder,
@@ -633,6 +741,11 @@ pub fn setup<S: 'static>(
     body = body
         .child(ui::hairline())
         .child(row().w_full().gap(14.0).child(left_col).child(right_col));
+    if recorder.phone_camera_selected() {
+        body = body
+            .child(ui::hairline())
+            .child(phone_camera_panel(recorder));
+    }
 
     let can_start = recorder.can_start();
     let start = ui::button_with_icon(
@@ -824,6 +937,39 @@ mod tests {
         assert_eq!(rt.state.recorder.preferences.frame_rate, 30);
         tap(&mut rt, "recorder/countdown/2");
         assert_eq!(rt.state.recorder.preferences.countdown, 5);
+    }
+
+    #[test]
+    fn selecting_phone_shows_the_qr_pairing_panel() {
+        let mut rt = runtime();
+        assert!(rt.find("recorder/phone-panel").is_none());
+        tap(&mut rt, "recorder/camera");
+        // Rows: Off, Default, Studio Camera, Phone (Wi-Fi / QR).
+        tap(&mut rt, "recorder/camera/option/3");
+        assert!(rt.state.recorder.phone_camera_selected());
+        assert!(rt.find("recorder/phone-panel").is_some());
+        // The shell pushes live panel data once the server is up.
+        rt.state.recorder.apply(Msg::SetPhoneCamera(Some(
+            crate::recorder::state::PhoneCameraUi::new(
+                "https://192.168.1.2:47471/camera?t=tok".to_owned(),
+                ezdit_capture::PhoneCameraStatus {
+                    running: true,
+                    connected: true,
+                    width: 1280,
+                    height: 720,
+                    fps: 30.0,
+                    frames_received: 12,
+                    url: Some("https://192.168.1.2:47471/camera?t=tok".to_owned()),
+                    error: None,
+                },
+            ),
+        )));
+        rt.frame(0.4);
+        assert!(rt.find("recorder/phone-qr").is_some());
+        assert_eq!(
+            rt.state.recorder.phone_status_label(),
+            "Phone connected · 1280×720 · 30 fps"
+        );
     }
 
     #[test]

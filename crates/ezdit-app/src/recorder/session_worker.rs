@@ -33,6 +33,9 @@ pub enum RecorderCommand {
         options: Box<RecordingOptions>,
         /// Bundle media folder the take is written to.
         media_dir: PathBuf,
+        /// Live phone pairing server when the phone camera is picked. Created on demand by the
+        /// shell only while that camera is selected; never at app start.
+        phone_camera: Option<Arc<ezdit_capture::PhoneCameraServer>>,
     },
     /// Pause or resume the active take.
     TogglePause,
@@ -153,7 +156,11 @@ pub fn run(
                     }
                 }
             }
-            Ok(RecorderCommand::Start { options, media_dir }) => {
+            Ok(RecorderCommand::Start {
+                options,
+                media_dir,
+                phone_camera,
+            }) => {
                 if let Some(mut old) = session.take() {
                     let _ = old.cancel();
                 }
@@ -161,7 +168,13 @@ pub fn run(
                 let next_hud_mask = options.floating_panel == Some(true)
                     && options.hud_capture_excluded == Some(false);
                 current_media_dir = Some(media_dir.clone());
-                match start_session(*options, media_dir, events.clone(), wake.clone()) {
+                match start_session(
+                    *options,
+                    media_dir,
+                    phone_camera,
+                    events.clone(),
+                    wake.clone(),
+                ) {
                     Ok((mut fresh, handle)) => {
                         cursor_handle = handle;
                         hud_mask_enabled = next_hud_mask;
@@ -288,6 +301,7 @@ fn record_hud_if_needed(session: &mut RecordingSession, hud_mask_enabled: bool) 
 fn start_session(
     options: RecordingOptions,
     media_dir: PathBuf,
+    phone_camera: Option<Arc<ezdit_capture::PhoneCameraServer>>,
     events: Sender<RecorderEvent>,
     wake: Option<Waker>,
 ) -> Result<(RecordingSession, CursorHandle), CaptureError> {
@@ -295,6 +309,9 @@ fn start_session(
     let mut config = SessionConfig::new(media_dir)
         .with_encoder(Arc::new(FfmpegEncoderFactory))
         .with_clock(clock.clone());
+    if let Some(server) = phone_camera {
+        config = config.with_phone_camera(server);
+    }
     if options.mic {
         config = config.with_mic(Box::new(CpalMicCapture::new(options.mic_device_id.clone())));
     }
