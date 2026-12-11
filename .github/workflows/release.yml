@@ -72,12 +72,12 @@ jobs:
       # Install sccache before any cargo invocation. With RUSTC_WRAPPER set above,
       # each dependency (including the C++ parts of whisper.cpp, wgpu and Rune)
       # is cached separately and reused by later release builds.
-      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: mozilla-actions/sccache-action@v0.0.11
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         if: runner.os != 'macOS'
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         if: runner.os == 'macOS'
         with:
           # Apple silicon only: ort-sys ships no x86_64-apple-darwin ORT
@@ -120,7 +120,7 @@ jobs:
 
       - name: Cache macOS FFmpeg build
         if: runner.os == 'macOS'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             target/ffmpeg-src
@@ -134,7 +134,7 @@ jobs:
       - name: Cache LGPL FFmpeg (Linux)
         if: runner.os == 'Linux'
         id: ffmpeg-cache-linux
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ffmpeg
           key: ffmpeg-lgpl-${{ matrix.name }}-${{ env.FFMPEG_CHANNEL }}
@@ -142,7 +142,7 @@ jobs:
       - name: Cache LGPL FFmpeg (Windows)
         if: runner.os == 'Windows'
         id: ffmpeg-cache-windows
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ffmpeg
           key: ffmpeg-lgpl-${{ matrix.name }}-${{ env.FFMPEG_CHANNEL }}
@@ -361,7 +361,7 @@ jobs:
             shasum -a 256 "${files[@]}" > "SHA256SUMS-${{ matrix.name }}.txt"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/*
@@ -379,7 +379,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
