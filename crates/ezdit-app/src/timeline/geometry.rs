@@ -51,6 +51,33 @@ pub fn spring_step(current: f64, velocity: f64, target: f64, dt: f64) -> (f64, f
     (current + next_velocity * dt, next_velocity)
 }
 
+/// Live-offset sentinel for a playhead that falls outside the track viewport: the element is
+/// parked far off-screen (and clipped by its container) instead of being clamped to an edge,
+/// so it can never bleed into the track-header column or wrap around the viewport.
+pub const HIDDEN_PLAYHEAD_X: f32 = -10_000.0;
+
+/// The playhead's viewport x if it lies strictly inside the track content area
+/// (`header_width <= x <= viewport_width`), else `None`.
+///
+/// A playhead scrolled left of the content area must be hidden, never drawn over the fixed
+/// track-header column, and never clamped/wrapped to an edge. When the viewport is not known
+/// yet (`viewport_width <= header_width`, e.g. before the first layout) there is nothing to
+/// clip against, so the raw coordinate passes through.
+#[must_use]
+pub fn track_viewport_x(x: f64, viewport_width: f64, header_width: f64) -> Option<f64> {
+    if !x.is_finite() {
+        return None;
+    }
+    if !(viewport_width.is_finite() && viewport_width > header_width) {
+        return Some(x);
+    }
+    if x < header_width || x > viewport_width {
+        None
+    } else {
+        Some(x)
+    }
+}
+
 /// Keeps a scroll offset inside its scrollable range.
 #[must_use]
 pub fn clamp_scroll(value: f64, content: f64, viewport: f64) -> f64 {
@@ -318,6 +345,27 @@ pub fn auto_timeline_height(content_height: f64, window_height: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playhead_x_is_clipped_to_the_track_content_area() {
+        let header = 176.0;
+        let viewport = 1000.0;
+        // Inside the content area (header edge inclusive): drawn at its exact x.
+        assert_eq!(track_viewport_x(176.0, viewport, header), Some(176.0));
+        assert_eq!(track_viewport_x(500.0, viewport, header), Some(500.0));
+        assert_eq!(track_viewport_x(1000.0, viewport, header), Some(1000.0));
+        // Left of the content area: hidden, never clamped onto the header column and
+        // never wrapped to the right edge.
+        assert_eq!(track_viewport_x(175.9, viewport, header), None);
+        assert_eq!(track_viewport_x(0.0, viewport, header), None);
+        assert_eq!(track_viewport_x(-400.0, viewport, header), None);
+        // Right of the viewport: hidden, not clamped to the last pixel.
+        assert_eq!(track_viewport_x(1000.1, viewport, header), None);
+        assert_eq!(track_viewport_x(f64::NAN, viewport, header), None);
+        assert_eq!(track_viewport_x(f64::INFINITY, viewport, header), None);
+        // Unknown viewport (before first layout): nothing to clip against yet.
+        assert_eq!(track_viewport_x(120.0, 0.0, header), Some(120.0));
+    }
 
     #[test]
     fn zoom_fraction_round_trips() {

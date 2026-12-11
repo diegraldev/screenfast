@@ -969,6 +969,8 @@ impl App {
     pub fn toggle_play(&mut self) {
         self.transport.toggle();
         if self.transport.is_playing() {
+            // (Re)starting playback re-engages playhead paging after a manual scroll.
+            self.timeline.auto_follow_playhead = true;
             if let Some(engine) = &self.audio_engine {
                 engine.set_project(self.store.project_arc());
                 engine.seek(self.transport.time());
@@ -3206,7 +3208,12 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
             app.transport.advance(dt);
             now = app.transport.time();
         }
-        app.timeline.follow_playhead(now);
+        if app.timeline.follow_playhead(now) {
+            // A page-scroll moved every baked-in clip position with it, so the tree must
+            // rebuild this poll. Without this the clips stay at the old scroll offset
+            // while the live playhead teleports left — playback looks like it loops.
+            changed = true;
+        }
         // The playhead is a Live binding, so playback needs frame polls but no view rebuild.
         tx.request_poll();
     } else if let Some(engine) = &app.audio_engine {

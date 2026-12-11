@@ -197,11 +197,13 @@ fn body(app: &App) -> El {
     // end marker at t = 1.0 s over bare lanes.
     let duration = project.duration();
     let has_clips = project.clips().next().is_some();
-    if has_clips && duration > 0.0 {
-        let x = app.timeline.x_for_time(duration) as f32;
+    if has_clips
+        && duration > 0.0
+        && let Some(x) = app.timeline.visible_x_for_time(duration)
+    {
         children.push(
             el().key("timeline/end-marker")
-                .absolute(x, 0.0)
+                .absolute(x as f32, 0.0)
                 .w(1.0)
                 .h_full()
                 .fill(palette().line_strong.alpha(0.6)),
@@ -221,19 +223,26 @@ fn body(app: &App) -> El {
         );
     }
 
-    // The playhead rides over every lane; its translation is a live value.
-    children.push(
-        el().key("timeline/playhead")
-            .absolute(0.0, 0.0)
-            .w(1.0)
-            .h_full()
-            .fill(palette().steel)
-            .live_offset(app.timeline.playhead()),
-    );
-    if let Some(guide) = app.timeline.guide {
+    // The playhead rides over every lane; its translation is a live value. It is only
+    // built inside the track content area — when it scrolls out, the live offset parks
+    // off-screen (see `TimelineState::sync_playhead`) instead of bleeding over the
+    // track-header column on the left.
+    if app.timeline.playhead_visible() {
+        children.push(
+            el().key("timeline/playhead")
+                .absolute(0.0, 0.0)
+                .w(1.0)
+                .h_full()
+                .fill(palette().steel)
+                .live_offset(app.timeline.playhead()),
+        );
+    }
+    if let Some(guide) = app.timeline.guide
+        && let Some(x) = app.timeline.visible_x_for_time(guide)
+    {
         children.push(
             el().key("timeline/snap-guide")
-                .absolute(app.timeline.x_for_time(guide) as f32, 0.0)
+                .absolute(x as f32, 0.0)
                 .w(1.0)
                 .h_full()
                 .fill(palette().warning),

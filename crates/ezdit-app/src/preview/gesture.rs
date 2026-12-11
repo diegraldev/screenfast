@@ -9,28 +9,16 @@ use ezdit_editor::preview_gestures::{
     self, Camera, ResizeHandle, ResizeOptions, RotateOptions, SelectableClip, SnapGuide,
     SnapOptions,
 };
-use ezdit_model::{
-    BlurBlock, BlurBlockId, CaptionId, ClipId, ClipKind, CropRect, KeystrokeId, TextPlacement,
-    Transform,
-};
-
-/// A text overlay item that can be dragged/resized on the preview.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TextTarget {
-    /// A caption block.
-    Caption(CaptionId),
-    /// A keystroke chip.
-    Keystroke(KeystrokeId),
-}
+use ezdit_model::{BlurBlock, BlurBlockId, ClipId, ClipKind, CropRect, Transform};
 
 /// The topmost layer under a point, in strict canvas z-order.
+///
+/// Captions and keystrokes are deliberately absent: they are not selectable or draggable
+/// on the preview canvas (their position comes from the Text inspector's 9-position
+/// grid), so a click on a caption falls through to the layer painted under it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayerHit {
-    /// A caption (topmost).
-    Caption(CaptionId),
-    /// A keystroke chip (topmost, with captions).
-    Keystroke(KeystrokeId),
-    /// A blur block.
+    /// A blur block (topmost).
     Blur(BlurBlockId),
     /// A webcam clip (always over screen/video clips).
     Webcam(ClipId),
@@ -46,28 +34,17 @@ fn rect_contains(rect: &Rect, point: Point) -> bool {
 }
 
 /// Resolves the topmost layer under `point` (project pixels) in strict z-order:
-/// captions/keystrokes first, then blur blocks, then webcam clips, then the
-/// screen/video clip (the bottom/background layer). Within a layer the last rect in
-/// the slice wins, matching painter's order. An overlay on top of the video must
-/// therefore select the overlay, never the video behind it.
+/// blur blocks first, then webcam clips, then the screen/video clip (the
+/// bottom/background layer). Within a layer the last rect in the slice wins,
+/// matching painter's order. An overlay on top of the video must therefore
+/// select the overlay, never the video behind it. Captions/keystrokes are not
+/// hit-tested here at all: they cannot be selected on the preview canvas.
 #[must_use]
 pub fn topmost_layer_hit(
     point: Point,
-    captions: &[(CaptionId, Rect)],
-    keystrokes: &[(KeystrokeId, Rect)],
     blurs: &[(BlurBlockId, Rect)],
     clips: &[(ClipId, ClipKind, Rect)],
 ) -> Option<LayerHit> {
-    for (id, rect) in captions.iter().rev() {
-        if rect_contains(rect, point) {
-            return Some(LayerHit::Caption(id.clone()));
-        }
-    }
-    for (id, rect) in keystrokes.iter().rev() {
-        if rect_contains(rect, point) {
-            return Some(LayerHit::Keystroke(id.clone()));
-        }
-    }
     for (id, rect) in blurs.iter().rev() {
         if rect_contains(rect, point) {
             return Some(LayerHit::Blur(id.clone()));
@@ -91,6 +68,38 @@ pub fn topmost_layer_hit(
         }
     }
     None
+}
+
+/// Which clip a click on the selected clip's *body* selects and starts moving.
+///
+/// Resize/rotate/crop handles of the selected clip are resolved by the caller before
+/// this runs, so handles still win on an exact handle hit. On the body, strict
+/// z-order decides: the topmost clip under `point` wins — a webcam bubble over the
+/// selected fullscreen screen clip selects the webcam, never the screen behind it.
+/// With nothing over it, the selected clip itself is the target. `None` when neither
+/// the selected clip nor any clip covers the point.
+#[must_use]
+pub fn body_click_target(
+    point: Point,
+    clips: &[(ClipId, ClipKind, Rect)],
+    selected: &ClipId,
+) -> Option<ClipId> {
+    match topmost_layer_hit(point, &[], clips) {
+        Some(LayerHit::Webcam(id) | LayerHit::Clip(id)) => Some(id),
+        _ => clips
+            .iter()
+            .rev()
+            .find(|(id, _, rect)| id == selected && rect_contains(rect, point))
+            .map(|(id, _, _)| id.clone()),
+    }
+}
+
+/// Whether a blur block draws any editor chrome (dashed outline, fill, handles,
+/// label). Only the selected block does: an unselected blur is invisible editor-wise
+/// (zero visual chrome over the video) while remaining directly clickable.
+#[must_use]
+pub fn blur_has_chrome(selected: bool) -> bool {
+    selected
 }
 
 /// Smallest normalized crop edge.
@@ -148,17 +157,6 @@ enum Kind {
         origin_rect: Rect,
         handle: ResizeHandle,
     },
-    TextMove {
-        target: TextTarget,
-        origin_rect: Rect,
-        origin_scale: f64,
-    },
-    TextResize {
-        target: TextTarget,
-        origin_rect: Rect,
-        origin_scale: f64,
-        handle: ResizeHandle,
-    },
 }
 
 /// What one pointer sample produced.
@@ -170,8 +168,6 @@ pub struct Update {
     pub crop: Option<(ClipId, CropRect)>,
     /// New blur block for a blur gesture.
     pub blur: Option<BlurBlock>,
-    /// New placement for a caption/keystroke drag or resize.
-    pub text_placement: Option<(TextTarget, TextPlacement)>,
     /// Alignment guides to draw this frame.
     pub guides: Vec<SnapGuide>,
     /// Marquee rectangle in project space.
@@ -286,48 +282,6 @@ impl Gesture {
                 id,
                 origin,
                 origin_rect,
-            },
-            context,
-            start,
-        )
-    }
-
-    /// Starts moving a caption or keystroke chip by its project-space rect.
-    #[must_use]
-    pub fn move_text(
-        context: &GestureContext,
-        start: Point,
-        target: TextTarget,
-        origin_rect: Rect,
-        origin_scale: f64,
-    ) -> Self {
-        Self::new(
-            Kind::TextMove {
-                target,
-                origin_rect,
-                origin_scale,
-            },
-            context,
-            start,
-        )
-    }
-
-    /// Starts resizing a caption or keystroke chip (uniform scale from any handle).
-    #[must_use]
-    pub fn resize_text(
-        context: &GestureContext,
-        start: Point,
-        target: TextTarget,
-        origin_rect: Rect,
-        origin_scale: f64,
-        handle: ResizeHandle,
-    ) -> Self {
-        Self::new(
-            Kind::TextResize {
-                target,
-                origin_rect,
-                origin_scale,
-                handle,
             },
             context,
             start,
@@ -553,70 +507,6 @@ impl Gesture {
                     ..Update::default()
                 }
             }
-            Kind::TextMove {
-                target,
-                origin_rect,
-                origin_scale,
-            } => {
-                let dx = world.x - self.start.x;
-                let dy = world.y - self.start.y;
-                let mut rect = Rect::new(
-                    origin_rect.x + dx,
-                    origin_rect.y + dy,
-                    origin_rect.width,
-                    origin_rect.height,
-                );
-                let correction = clamp_rect(rect, self.canvas);
-                rect.x += correction.x;
-                rect.y += correction.y;
-                Update {
-                    text_placement: Some((
-                        target.clone(),
-                        placement_for_rect(rect, *origin_scale, self.canvas),
-                    )),
-                    ..Update::default()
-                }
-            }
-            Kind::TextResize {
-                target,
-                origin_rect,
-                origin_scale,
-                handle,
-            } => {
-                let delta = Point::new(world.x - self.start.x, world.y - self.start.y);
-                let resized = if keep_aspect {
-                    // Text scales uniformly anyway; the lock is the same gesture with the
-                    // dominant axis driving both dimensions.
-                    resize_rect_keep_aspect(*origin_rect, *handle, delta, MIN_BLUR)
-                } else {
-                    resize_rect(*origin_rect, *handle, delta, MIN_BLUR)
-                };
-                let factor_x = if origin_rect.width > 0.0 {
-                    resized.width / origin_rect.width
-                } else {
-                    1.0
-                };
-                let factor_y = if origin_rect.height > 0.0 {
-                    resized.height / origin_rect.height
-                } else {
-                    1.0
-                };
-                let factor = if keep_aspect {
-                    factor_x.max(factor_y)
-                } else if (factor_x - 1.0).abs() >= (factor_y - 1.0).abs() {
-                    factor_x
-                } else {
-                    factor_y
-                };
-                let scale = (origin_scale * factor).clamp(0.1, 8.0);
-                Update {
-                    text_placement: Some((
-                        target.clone(),
-                        placement_for_rect(resized, scale, self.canvas),
-                    )),
-                    ..Update::default()
-                }
-            }
         }
     }
 
@@ -677,22 +567,6 @@ pub fn resize_rect(rect: Rect, handle: ResizeHandle, delta: Point, min_size: f64
         bottom = (bottom + delta.y).max(top + min_size);
     }
     Rect::new(left, top, right - left, bottom - top)
-}
-
-/// Normalized placement whose centre is `rect`'s centre on `canvas`.
-#[must_use]
-pub fn placement_for_rect(rect: Rect, scale: f64, canvas: Size) -> TextPlacement {
-    let width = canvas.width.max(1.0);
-    let height = canvas.height.max(1.0);
-    TextPlacement {
-        x: ((rect.x + rect.width / 2.0) / width).clamp(0.0, 1.0),
-        y: ((rect.y + rect.height / 2.0) / height).clamp(0.0, 1.0),
-        scale: if scale.is_finite() && scale > 0.0 {
-            scale.clamp(0.1, 8.0)
-        } else {
-            1.0
-        },
-    }
 }
 
 /// Resizes a rectangle from one handle while preserving its aspect ratio.
@@ -978,14 +852,6 @@ mod tests {
     #[test]
     fn layer_hit_testing_prefers_overlays_over_the_video_below() {
         use ezdit_model::ClipKind;
-        let captions = vec![(
-            CaptionId::from("cap-1"),
-            Rect::new(100.0, 800.0, 600.0, 120.0),
-        )];
-        let keys = vec![(
-            KeystrokeId::from("key-1"),
-            Rect::new(100.0, 900.0, 300.0, 60.0),
-        )];
         let blurs = vec![(
             BlurBlockId::from("blur-1"),
             Rect::new(400.0, 200.0, 400.0, 300.0),
@@ -1003,17 +869,7 @@ mod tests {
                 Rect::new(1500.0, 700.0, 360.0, 300.0),
             ),
         ];
-        let hit = |point: Point| topmost_layer_hit(point, &captions, &keys, &blurs, &clips);
-        assert_eq!(
-            hit(Point::new(200.0, 850.0)),
-            Some(LayerHit::Caption(CaptionId::from("cap-1"))),
-            "caption over the fullscreen video selects the caption"
-        );
-        assert_eq!(
-            hit(Point::new(200.0, 940.0)),
-            Some(LayerHit::Keystroke(KeystrokeId::from("key-1"))),
-            "keystroke chip (below the caption band) selects the chip"
-        );
+        let hit = |point: Point| topmost_layer_hit(point, &blurs, &clips);
         assert_eq!(
             hit(Point::new(600.0, 350.0)),
             Some(LayerHit::Blur(BlurBlockId::from("blur-1"))),
@@ -1029,7 +885,65 @@ mod tests {
             Some(LayerHit::Clip(ClipId::from("screen"))),
             "bare video selects the bottom screen layer"
         );
+        // Where captions/keystrokes are painted (bottom band) nothing intercepts the
+        // click any more: captions and keystrokes are not hit-tested on the preview,
+        // so the point falls straight through to the screen clip below.
+        assert_eq!(
+            hit(Point::new(200.0, 850.0)),
+            Some(LayerHit::Clip(ClipId::from("screen"))),
+            "a caption band click falls through to the clip below it"
+        );
         assert_eq!(hit(Point::new(-50.0, -50.0)), None);
+    }
+
+    #[test]
+    fn clicking_the_webcam_body_selects_it_even_while_the_screen_is_selected() {
+        use ezdit_model::ClipKind;
+        let clips = vec![
+            (
+                ClipId::from("screen"),
+                ClipKind::Screen,
+                Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            ),
+            (
+                ClipId::from("webcam"),
+                ClipKind::Webcam,
+                Rect::new(1500.0, 700.0, 360.0, 300.0),
+            ),
+        ];
+        let screen = ClipId::from("screen");
+        let webcam = ClipId::from("webcam");
+        // The regression: Screen is selected, the click lands inside the webcam
+        // bubble painted on top of it — the body click must route to the webcam.
+        assert_eq!(
+            body_click_target(Point::new(1600.0, 800.0), &clips, &screen),
+            Some(webcam.clone()),
+            "webcam body wins over the selected screen behind it"
+        );
+        // Bare screen body still routes to the selected screen clip.
+        assert_eq!(
+            body_click_target(Point::new(960.0, 540.0), &clips, &screen),
+            Some(screen.clone())
+        );
+        // Webcam selected, click on its own body: stays the webcam.
+        assert_eq!(
+            body_click_target(Point::new(1600.0, 800.0), &clips, &webcam),
+            Some(webcam)
+        );
+        // Nothing there at all.
+        assert_eq!(
+            body_click_target(Point::new(-50.0, -50.0), &clips, &screen),
+            None
+        );
+    }
+
+    #[test]
+    fn blur_chrome_is_only_for_the_selected_block() {
+        assert!(
+            !blur_has_chrome(false),
+            "no outline/handles when unselected"
+        );
+        assert!(blur_has_chrome(true));
     }
 
     #[test]
@@ -1051,43 +965,6 @@ mod tests {
         assert!(
             (free.width / free.height - 2.0).abs() > 0.1,
             "free resize distorts: {free:?}"
-        );
-    }
-
-    #[test]
-    fn text_items_move_and_scale_by_drag() {
-        let target = TextTarget::Caption(CaptionId::from("cap-1"));
-        let origin = Rect::new(760.0, 900.0, 400.0, 80.0);
-        let gesture = Gesture::move_text(
-            &context(),
-            Point::new(960.0, 940.0),
-            target.clone(),
-            origin,
-            1.0,
-        );
-        let update = gesture.update(Point::new(480.0, 540.0), false);
-        let (moved_target, placement) = update.text_placement.expect("caption moved");
-        assert_eq!(moved_target, target);
-        assert!(
-            (placement.x - 0.25).abs() < 1e-9,
-            "centre follows the drag: {placement:?}"
-        );
-        assert!((placement.scale - 1.0).abs() < 1e-9);
-
-        let gesture = Gesture::resize_text(
-            &context(),
-            Point::new(1160.0, 980.0),
-            TextTarget::Keystroke(KeystrokeId::from("key-1")),
-            Rect::new(100.0, 900.0, 200.0, 50.0),
-            1.0,
-            ResizeHandle::Se,
-        );
-        // Shift held: dragging mostly sideways still scales uniformly.
-        let update = gesture.update(Point::new(1360.0, 990.0), true);
-        let (_, placement) = update.text_placement.expect("chip resized");
-        assert!(
-            (placement.scale - 2.0).abs() < 1e-9,
-            "uniform scale from the dominant axis: {placement:?}"
         );
     }
 

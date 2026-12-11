@@ -16,7 +16,8 @@ use ezdit_model::{BlurBlockId, CaptionId, ClipId, KeystrokeId, Project, TrackId,
 use rune::Live;
 
 use super::geometry::{
-    SPRING_REST, clamp_scroll, fit_pixels_per_second, spring_step, zoom_fraction,
+    HIDDEN_PLAYHEAD_X, SPRING_REST, clamp_scroll, fit_pixels_per_second, spring_step,
+    track_viewport_x, zoom_fraction,
 };
 
 /// Width of the fixed label column in points.
@@ -256,6 +257,9 @@ pub struct TimelineState {
     pub drag: Option<Drag>,
     /// Which lane `+` picker menu is currently open, if any.
     pub add_menu: Option<LaneAddMenu>,
+    /// Page-scroll so the playhead stays in view during playback. A manual horizontal
+    /// scroll turns this off; scrubbing or pressing play turns it back on.
+    pub auto_follow_playhead: bool,
 
     zoom_velocity: f64,
     scroll_velocity: f64,
@@ -299,6 +303,7 @@ impl Default for TimelineState {
             guide: None,
             drag: None,
             add_menu: None,
+            auto_follow_playhead: true,
             zoom_velocity: 0.0,
             scroll_velocity: 0.0,
             playhead: Live::new([LABEL_WIDTH as f32, 0.0]),
@@ -399,12 +404,43 @@ impl TimelineState {
         time_at_cursor(self.scroll_left, x, self.pixels_per_second, LABEL_WIDTH)
     }
 
+    /// Viewport x of `time` if it sits inside the track content area, else `None`.
+    ///
+    /// The playhead is only ever drawn for `Some` results: a time scrolled left of the
+    /// track-header column (or right of the viewport) is hidden outright, never clamped
+    /// onto the header and never wrapped modulo the viewport width.
+    #[must_use]
+    pub fn visible_x_for_time(&self, time: f64) -> Option<f64> {
+        track_viewport_x(
+            self.x_for_time(time),
+            f64::from(self.viewport_width),
+            LABEL_WIDTH,
+        )
+    }
+
+    /// Whether the published playhead is currently inside the track content area.
+    #[must_use]
+    pub fn playhead_visible(&self) -> bool {
+        self.visible_x_for_time(self.playhead_time).is_some()
+    }
+
     /// Publishes the playhead for `time` without running a view pass.
+    ///
+    /// Outside the track content area the live offsets park at [`HIDDEN_PLAYHEAD_X`], so
+    /// playback hides the line cleanly instead of drawing it over the track headers.
     pub fn sync_playhead(&mut self, time: f64) {
         self.playhead_time = time.max(0.0);
-        let x = self.x_for_time(self.playhead_time) as f32;
-        self.playhead.set([x, 0.0]);
-        self.playhead_ruler.set([x - LABEL_WIDTH as f32, 0.0]);
+        match self.visible_x_for_time(self.playhead_time) {
+            Some(x) => {
+                let x = x as f32;
+                self.playhead.set([x, 0.0]);
+                self.playhead_ruler.set([x - LABEL_WIDTH as f32, 0.0]);
+            }
+            None => {
+                self.playhead.set([HIDDEN_PLAYHEAD_X, 0.0]);
+                self.playhead_ruler.set([HIDDEN_PLAYHEAD_X, 0.0]);
+            }
+        }
     }
 
     /// Re-publishes the playhead after a zoom or scroll change.
@@ -530,6 +566,11 @@ impl TimelineState {
             self.target_pixels_per_second,
             f64::from(self.viewport_width),
         );
+        // A manual horizontal scroll takes over from playback paging until the user
+        // scrubs or presses play again (see `scrub` / `App::toggle_play`).
+        if dx.abs() > f64::EPSILON {
+            self.auto_follow_playhead = false;
+        }
         self.target_scroll_left = (self.target_scroll_left - dx).clamp(0.0, max_scroll);
         self.scroll_left = (self.scroll_left - dx).clamp(0.0, max_scroll);
         self.scroll_velocity = 0.0;
@@ -837,20 +878,133 @@ impl TimelineState {
 
     /// Scrub on the ruler: seek and publish immediately.
     pub fn scrub(&mut self, transport: &Transport, x: f64, duration: f64) {
+        // Scrubbing returns control to playback paging even after a manual scroll.
+        self.auto_follow_playhead = true;
         let time = self.time_at(x).clamp(0.0, duration.max(0.0));
         transport.seek(time);
         self.sync_playhead(time);
         self.drag = Some(Drag::Scrub);
     }
 
-    /// Keeps the playhead in view during playback while scrolling only when it leaves the band.
-    pub fn follow_playhead(&mut self, time: f64) {
-        let x = self.x_for_time(time);
-        let left = LABEL_WIDTH;
-        let right = f64::from(self.viewport_width) - 48.0;
-        if x > right || x < left {
-            self.target_scroll_left = (time_to_x(time, self.pixels_per_second) - 48.0).max(0.0);
-            self.scroll_left = self.target_scroll_left;
+    /// Keeps the playhead in view during playback by paging the scroll offset.
+    ///
+    /// Returns `true` when this call page-scrolled. That matters beyond the offset
+    /// itself: clips are baked into the element tree at build time, so a page must
+    /// trigger a view rebuild in the same poll. Without it the clips stay painted at
+    /// the old scroll offset while the live playhead teleports back to the left edge —
+    /// the playhead appears to loop inside a static viewport while playback continues.
+    /// With the rebuild, content and playhead page together and the playhead's
+    /// content-relative position only ever advances.
+    pub fn follow_playhead(&mut self, time: f64) -> bool {
+        if !self.auto_follow_playhead {
+            return false;
         }
+        let viewport = f64::from(self.viewport_width);
+        if !viewport.is_finite() || viewport <= LABEL_WIDTH + 48.0 {
+            return false;
+        }
+        let x = self.x_for_time(time);
+        let right = viewport - 48.0;
+        if x <= right && x >= LABEL_WIDTH {
+            return false;
+        }
+        let next_scroll = (time_to_x(time, self.pixels_per_second) - 48.0).max(0.0);
+        let changed = (next_scroll - self.scroll_left).abs() > 1e-9;
+        self.target_scroll_left = next_scroll;
+        self.scroll_left = next_scroll;
+        self.scroll_velocity = 0.0;
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zoomed_state() -> TimelineState {
+        let mut state = TimelineState::new();
+        state.viewport_width = 900.0;
+        state.viewport_height = 200.0;
+        state.pixels_per_second = 100.0;
+        state.target_pixels_per_second = 100.0;
+        state
+    }
+
+    #[test]
+    fn playhead_is_hidden_left_of_the_track_headers_and_right_of_the_viewport() {
+        let mut state = zoomed_state();
+        // t=2s at 100px/s with 500px scrolled: x = 176 + 200 - 500 < header width.
+        state.scroll_left = 500.0;
+        assert_eq!(state.visible_x_for_time(2.0), None);
+        state.sync_playhead(2.0);
+        assert!(
+            !state.playhead_visible(),
+            "never drawn over the header column"
+        );
+        // t=20s: x = 176 + 2000 - 500 = 1676 > viewport width.
+        assert_eq!(state.visible_x_for_time(20.0), None);
+        state.sync_playhead(20.0);
+        assert!(!state.playhead_visible());
+        // Inside the content area: visible at its exact (unclamped) x.
+        state.scroll_left = 0.0;
+        assert_eq!(state.visible_x_for_time(2.0), Some(376.0));
+        state.sync_playhead(2.0);
+        assert!(state.playhead_visible());
+    }
+
+    #[test]
+    fn playback_paging_advances_without_looping_or_wrapping() {
+        let mut state = zoomed_state();
+        let mut last_scroll = state.scroll_left;
+        let mut pages = 0usize;
+        // 30 s of playback at 100 px/s across a 900 pt viewport (visible span ~7.2 s).
+        for step in 0..=600 {
+            let time = f64::from(step) * 0.05;
+            if state.follow_playhead(time) {
+                pages += 1;
+            }
+            assert!(
+                state.scroll_left >= last_scroll - 1e-9,
+                "forward playback never scrolls backwards/wraps: {} -> {} at t={time}",
+                last_scroll,
+                state.scroll_left
+            );
+            last_scroll = state.scroll_left;
+            let x = state.x_for_time(time);
+            assert!(
+                (LABEL_WIDTH..=900.0).contains(&x),
+                "playhead stays inside the track content area at t={time}: x={x}"
+            );
+            // Content-relative offset only advances; the page jump is a scroll change,
+            // not a playhead wrap.
+            assert!(time_to_x(time, state.pixels_per_second) >= state.scroll_left - 48.0 - 1e-9);
+        }
+        assert!(pages >= 2, "paging re-scrolled several times: {pages}");
+        assert!(state.scroll_left > 0.0, "the viewport followed playback");
+        state.sync_playhead(30.0);
+        assert!(
+            state.playhead_visible(),
+            "still in view after the final page"
+        );
+    }
+
+    #[test]
+    fn manual_horizontal_scroll_disables_following_until_scrub() {
+        let mut state = zoomed_state();
+        state.scroll_by(-200.0, 0.0, 200.0, 60.0);
+        assert!(!state.auto_follow_playhead, "manual scroll takes over");
+        let parked = state.scroll_left;
+        // Playback at a time far right of the parked viewport must not page-scroll.
+        assert!(!state.follow_playhead(59.0));
+        assert_eq!(state.scroll_left, parked);
+        // Vertical-only scrolling does not disable following.
+        let mut vertical = zoomed_state();
+        vertical.scroll_by(0.0, 40.0, 500.0, 60.0);
+        assert!(vertical.auto_follow_playhead);
+        assert!(vertical.follow_playhead(59.0), "paging still active");
+        // Scrubbing re-enables following.
+        let transport = Transport::default();
+        state.scrub(&transport, 400.0, 60.0);
+        assert!(state.auto_follow_playhead, "scrub re-enables following");
     }
 }
