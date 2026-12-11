@@ -3,6 +3,11 @@
 //! Shortcuts keep their modifier names (`Ctrl+Shift+P`), fast printable keystrokes merge into
 //! words, named keys get their own chip, and modifier-only presses are never rendered.
 //!
+//! By default the **smart hotkey filter** is on: regular typing prose never becomes a chip.
+//! Modifier combos and special command keys always pass; bare single-character keys pass
+//! only as isolated shortcut presses (quiet either side, never part of a typing burst).
+//! Set [`KeystrokeOptions::smart_filter`] to `false` for the legacy typing-merge behaviour.
+//!
 //! The module also owns the pure project edit that maps a clip's telemetry onto the Keys lane:
 //! `(project, clip, telemetry) -> project` in one undo entry.
 
@@ -26,6 +31,14 @@ fn format_id_prefix(prefix: &str, clip_id: &str) -> String {
 /// Shortest keystroke block the schema accepts, seconds.
 pub const MIN_KEYSTROKE_DURATION: f64 = 0.15;
 
+/// Quiet gap (seconds) either side of a bare keypress for it to count as an
+/// isolated shortcut press rather than part of flowing typing.
+pub const SMART_ISOLATED_QUIET_SECS: f64 = 0.45;
+/// Window (seconds) in which 3+ bare alphanumeric presses are a typing burst.
+pub const SMART_BURST_WINDOW_SECS: f64 = 1.5;
+/// Burst size that disqualifies a bare press from being an isolated shortcut.
+pub const SMART_BURST_MIN_KEYS: usize = 3;
+
 /// Tuning for [`build_keystroke_chips`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeystrokeOptions {
@@ -47,6 +60,10 @@ pub struct KeystrokeOptions {
     pub modifier_glyphs: bool,
     /// OS whose modifier names are shown.
     pub label_os: KeyLabelOs,
+    /// Smart hotkey filter: never render regular typing prose. Modifier combos
+    /// and special command keys always pass; bare single-character keys pass
+    /// only as isolated shortcut presses (see [`build_keystroke_chips`]).
+    pub smart_filter: bool,
 }
 
 impl Default for KeystrokeOptions {
@@ -61,6 +78,7 @@ impl Default for KeystrokeOptions {
             max_typing_length: 32,
             modifier_glyphs: false,
             label_os: KeyLabelOs::current(),
+            smart_filter: true,
         }
     }
 }
@@ -78,6 +96,8 @@ pub struct KeystrokeGenerateOptions {
     pub max_chips: usize,
     /// Replace blocks previously generated for this clip.
     pub replace_existing: bool,
+    /// Smart hotkey filter (see [`KeystrokeOptions::smart_filter`]).
+    pub smart_filter: bool,
 }
 
 impl Default for KeystrokeGenerateOptions {
@@ -88,6 +108,7 @@ impl Default for KeystrokeGenerateOptions {
             hide_typing: false,
             max_chips: 400,
             replace_existing: true,
+            smart_filter: true,
         }
     }
 }
@@ -129,6 +150,111 @@ fn is_modifier_key(key: &str) -> bool {
 
 fn is_printable(key: &str) -> bool {
     key.encode_utf16().count() == 1 && key != "\u{0}"
+}
+
+/// Special command keys that always earn a chip on their own (no modifiers
+/// needed): Esc, F1–F12, PrintScreen, Delete and Insert.
+fn is_command_key(key: &str, code: &str) -> bool {
+    fn is_function_key(value: &str) -> bool {
+        value
+            .strip_prefix('F')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            && value[1..]
+                .parse::<u32>()
+                .is_ok_and(|number| (1..=12).contains(&number))
+    }
+    is_function_key(key)
+        || is_function_key(code)
+        || matches!(key, "Escape" | "Esc" | "PrintScreen" | "Delete" | "Insert")
+        || matches!(code, "PrintScreen" | "Delete" | "Insert")
+}
+
+/// A bare (modifier-free except maybe Shift) single alphanumeric character:
+/// the stuff flowing prose is made of.
+fn is_bare_alphanumeric(key: &str, modifiers: &KeyModifiers) -> bool {
+    !modifiers.ctrl
+        && !modifiers.meta
+        && !modifiers.alt
+        && key.chars().count() == 1
+        && key.chars().next().is_some_and(|c| c.is_alphanumeric())
+}
+
+/// Times of every bare alphanumeric press in the track, repeat-suppressed and
+/// sorted. This is the context the smart filter judges isolation against.
+fn bare_alphanumeric_times(track: &TelemetryTrack) -> Vec<f64> {
+    let mut times = Vec::new();
+    let mut last_key = String::new();
+    let mut last_time = f64::NEG_INFINITY;
+    for event in &track.events {
+        let TelemetryEvent::Key {
+            t,
+            key,
+            modifiers,
+            down,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if !*down || !t.is_finite() {
+            continue;
+        }
+        if key == &last_key && *t - last_time < 0.05 {
+            continue;
+        }
+        last_key.clone_from(key);
+        last_time = *t;
+        if is_modifier_key(key) {
+            continue;
+        }
+        if is_bare_alphanumeric(key, modifiers) {
+            times.push(*t);
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    times
+}
+
+/// `[start, end]` intervals covered by a typing burst: any run of
+/// [`SMART_BURST_MIN_KEYS`] bare alphanumeric presses spanning at most
+/// [`SMART_BURST_WINDOW_SECS`] seconds.
+fn burst_intervals(alphanumeric_times: &[f64]) -> Vec<(f64, f64)> {
+    let mut intervals = Vec::new();
+    if alphanumeric_times.len() >= SMART_BURST_MIN_KEYS {
+        for window in alphanumeric_times.windows(SMART_BURST_MIN_KEYS) {
+            let (Some(&first), Some(&last)) = (window.first(), window.last()) else {
+                continue;
+            };
+            if last - first <= SMART_BURST_WINDOW_SECS {
+                intervals.push((first, last));
+            }
+        }
+    }
+    intervals
+}
+
+/// `true` when a bare press at `t` is an isolated shortcut press: at least
+/// [`SMART_ISOLATED_QUIET_SECS`] from the previous and next alphanumeric
+/// presses, and not part of a burst of [`SMART_BURST_MIN_KEYS`]+ bare
+/// alphanumeric keys inside any [`SMART_BURST_WINDOW_SECS`] window.
+fn is_isolated_bare_press(t: f64, alphanumeric_times: &[f64], bursts: &[(f64, f64)]) -> bool {
+    let before = alphanumeric_times.partition_point(|&time| time < t);
+    if before > 0
+        && let Some(&previous) = alphanumeric_times.get(before - 1)
+        && t - previous < SMART_ISOLATED_QUIET_SECS
+    {
+        return false;
+    }
+    let after = alphanumeric_times.partition_point(|&time| time <= t);
+    if let Some(&next) = alphanumeric_times.get(after)
+        && next - t < SMART_ISOLATED_QUIET_SECS
+    {
+        return false;
+    }
+    // Inside any burst interval? Intervals are start-sorted; the widest reach
+    // of all intervals starting at or before `t` decides.
+    let started = bursts.partition_point(|&(start, _)| start <= t);
+    !bursts[..started].iter().any(|&(_, end)| end >= t)
 }
 
 fn named_key(key: &str) -> Option<&'static str> {
@@ -323,6 +449,15 @@ pub fn build_keystroke_chips(
     let max_chips = options.max_chips.max(1);
     let max_typing_length = options.max_typing_length.max(4);
 
+    // Smart-filter context: bare alphanumeric press times and typing bursts.
+    // Computed once per generation (never per frame), allocation is fine here.
+    let alphanumeric_times: Vec<f64> = if options.smart_filter {
+        bare_alphanumeric_times(track)
+    } else {
+        Vec::new()
+    };
+    let bursts = burst_intervals(&alphanumeric_times);
+
     let mut chips: Vec<KeystrokeChip> = Vec::new();
     let mut typing: Option<TypingDraft> = None;
     let mut last_key = String::new();
@@ -352,7 +487,14 @@ pub fn build_keystroke_chips(
             continue;
         }
 
-        let shortcut = modifiers.ctrl || modifiers.meta || modifiers.alt;
+        // Modifier combos always pass the smart filter when they carry a real
+        // command/control chord: Ctrl/Cmd/Alt with anything, or Shift with a
+        // non-printable key (Shift+Tab, Shift+F5, …). Shift+letter is just
+        // capitalised typing and stays on the prose path.
+        let shortcut = modifiers.ctrl
+            || modifiers.meta
+            || modifiers.alt
+            || (options.smart_filter && modifiers.shift && !is_printable(key));
 
         if shortcut {
             flush_typing(typing.take(), &mut chips, options);
@@ -371,6 +513,25 @@ pub fn build_keystroke_chips(
         }
 
         if is_printable(key) {
+            if options.smart_filter {
+                // Bare single-character keys (letters, Space, punctuation):
+                // keep only isolated shortcut presses, drop flowing prose.
+                if is_isolated_bare_press(*t, &alphanumeric_times, &bursts) {
+                    let label = key_label(key, code, true);
+                    chips.push(KeystrokeChip {
+                        id: KeystrokeId::from(format!("key-{}", chips.len())),
+                        start: *t,
+                        end: *t + key_hold,
+                        text: label.clone(),
+                        kind: KeystrokeKind::Key,
+                        keys: vec![label],
+                        modifiers: *modifiers,
+                        key_count: 1,
+                        extra: Default::default(),
+                    });
+                }
+                continue;
+            }
             let merge = typing.as_mut().filter(|draft| {
                 *t - draft.last <= merge_gap && draft.chars.len() < max_typing_length
             });
@@ -390,18 +551,25 @@ pub fn build_keystroke_chips(
         }
 
         flush_typing(typing.take(), &mut chips, options);
-        let label = key_label(key, code, true);
-        chips.push(KeystrokeChip {
-            id: KeystrokeId::from(format!("key-{}", chips.len())),
-            start: *t,
-            end: *t + key_hold,
-            text: label.clone(),
-            kind: KeystrokeKind::Key,
-            keys: vec![label],
-            modifiers: *modifiers,
-            key_count: 1,
-            extra: Default::default(),
-        });
+        // Named keys and special command keys (Esc, F1–F12, PrintScreen,
+        // Delete, Insert) always earn a chip. In smart mode exotic non-named
+        // keys (media/IME descriptions) are dropped instead of guessed at.
+        let keep_named =
+            !options.smart_filter || is_command_key(key, code) || named_key(key).is_some();
+        if keep_named {
+            let label = key_label(key, code, true);
+            chips.push(KeystrokeChip {
+                id: KeystrokeId::from(format!("key-{}", chips.len())),
+                start: *t,
+                end: *t + key_hold,
+                text: label.clone(),
+                kind: KeystrokeKind::Key,
+                keys: vec![label],
+                modifiers: *modifiers,
+                key_count: 1,
+                extra: Default::default(),
+            });
+        }
     }
 
     flush_typing(typing.take(), &mut chips, options);
@@ -486,6 +654,7 @@ pub fn plan_keystroke_blocks(
             modifier_glyphs: options.glyphs,
             label_os: options.label_os,
             hide_typing: options.hide_typing,
+            smart_filter: options.smart_filter,
             max_chips: options.max_chips.max(1),
             ..KeystrokeOptions::default()
         },
@@ -761,10 +930,15 @@ mod tests {
             &expected["glyphs"],
             "glyphs",
         );
+        // The fixture captures the legacy typing-merge behaviour; the smart
+        // filter (now the default) is covered by the smart-filter tests below.
         assert_json_close(
             &json(&build_keystroke_chips(
                 &typing,
-                &KeystrokeOptions::default(),
+                &KeystrokeOptions {
+                    smart_filter: false,
+                    ..KeystrokeOptions::default()
+                },
             )),
             &expected["typing"],
             "typing",
@@ -780,6 +954,7 @@ mod tests {
                 )]),
                 &KeystrokeOptions {
                     hide_typing: true,
+                    smart_filter: false,
                     ..KeystrokeOptions::default()
                 },
             )),
@@ -802,7 +977,10 @@ mod tests {
         assert_json_close(
             &json(&build_keystroke_chips(
                 &repeat,
-                &KeystrokeOptions::default(),
+                &KeystrokeOptions {
+                    smart_filter: false,
+                    ..KeystrokeOptions::default()
+                },
             )),
             &expected["repeat"],
             "repeat",
@@ -906,8 +1084,10 @@ mod tests {
             &clip,
             &keys,
             &KeystrokeGenerateOptions {
-                // The fixture was captured with macOS glyphs.
+                // The fixture was captured with macOS glyphs and legacy
+                // typing-merge behaviour (smart filter off).
                 label_os: KeyLabelOs::MacOs,
+                smart_filter: false,
                 ..KeystrokeGenerateOptions::default()
             },
         );
@@ -933,8 +1113,10 @@ mod tests {
             "clip-screen",
             &keys,
             &KeystrokeGenerateOptions {
-                // The fixture was captured with macOS glyphs.
+                // The fixture was captured with macOS glyphs and legacy
+                // typing-merge behaviour (smart filter off).
                 label_os: KeyLabelOs::MacOs,
+                smart_filter: false,
                 ..KeystrokeGenerateOptions::default()
             },
         );
@@ -953,5 +1135,191 @@ mod tests {
         let cleared = clear_keystrokes_for_clip(&applied.project, "clip-screen");
         assert_eq!(cleared.removed, 4);
         assert!(cleared.project.keystrokes.unwrap_or_default().is_empty());
+    }
+
+    fn smart_options() -> KeystrokeOptions {
+        KeystrokeOptions {
+            // Deterministic word labels regardless of host OS.
+            modifier_glyphs: false,
+            label_os: KeyLabelOs::Linux,
+            ..KeystrokeOptions::default()
+        }
+    }
+
+    fn typed_word(word: &str, start: f64, interval: f64) -> Vec<TelemetryEvent> {
+        word.chars()
+            .enumerate()
+            .map(|(index, character)| {
+                let code = if character == ' ' {
+                    "Space".to_owned()
+                } else {
+                    format!("Key{}", character.to_uppercase())
+                };
+                key_event(
+                    start + index as f64 * interval,
+                    &character.to_string(),
+                    &code,
+                    KeyModifiers::default(),
+                    true,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn smart_filter_drops_regular_typing_prose_entirely() {
+        let prose = track(typed_word("hello world", 1.0, 0.12));
+        let chips = build_keystroke_chips(&prose, &smart_options());
+        assert!(
+            chips.is_empty(),
+            "typed prose must not become hotkeys: {chips:?}"
+        );
+    }
+
+    #[test]
+    fn smart_filter_keeps_modifier_combos_and_command_keys() {
+        let mut events = vec![
+            key_event(
+                1.0,
+                "c",
+                "KeyC",
+                KeyModifiers {
+                    ctrl: true,
+                    ..KeyModifiers::default()
+                },
+                true,
+            ),
+            key_event(
+                3.0,
+                "p",
+                "KeyP",
+                KeyModifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..KeyModifiers::default()
+                },
+                true,
+            ),
+            key_event(
+                5.0,
+                "Tab",
+                "Tab",
+                KeyModifiers {
+                    alt: true,
+                    ..KeyModifiers::default()
+                },
+                true,
+            ),
+            key_event(
+                7.0,
+                "1",
+                "Digit1",
+                KeyModifiers {
+                    meta: true,
+                    ..KeyModifiers::default()
+                },
+                true,
+            ),
+            key_event(
+                9.0,
+                "Tab",
+                "Tab",
+                KeyModifiers {
+                    shift: true,
+                    ..KeyModifiers::default()
+                },
+                true,
+            ),
+            key_event(11.0, "F5", "F5", KeyModifiers::default(), true),
+            key_event(13.0, "Escape", "Escape", KeyModifiers::default(), true),
+            key_event(15.0, "Delete", "Delete", KeyModifiers::default(), true),
+        ];
+        // Prose immediately around the chords must not leak chips either.
+        events.extend(typed_word("quick brown fox", 20.0, 0.1));
+        let chips = build_keystroke_chips(&track(events), &smart_options());
+        let texts: Vec<&str> = chips.iter().map(|chip| chip.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Ctrl+C",
+                "Ctrl+Shift+P",
+                "Alt+Tab",
+                "Super+1",
+                "Shift+Tab",
+                "F5",
+                "Esc",
+                "Delete",
+            ],
+            "every combo/command key is kept and no prose leaks: {chips:?}"
+        );
+        assert!(
+            chips
+                .iter()
+                .take(5)
+                .all(|chip| chip.kind == KeystrokeKind::Shortcut),
+            "modifier combos are shortcut chips"
+        );
+    }
+
+    #[test]
+    fn smart_filter_keeps_isolated_bare_presses_only() {
+        // Isolated `F` with >=500 ms of quiet typing either side is a shortcut.
+        let mut events = vec![key_event(5.0, "f", "KeyF", KeyModifiers::default(), true)];
+        events.extend(typed_word("the", 2.0, 0.1));
+        events.extend(typed_word("end", 8.0, 0.1));
+        // Isolated Space (play/pause style) likewise.
+        events.push(key_event(12.0, " ", "Space", KeyModifiers::default(), true));
+        fn event_time(event: &TelemetryEvent) -> f64 {
+            match event {
+                TelemetryEvent::Key { t, .. } => *t,
+                _ => 0.0,
+            }
+        }
+        events.sort_by(|a, b| event_time(a).total_cmp(&event_time(b)));
+        let chips = build_keystroke_chips(&track(events), &smart_options());
+        let texts: Vec<&str> = chips.iter().map(|chip| chip.text.as_str()).collect();
+        assert_eq!(texts, ["F", "Space"], "only the isolated presses survive");
+
+        // Three bare keys spaced 0.6 s apart are still a burst within 1.5 s.
+        let burst = track(vec![
+            key_event(1.0, "a", "KeyA", KeyModifiers::default(), true),
+            key_event(1.6, "b", "KeyB", KeyModifiers::default(), true),
+            key_event(2.2, "c", "KeyC", KeyModifiers::default(), true),
+        ]);
+        assert!(
+            build_keystroke_chips(&burst, &smart_options()).is_empty(),
+            "a 3-key burst inside 1.5 s is typing, not shortcuts"
+        );
+
+        // Two presses 0.3 s apart fail the quiet-gap rule on both sides.
+        let pair = track(vec![
+            key_event(1.0, "g", "KeyG", KeyModifiers::default(), true),
+            key_event(1.3, "h", "KeyH", KeyModifiers::default(), true),
+        ]);
+        assert!(build_keystroke_chips(&pair, &smart_options()).is_empty());
+    }
+
+    #[test]
+    fn smart_filter_is_the_default_for_generation() {
+        assert!(KeystrokeOptions::default().smart_filter);
+        assert!(KeystrokeGenerateOptions::default().smart_filter);
+        // Shift+letter is capitalised prose, not a shortcut.
+        let loud = track(vec![
+            key_event(
+                1.0,
+                "H",
+                "KeyH",
+                KeyModifiers {
+                    shift: true,
+                    ..KeyModifiers::default()
+                },
+                true,
+            ),
+            key_event(1.1, "i", "KeyI", KeyModifiers::default(), true),
+        ]);
+        assert!(
+            build_keystroke_chips(&loud, &smart_options()).is_empty(),
+            "Shift+letter typing never becomes a chord"
+        );
     }
 }

@@ -486,10 +486,20 @@ pub struct ClipEffects {
     pub cursor_idle_hide: Option<f64>,
     #[serde(default)]
     pub motion_blur: f64,
+    /// Legacy transparent-cutout flag. Kept so documents written before webcam
+    /// background blur existed still load; an explicit `background_blur` wins,
+    /// otherwise `matte: true` maps onto background blur (see
+    /// [`ClipEffects::background_blur_enabled`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matte: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matte_softness: Option<f64>,
+    /// Blur the webcam background behind the speaker (speaker stays sharp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_blur: Option<bool>,
+    /// Background blur strength in `0..=1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_blur_strength: Option<f64>,
 }
 
 impl Default for ClipEffects {
@@ -502,6 +512,34 @@ impl Default for ClipEffects {
             motion_blur: 0.0,
             matte: None,
             matte_softness: None,
+            background_blur: None,
+            background_blur_strength: None,
+        }
+    }
+}
+
+impl ClipEffects {
+    /// Whether webcam background blur is on.
+    ///
+    /// An explicit `backgroundBlur` wins; documents that only stored the legacy
+    /// cutout flag (`matte: true`) map onto blur so they render cleanly instead
+    /// of suddenly showing a transparent cutout.
+    #[must_use]
+    pub fn background_blur_enabled(self) -> bool {
+        self.background_blur
+            .unwrap_or_else(|| self.matte.unwrap_or(false))
+    }
+
+    /// Background blur strength in `0..=1` (legacy `matteSoftness` is the fallback).
+    #[must_use]
+    pub fn background_blur_strength_value(self) -> f64 {
+        let strength = self
+            .background_blur_strength
+            .unwrap_or_else(|| self.matte_softness.unwrap_or(0.5));
+        if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            0.5
         }
     }
 }
@@ -744,6 +782,10 @@ pub struct CaptionWord {
 }
 
 /// Caption typography.
+///
+/// The colour/plate fields are additive and optional: documents written before
+/// caption presets existed omit them and render with the theme defaults, so
+/// older and newer projects round-trip unchanged.
 #[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -756,6 +798,30 @@ pub struct CaptionStyle {
     pub position: CaptionPosition,
     #[serde(default = "default_highlight_word")]
     pub highlight_word: bool,
+    /// CSS colour for inactive words (e.g. `#ffffff`); `None` uses the theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+    /// CSS colour of the text outline/stroke; `None` uses the theme shadow only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline_color: Option<String>,
+    /// Text outline width in authored pixels (1080p reference).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline_width: Option<f64>,
+    /// CSS colour of the plate behind the caption block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<String>,
+    /// Plate opacity in `0..=1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_opacity: Option<f64>,
+    /// Plate corner radius in authored pixels (1080p reference).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_radius: Option<f64>,
+    /// CSS colour for the karaoke active word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_color: Option<String>,
+    /// Font weight override (100..=900); `None` follows the font family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_weight: Option<u32>,
 }
 
 const fn default_caption_size() -> f64 {
@@ -774,8 +840,195 @@ impl Default for CaptionStyle {
             size: default_caption_size(),
             position: CaptionPosition::Bottom,
             highlight_word: true,
+            text_color: None,
+            outline_color: None,
+            outline_width: None,
+            background_color: None,
+            background_opacity: None,
+            background_radius: None,
+            highlight_color: None,
+            font_weight: None,
         }
     }
+}
+
+/// One curated caption look, shown in the Captions panel as a visual
+/// mini-preview card and applied as a single undoable style edit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaptionPreset {
+    /// Stable identifier (`clean`, `bold-viral`, …).
+    pub id: &'static str,
+    /// Display name shown under the preview card.
+    pub name: &'static str,
+    /// Font family token.
+    pub font: CaptionFont,
+    /// Authored font size (1080p reference).
+    pub size: f64,
+    /// Inactive-word colour (CSS hex).
+    pub text_color: &'static str,
+    /// Text outline colour (CSS hex), when the look strokes its words.
+    pub outline_color: Option<&'static str>,
+    /// Text outline width in authored pixels.
+    pub outline_width: Option<f64>,
+    /// Plate colour behind the caption block (CSS hex).
+    pub background_color: &'static str,
+    /// Plate opacity in `0..=1`.
+    pub background_opacity: f64,
+    /// Plate corner radius in authored pixels.
+    pub background_radius: f64,
+    /// Karaoke active-word colour (CSS hex).
+    pub highlight_color: &'static str,
+    /// Font weight override.
+    pub font_weight: u32,
+}
+
+impl CaptionPreset {
+    /// Materialises this preset as a [`CaptionStyle`] at the given position.
+    ///
+    /// Applying a preset preserves the caption's existing placement, so the
+    /// caller passes the caption's current position (or `Bottom` for a fresh one).
+    #[must_use]
+    pub fn style(&self, position: CaptionPosition) -> CaptionStyle {
+        CaptionStyle {
+            font: self.font,
+            size: self.size,
+            position,
+            highlight_word: true,
+            text_color: Some(self.text_color.to_owned()),
+            outline_color: self.outline_color.map(str::to_owned),
+            outline_width: self.outline_width,
+            background_color: Some(self.background_color.to_owned()),
+            background_opacity: Some(self.background_opacity),
+            background_radius: Some(self.background_radius),
+            highlight_color: Some(self.highlight_color.to_owned()),
+            font_weight: Some(self.font_weight),
+        }
+    }
+
+    /// Whether `style` matches this preset on every field the preset defines
+    /// (position is placement, not part of the look, and is ignored).
+    #[must_use]
+    pub fn matches(&self, style: &CaptionStyle) -> bool {
+        let candidate = self.style(style.position);
+        candidate.font == style.font
+            && candidate.size == style.size
+            && candidate.text_color == style.text_color
+            && candidate.outline_color == style.outline_color
+            && candidate.outline_width == style.outline_width
+            && candidate.background_color == style.background_color
+            && candidate.background_opacity == style.background_opacity
+            && candidate.background_radius == style.background_radius
+            && candidate.highlight_color == style.highlight_color
+            && candidate.font_weight == style.font_weight
+    }
+}
+
+/// The curated caption presets, in panel order.
+pub const CAPTION_PRESETS: &[CaptionPreset] = &[
+    CaptionPreset {
+        id: "clean",
+        name: "Clean",
+        font: CaptionFont::Sans,
+        size: 48.0,
+        text_color: "#ffffff",
+        outline_color: None,
+        outline_width: None,
+        background_color: "#000000",
+        background_opacity: 0.55,
+        background_radius: 14.0,
+        highlight_color: "#ffd166",
+        font_weight: 600,
+    },
+    CaptionPreset {
+        id: "bold-viral",
+        name: "Bold Viral",
+        font: CaptionFont::Sans,
+        size: 58.0,
+        text_color: "#ffffff",
+        outline_color: Some("#000000"),
+        outline_width: Some(6.0),
+        background_color: "#000000",
+        background_opacity: 0.35,
+        background_radius: 10.0,
+        highlight_color: "#ffe600",
+        font_weight: 800,
+    },
+    CaptionPreset {
+        id: "cinematic",
+        name: "Cinematic",
+        font: CaptionFont::Serif,
+        size: 44.0,
+        text_color: "#f3ead8",
+        outline_color: Some("#000000"),
+        outline_width: Some(2.0),
+        background_color: "#000000",
+        background_opacity: 0.45,
+        background_radius: 4.0,
+        highlight_color: "#d4af37",
+        font_weight: 500,
+    },
+    CaptionPreset {
+        id: "glass-pill",
+        name: "Glass Pill",
+        font: CaptionFont::Sans,
+        size: 44.0,
+        text_color: "#ffffff",
+        outline_color: None,
+        outline_width: None,
+        background_color: "#2b3440",
+        background_opacity: 0.55,
+        background_radius: 999.0,
+        highlight_color: "#9be3ff",
+        font_weight: 600,
+    },
+    CaptionPreset {
+        id: "neon-outline",
+        name: "Neon Outline",
+        font: CaptionFont::Sans,
+        size: 52.0,
+        text_color: "#00f5d4",
+        outline_color: Some("#ff00a8"),
+        outline_width: Some(5.0),
+        background_color: "#000000",
+        background_opacity: 0.0,
+        background_radius: 0.0,
+        highlight_color: "#ffea00",
+        font_weight: 800,
+    },
+    CaptionPreset {
+        id: "high-contrast",
+        name: "High Contrast",
+        font: CaptionFont::Sans,
+        size: 52.0,
+        text_color: "#ffffff",
+        outline_color: Some("#000000"),
+        outline_width: Some(4.0),
+        background_color: "#000000",
+        background_opacity: 0.88,
+        background_radius: 0.0,
+        highlight_color: "#ffff00",
+        font_weight: 700,
+    },
+    CaptionPreset {
+        id: "minimal-mono",
+        name: "Minimal Mono",
+        font: CaptionFont::Mono,
+        size: 40.0,
+        text_color: "#e8e8e8",
+        outline_color: None,
+        outline_width: None,
+        background_color: "#111111",
+        background_opacity: 0.6,
+        background_radius: 6.0,
+        highlight_color: "#7cffb2",
+        font_weight: 600,
+    },
+];
+
+/// Looks up a caption preset by id.
+#[must_use]
+pub fn caption_preset(id: &str) -> Option<&'static CaptionPreset> {
+    CAPTION_PRESETS.iter().find(|preset| preset.id == id)
 }
 
 /// A per-item placement override for a caption or keystroke chip, set by dragging the
@@ -894,7 +1147,9 @@ impl Caption {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeystrokeOverlayStyle {
-    #[serde(default = "default_true")]
+    /// Off by default for new projects/recordings; a payload that omits the
+    /// field stays off, an explicit value always wins.
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub position: KeystrokePosition,
@@ -902,10 +1157,6 @@ pub struct KeystrokeOverlayStyle {
     pub size: f64,
     #[serde(default = "default_keystroke_opacity")]
     pub opacity: f64,
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 const fn default_keystroke_size() -> f64 {
@@ -919,7 +1170,7 @@ const fn default_keystroke_opacity() -> f64 {
 impl Default for KeystrokeOverlayStyle {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             position: KeystrokePosition::BottomLeft,
             size: default_keystroke_size(),
             opacity: default_keystroke_opacity(),
@@ -1389,5 +1640,98 @@ mod tests {
         assert_eq!(Project::timeline_to_source(&clip, 9.0), 8.0);
         clip.source_in = 0.5;
         assert_eq!(Project::timeline_to_source(&clip, 4.0), 2.5);
+    }
+
+    #[test]
+    fn keystroke_overlay_is_off_by_default_but_explicit_values_win() {
+        assert!(!KeystrokeOverlayStyle::default().enabled);
+        let omitted: KeystrokeOverlayStyle =
+            serde_json::from_value(serde_json::json!({})).expect("empty style parses");
+        assert!(!omitted.enabled, "a payload without the field stays off");
+        let on: KeystrokeOverlayStyle =
+            serde_json::from_value(serde_json::json!({ "enabled": true }))
+                .expect("explicit on parses");
+        assert!(on.enabled, "an explicit true stays on");
+        let off: KeystrokeOverlayStyle =
+            serde_json::from_value(serde_json::json!({ "enabled": false }))
+                .expect("explicit off parses");
+        assert!(!off.enabled);
+    }
+
+    #[test]
+    fn caption_presets_are_distinct_and_apply_cleanly() {
+        assert!(
+            CAPTION_PRESETS.len() >= 6,
+            "at least six curated presets ship"
+        );
+        let mut ids: Vec<&str> = CAPTION_PRESETS.iter().map(|preset| preset.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), CAPTION_PRESETS.len(), "preset ids are unique");
+        for preset in CAPTION_PRESETS {
+            let style = preset.style(CaptionPosition::TopLeft);
+            assert_eq!(style.position, CaptionPosition::TopLeft);
+            assert_eq!(style.text_color.as_deref(), Some(preset.text_color));
+            assert!(
+                preset.matches(&style),
+                "{} matches after applying",
+                preset.id
+            );
+            // Preset styles round-trip through serde.
+            let json = serde_json::to_value(&style).expect("preset style serialises");
+            let back: CaptionStyle = serde_json::from_value(json).expect("preset style parses");
+            assert_eq!(back, style, "{} round-trips", preset.id);
+        }
+        assert!(caption_preset("bold-viral").is_some());
+        assert!(caption_preset("nope").is_none());
+        // A pre-preset payload (no colour fields) still parses with theme defaults.
+        let legacy: CaptionStyle =
+            serde_json::from_value(serde_json::json!({ "font": "sans", "size": 48 }))
+                .expect("legacy style parses");
+        assert!(legacy.text_color.is_none());
+        assert!(legacy.background_color.is_none());
+        assert!(legacy.font_weight.is_none());
+    }
+
+    #[test]
+    fn webcam_background_blur_maps_legacy_matte_cleanly() {
+        let plain = ClipEffects::default();
+        assert!(!plain.background_blur_enabled());
+        assert!((plain.background_blur_strength_value() - 0.5).abs() < 1e-12);
+
+        // Old projects stored only the cutout flag: it now means blur.
+        let legacy = ClipEffects {
+            matte: Some(true),
+            matte_softness: Some(0.6),
+            ..ClipEffects::default()
+        };
+        assert!(legacy.background_blur_enabled());
+        assert!((legacy.background_blur_strength_value() - 0.6).abs() < 1e-12);
+
+        // An explicit new field always wins over the legacy flag.
+        let off = ClipEffects {
+            background_blur: Some(false),
+            background_blur_strength: Some(0.25),
+            ..legacy
+        };
+        assert!(!off.background_blur_enabled());
+        assert!((off.background_blur_strength_value() - 0.25).abs() < 1e-12);
+
+        // Strength is clamped into range.
+        let wild = ClipEffects {
+            background_blur_strength: Some(4.0),
+            ..ClipEffects::default()
+        };
+        assert_eq!(wild.background_blur_strength_value(), 1.0);
+
+        // The new fields round-trip; the legacy-only payload parses as before.
+        let json = serde_json::to_value(off).expect("effects serialise");
+        assert_eq!(json["backgroundBlur"], false);
+        let back: ClipEffects = serde_json::from_value(json).expect("effects parse");
+        assert_eq!(back, off);
+        let legacy_json = serde_json::json!({ "matte": true, "matteSoftness": 0.6 });
+        let parsed: ClipEffects =
+            serde_json::from_value(legacy_json).expect("legacy effects parse");
+        assert!(parsed.background_blur_enabled());
     }
 }

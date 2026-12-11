@@ -1484,7 +1484,10 @@ mod tests {
             .keystroke_style
             .clone()
             .unwrap_or_default();
-        assert!(!style.enabled, "the overlay is switched off");
+        assert!(
+            style.enabled,
+            "the overlay was off by default and the toggle switches it on"
+        );
         assert_eq!(rt.state.store.history_len(), 1);
     }
 

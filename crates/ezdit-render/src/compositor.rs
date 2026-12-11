@@ -298,7 +298,7 @@ impl Compositor {
                 );
                 let matte = options
                     .matte_source
-                    .filter(|_| layer.matte)
+                    .filter(|_| layer.matte || layer.background_blur)
                     .and_then(|source| source.matte(&layer.id, layer.source_time))
                     .and_then(|frame| {
                         self.mattes

@@ -32,6 +32,31 @@ pub struct ResolvedCaptionStyle {
     pub highlight_word: bool,
     pub font_family: &'static str,
     pub font_weight: u32,
+    /// Inactive-word colour override (`None` = theme).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<[f32; 4]>,
+    /// Text outline colour override (`None` = no stroke).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline_color: Option<[f32; 4]>,
+    /// Resolved text outline width in layout pixels.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub outline_width: f64,
+    /// Plate colour override (`None` = theme plate).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<[f32; 4]>,
+    /// Resolved plate opacity (`None` = theme plate alpha).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_opacity: Option<f64>,
+    /// Resolved plate corner radius in layout pixels (`None` = size-derived).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_radius: Option<f64>,
+    /// Karaoke active-word colour override (`None` = theme).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlight_color: Option<[f32; 4]>,
+}
+
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
 }
 
 impl Default for ResolvedCaptionStyle {
@@ -43,8 +68,37 @@ impl Default for ResolvedCaptionStyle {
             highlight_word: true,
             font_family: CAPTION_FONT_SANS,
             font_weight: 600,
+            text_color: None,
+            outline_color: None,
+            outline_width: 0.0,
+            background_color: None,
+            background_opacity: None,
+            background_radius: None,
+            highlight_color: None,
         }
     }
+}
+
+/// Parses a CSS hex colour (`#rgb`, `#rrggbb`, `#rrggbbaa`) into straight
+/// `0..=1` RGBA. Returns `None` for anything else (callers fall back to theme).
+fn parse_hex_color(value: &str) -> Option<[f32; 4]> {
+    let hex = value.trim().strip_prefix('#')?;
+    let expanded: String = match hex.len() {
+        3 | 4 => hex.chars().flat_map(|c| [c, c]).collect(),
+        6 | 8 => hex.to_owned(),
+        _ => return None,
+    };
+    let channel = |index: usize| -> Option<f32> {
+        u8::from_str_radix(expanded.get(index * 2..index * 2 + 2)?, 16)
+            .ok()
+            .map(|byte| f32::from(byte) / 255.0)
+    };
+    let alpha = if expanded.len() >= 8 {
+        channel(3)?
+    } else {
+        1.0
+    };
+    Some([channel(0)?, channel(1)?, channel(2)?, alpha])
 }
 
 /// Returns the font stack for a caption font token.
@@ -76,10 +130,8 @@ pub fn resolve_caption_style(
     scale: f64,
 ) -> ResolvedCaptionStyle {
     let base = caption.style.clone().unwrap_or(ezdit_model::CaptionStyle {
-        font: CaptionFont::Sans,
         size: DEFAULT_CAPTION_SIZE,
-        position: CaptionPosition::Bottom,
-        highlight_word: true,
+        ..ezdit_model::CaptionStyle::default()
     });
     let width_scale = reference_width.max(0.01) / CAPTION_REFERENCE_WIDTH;
     let user_scale = crate::math::clamp(scale, 0.1, 4.0);
@@ -87,13 +139,33 @@ pub fn resolve_caption_style(
     let placement_scale = caption.placement().map_or(1.0, |placement| placement.scale);
     let size =
         crate::math::clamp(base.size, 8.0, 400.0) * width_scale * user_scale * placement_scale;
+    let px_scale = width_scale * user_scale * placement_scale;
     ResolvedCaptionStyle {
         font: base.font,
         size: size.max(6.0),
         position: base.position,
         highlight_word: base.highlight_word,
         font_family: caption_font_stack(base.font),
-        font_weight: caption_font_weight(base.font),
+        font_weight: base
+            .font_weight
+            .filter(|weight| (100..=900).contains(weight))
+            .unwrap_or_else(|| caption_font_weight(base.font)),
+        text_color: base.text_color.as_deref().and_then(parse_hex_color),
+        outline_color: base.outline_color.as_deref().and_then(parse_hex_color),
+        outline_width: base
+            .outline_width
+            .filter(|width| width.is_finite())
+            .map_or(0.0, |width| width.clamp(0.0, 64.0) * px_scale),
+        background_color: base.background_color.as_deref().and_then(parse_hex_color),
+        background_opacity: base
+            .background_opacity
+            .filter(|opacity| opacity.is_finite())
+            .map(|opacity| opacity.clamp(0.0, 1.0)),
+        background_radius: base
+            .background_radius
+            .filter(|radius| radius.is_finite())
+            .map(|radius| radius.clamp(0.0, 4096.0) * px_scale),
+        highlight_color: base.highlight_color.as_deref().and_then(parse_hex_color),
     }
 }
 
@@ -455,7 +527,9 @@ pub fn layout_caption_blocks(
             padding_x,
             padding_y,
             line_height,
-            radius: (style.size * 0.55).min(height * 0.4),
+            radius: style
+                .background_radius
+                .unwrap_or_else(|| (style.size * 0.55).min(height * 0.4)),
         });
     }
 

@@ -26,6 +26,9 @@ struct LayerUniform {
     matte: vec4<f32>,
     // x = 1 when sampling NV12 planes (bindings 4/5) instead of the RGBA texture.
     yuv: vec4<f32>,
+    // Webcam background blur: x = enabled, y = strength in 0..=1. The person
+    // (matte alpha near 1) stays sharp; only the background is blurred.
+    background_blur: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: LayerUniform;
@@ -45,6 +48,16 @@ fn nv12_sample(uv: vec2<f32>) -> vec4<f32> {
     let g = y - 0.187324 * cb - 0.468124 * cr;
     let b = y + 1.8556 * cb;
     return vec4<f32>(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
+// Samples the layer content at an offset UV (RGBA texture or NV12 planes).
+// Used only by the webcam background-blur taps; clamped sampler keeps edges safe.
+fn sample_offset(uv: vec2<f32>, offset: vec2<f32>) -> vec4<f32> {
+    let sampled_uv = clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0));
+    if (u.yuv.x > 0.5) {
+        return nv12_sample(sampled_uv);
+    }
+    return textureSample(u_texture, u_sampler, sampled_uv);
 }
 
 struct VertexOut {
@@ -136,13 +149,35 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let matte_sample = textureSample(u_matte, u_sampler, uv).r;
 
     var content_alpha = texel.a * mask * opacity;
-    // Webcam matte: multiply the person alpha into the layer. The mask uses the same crop/cover
-    // UVs as the colour, so the silhouette stays aligned.
-    if (u.matte.x > 0.5) {
+    var content_color = texel.rgb;
+    // Webcam background blur (the only matte mode): the person alpha selects
+    // between the sharp texel and a cheap 9-tap blurred neighbourhood, so the
+    // speaker stays perfectly sharp while everything behind them softens. The
+    // matte uses the same crop/cover UVs as the colour, keeping the silhouette
+    // aligned. Background pixels keep their alpha — nothing is cut out.
+    if (u.background_blur.x > 0.5) {
         let edge = max(0.001, clamp(u.matte.y, 0.0, 1.0) * 0.5);
-        content_alpha *= smoothstep(0.5 - edge, 0.5 + edge, matte_sample);
+        let person = smoothstep(0.5 - edge, 0.5 + edge, matte_sample);
+        if (person < 0.999) {
+            let radius = clamp(u.background_blur.y, 0.0, 1.0) * 0.03;
+            var blurred = texel.rgb * 2.0;
+            blurred += sample_offset(uv, vec2<f32>(radius, 0.0)).rgb;
+            blurred += sample_offset(uv, vec2<f32>(-radius, 0.0)).rgb;
+            blurred += sample_offset(uv, vec2<f32>(0.0, radius)).rgb;
+            blurred += sample_offset(uv, vec2<f32>(0.0, -radius)).rgb;
+            let diagonal = radius * 0.7071;
+            blurred += sample_offset(uv, vec2<f32>(diagonal, diagonal)).rgb;
+            blurred += sample_offset(uv, vec2<f32>(-diagonal, diagonal)).rgb;
+            blurred += sample_offset(uv, vec2<f32>(diagonal, -diagonal)).rgb;
+            blurred += sample_offset(uv, vec2<f32>(-diagonal, -diagonal)).rgb;
+            blurred += sample_offset(uv, vec2<f32>(radius * 2.0, 0.0)).rgb;
+            blurred += sample_offset(uv, vec2<f32>(-radius * 2.0, 0.0)).rgb;
+            blurred += sample_offset(uv, vec2<f32>(0.0, radius * 2.0)).rgb;
+            blurred += sample_offset(uv, vec2<f32>(0.0, -radius * 2.0)).rgb;
+            content_color = mix(blurred / 14.0, texel.rgb, person);
+        }
     }
-    let content_rgb = texel.rgb * content_alpha;
+    let content_rgb = content_color * content_alpha;
 
     let frame_kind = i32(u.frame.x);
     let frame_pad = u.frame.y;

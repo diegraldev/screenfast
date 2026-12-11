@@ -205,11 +205,15 @@ fn captions_and_keystrokes_match_reference() {
         key_count: 3,
         extra: Default::default(),
     }];
+    let keystroke_style = ezdit_model::KeystrokeOverlayStyle {
+        enabled: true,
+        ..ezdit_model::KeystrokeOverlayStyle::default()
+    };
     let overlays = Overlays {
         captions: &captions,
         caption_theme: CaptionTheme::default(),
         keystrokes: &keystrokes,
-        keystroke_style: None,
+        keystroke_style: Some(&keystroke_style),
         blurs: &[],
         canvas_width: 960.0,
         canvas_height: 540.0,

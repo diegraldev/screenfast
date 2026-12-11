@@ -1,7 +1,7 @@
-//! Webcam card: mask shape, morphs, border, shadow and background removal.
+//! Webcam card: mask shape, morphs, border, shadow and background blur.
 
 use ezdit_model::{Clip, ClipEffects, ClipPatch, MaskShape, MaskStyle, Shadow};
-use rune::{El, col, row};
+use rune::{El, col, el, row};
 
 use super::super::pure::{self, DEFAULT_MASK_BORDER, MAX_MASK_TRANSITION, MIN_MASK_TRANSITION};
 use super::super::{Host, Section, Swatch, widgets};
@@ -67,6 +67,84 @@ fn clip_patch(mask: MaskStyle) -> ClipPatch {
     }
 }
 
+/// Mini geometric glyph matching a mask shape, so the selector reads visually
+/// instead of as text-only buttons.
+fn shape_glyph(shape: MaskShape, active: bool) -> El {
+    let p = crate::theme::palette();
+    let fill = if active { p.bone } else { p.muted };
+    match shape {
+        MaskShape::Circle => el().size(18.0, 18.0).radius(9.0).fill(fill),
+        MaskShape::Rounded => el().size(24.0, 17.0).radius(6.0).fill(fill),
+        MaskShape::Square => el().size(18.0, 18.0).radius(4.0).fill(fill),
+        MaskShape::Rectangle => el().size(24.0, 17.0).radius(1.0).fill(fill),
+        // Full-bleed: an open frame with nothing masked out.
+        MaskShape::Full => el()
+            .size(24.0, 17.0)
+            .radius(1.0)
+            .border(1.5, fill)
+            .child(el().size(8.0, 8.0).radius(1.0).fill(fill).center()),
+    }
+}
+
+/// The shape selector: one visual icon button per [`MaskShape`], labelled and
+/// tooltip'd, replacing the old text-only tabs.
+fn shape_selector<S: Host>(
+    shape: MaskShape,
+    on_select: impl Fn(&mut S, MaskShape) + 'static,
+) -> El {
+    let p = crate::theme::palette();
+    let on_select = std::rc::Rc::new(on_select);
+    let mut group = row()
+        .role("radiogroup")
+        .label("Webcam shape")
+        .w_full()
+        .gap(4.0)
+        .padding(3.0)
+        .radius(8.0)
+        .fill(p.sunken)
+        .border(1.0, p.line);
+    for (index, (_, label)) in SHAPES.iter().enumerate() {
+        let candidate = shape_at(index);
+        let active = candidate == shape;
+        let select = std::rc::Rc::clone(&on_select);
+        group = group.child(
+            col()
+                .key(format!("webcam/shape/{index}"))
+                .role("radio")
+                .label(*label)
+                .help(*label)
+                .checked(active)
+                .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(46.0)
+                .items_center()
+                .justify_center()
+                .gap(4.0)
+                .radius(6.0)
+                .fill(if active { p.raised } else { Default::default() })
+                .hover_fill(if active { p.raised } else { p.hover })
+                .border(
+                    1.0,
+                    if active {
+                        p.line_control
+                    } else {
+                        rune::Color::default()
+                    },
+                )
+                .on_press(move |s| select(s, candidate))
+                .child(shape_glyph(candidate, active))
+                .child(
+                    rune::text(*label)
+                        .font(rune::tok::TextStyle::new(9.5, 500.0))
+                        .color(if active { p.ink } else { p.faint })
+                        .truncate(),
+                ),
+        );
+    }
+    group
+}
+
 /// Builds the webcam card.
 pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
     let mask = clip.mask.clone();
@@ -92,30 +170,21 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
         .as_ref()
         .and_then(|shadow| shadow.opacity)
         .unwrap_or(0.35);
-    let matte = effects.matte.unwrap_or(false);
-    let softness = effects.matte_softness.unwrap_or(0.35);
+    // Background blur is the only matte mode now; legacy `matte: true`
+    // documents map onto it (see `ClipEffects::background_blur_enabled`).
+    let blur_on = effects.background_blur_enabled();
+    let blur_strength = effects.background_blur_strength_value();
     let playhead = state.playhead();
     let target = clip.id.clone();
     let fps = state.project().canvas.fps;
 
     let shape_id = target.clone();
     let shape_mask = mask.clone();
-    let shape_tabs = widgets::tabs(
-        state,
-        "webcam/shape",
-        SHAPES,
-        shape_index(shape),
-        move |s, index| {
-            let next = pure::with_mask_shape(
-                shape_mask.as_ref(),
-                shape_at(index),
-                playhead,
-                animated,
-                duration,
-            );
-            s.edit_clip("Mask shape", &shape_id, clip_patch(next));
-        },
-    );
+    let shape_tabs = shape_selector::<S>(shape, move |s, candidate| {
+        let next =
+            pure::with_mask_shape(shape_mask.as_ref(), candidate, playhead, animated, duration);
+        s.edit_clip("Mask shape", &shape_id, clip_patch(next));
+    });
 
     let animate_id = target.clone();
     let animate_mask = mask.clone();
@@ -239,13 +308,17 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
         },
     );
 
-    let matte_id = target.clone();
-    let matte_toggle = crate::ui::toggle("Remove background", matte, move |s: &mut S, on| {
+    // Only Background Blur is offered (no transparent cutout). The legacy
+    // `matte` flag is kept in sync so older builds/exports that read it keep
+    // requesting the segmentation, but rendering never cuts the speaker out.
+    let blur_id = target.clone();
+    let blur_toggle = crate::ui::toggle("Background blur", blur_on, move |s: &mut S, on| {
         s.edit_clip(
-            "Remove background",
-            &matte_id,
+            "Background blur",
+            &blur_id,
             ClipPatch {
                 effects: Some(ClipEffects {
+                    background_blur: Some(on),
                     matte: Some(on),
                     ..effects
                 }),
@@ -253,23 +326,23 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
             },
         );
     });
-    let softness_id = target;
-    let softness_slider = widgets::slider(
+    let strength_id = target;
+    let strength_slider = widgets::slider(
         state,
-        "webcam/softness",
-        "Edge softness",
-        (softness * 100.0) as f32,
+        "webcam/blur-strength",
+        "Blur strength",
+        (blur_strength * 100.0) as f32,
         0.0,
         100.0,
         "%",
-        !matte,
+        !blur_on,
         move |s, value| {
             s.edit_clip(
-                "Edge softness",
-                &softness_id,
+                "Blur strength",
+                &strength_id,
                 ClipPatch {
                     effects: Some(ClipEffects {
-                        matte_softness: Some(value as f64 / 100.0),
+                        background_blur_strength: Some(value as f64 / 100.0),
                         ..effects
                     }),
                     ..Default::default()
@@ -290,7 +363,7 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
             .child(colors)
             .child(shadow)
             .child(crate::ui::hairline())
-            .child(matte_toggle)
-            .child(softness_slider)
+            .child(blur_toggle)
+            .child(strength_slider)
     })
 }

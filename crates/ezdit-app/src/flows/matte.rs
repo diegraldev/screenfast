@@ -1,10 +1,12 @@
 //! Webcam matte reconciliation for preview and offline preparation for export.
 //!
 //! Preview and export share the immutable [`ProjectMattes`] cache from `ezdit-ml`. The controller
-//! keeps that cache in step with the project: a webcam clip with `effects.matte` enabled gets a
-//! prepared cache, and disabling the effect, changing the clip's source range or replacing its
-//! media drops the stale cache immediately so the layer renders unmasked instead of showing a
-//! mask from the wrong moment.
+//! keeps that cache in step with the project: a webcam clip with background blur enabled gets a
+//! prepared segmentation cache (the background behind the speaker is blurred; the speaker is
+//! never cut out), and disabling the effect, changing the clip's source range or replacing its
+//! media drops the stale cache immediately so the layer renders sharp instead of blurred from
+//! the wrong moment. [`MatteController::prewarm`] additionally prepares caches for webcam clips
+//! whose blur is still off, on a low-priority background thread, so toggling blur on is instant.
 //!
 //! Preparation runs on a dedicated worker thread. `reconcile` only diffs the project and hands a
 //! batch of jobs to the worker; `poll` applies finished caches on the UI thread. A newer reconcile
@@ -15,7 +17,7 @@
 //! export pipeline's `matte_source`; the controller keeps the offline processor out of the UI
 //! thread.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -31,23 +33,26 @@ use thiserror::Error;
 
 /// Worker thread name, so a profiler groups matte work.
 const WORKER_NAME: &str = "ezdit-matte";
+/// Pre-warm worker name: same work at lazy priority (it never preempts the
+/// reconcile worker above; a reconcile supersedes it by generation).
+const PREWARM_WORKER_NAME: &str = "ezdit-matte-prewarm";
 
 /// Matte flow errors. Every message is a sentence the UI can show as a toast.
 #[derive(Debug, Error)]
 pub enum MatteError {
-    /// A clip marked for background removal has no media to segment.
-    #[error("\"{name}\" needs a webcam recording before its background can be removed.")]
+    /// A clip marked for background blur has no media to segment.
+    #[error("\"{name}\" needs a webcam recording before its background can be blurred.")]
     MissingMedia {
         /// Clip display name.
         name: String,
     },
 
     /// The ONNX model is not configured or not installed.
-    #[error("Install the webcam matte model in Settings, then enable Remove background again.")]
+    #[error("Install the webcam matte model in Settings, then enable Background blur again.")]
     ModelMissing,
 
     /// The worker was cancelled before it finished.
-    #[error("Background removal was cancelled.")]
+    #[error("Background blur was cancelled.")]
     Cancelled,
 
     /// Decoding or inference failed.
@@ -55,7 +60,7 @@ pub enum MatteError {
     Ml(#[from] MlError),
 
     /// The worker thread could not start.
-    #[error("Could not start background removal: {message}")]
+    #[error("Could not start background blur: {message}")]
     Worker {
         /// Underlying reason.
         message: String,
@@ -305,19 +310,21 @@ impl MatteController {
     /// worker. Returns what is ready, queued and dropped.
     pub fn plan(&mut self, project: &Project) -> MattePlan {
         let jobs = self.jobs(project);
-        let active: HashSet<ClipId> = jobs.iter().map(|job| job.clip_id.clone()).collect();
+        let prewarm_jobs = self.prewarm_jobs(project);
         let mut plan = MattePlan::default();
 
+        // A cache is stale only when its clip vanished, stopped being a webcam
+        // clip with media, or changed source range. Prewarmed caches for
+        // blur-off clips are retained (they are the whole point of prewarm).
         let stale: Vec<ClipId> = self
             .signatures
             .iter()
             .filter(|(clip_id, signature)| {
-                if !active.contains(*clip_id) {
-                    return true;
-                }
-                jobs.iter()
-                    .find(|job| &job.clip_id == *clip_id)
-                    .is_none_or(|job| &job.signature != *signature)
+                let current = jobs
+                    .iter()
+                    .chain(prewarm_jobs.iter())
+                    .find(|job| &job.clip_id == *clip_id);
+                current.is_none_or(|job| &job.signature != *signature)
             })
             .map(|(clip_id, _)| clip_id.clone())
             .collect();
@@ -363,6 +370,53 @@ impl MatteController {
             .into_iter()
             .filter(|job| plan.pending.contains(&job.clip_id))
             .collect();
+        self.start_worker(jobs, frames, WORKER_NAME);
+        plan
+    }
+
+    /// Lazily pre-warms segmentation caches for every webcam clip in the
+    /// project — including clips whose background blur is still off — so
+    /// toggling "Background blur" on later shows the blurred background
+    /// immediately instead of after a segmentation pass.
+    ///
+    /// This is strictly best-effort background work: it never blocks the
+    /// caller, does nothing when the segmentation model is unavailable, does
+    /// not preempt an in-flight (higher-priority) reconcile worker, and stays
+    /// inside the same byte budgets as the preview cache (see `insert`).
+    /// Calling it repeatedly is cheap — clips with a current cache are skipped.
+    pub fn prewarm(&mut self, project: &Project, frames: Arc<dyn MatteFrameSource>) -> MattePlan {
+        if self.settings.model_path.is_none() || self.worker.is_some() {
+            return MattePlan::default();
+        }
+        let enabled = self.jobs(project);
+        let mut plan = MattePlan::default();
+        let mut jobs = Vec::new();
+        for job in self.prewarm_jobs(project) {
+            self.signatures
+                .insert(job.clip_id.clone(), job.signature.clone());
+            if self.caches.contains_key(&job.clip_id) {
+                if enabled.iter().any(|ready| ready.clip_id == job.clip_id) {
+                    plan.ready.push(job.clip_id);
+                }
+            } else {
+                plan.pending.push(job.clip_id.clone());
+                jobs.push(job);
+            }
+        }
+        if !jobs.is_empty() {
+            self.start_worker(jobs, frames, PREWARM_WORKER_NAME);
+        }
+        plan
+    }
+
+    /// Spawns the background segmentation worker for `jobs`, superseding any
+    /// previous batch. Failures land in `last_error`; the UI thread never waits.
+    fn start_worker(
+        &mut self,
+        jobs: Vec<MatteJob>,
+        frames: Arc<dyn MatteFrameSource>,
+        thread_name: &'static str,
+    ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let (tx, rx) = mpsc::channel();
@@ -371,7 +425,7 @@ impl MatteController {
         let factory = Arc::clone(&self.factory);
         let settings = self.settings.clone();
         let handle = std::thread::Builder::new()
-            .name(WORKER_NAME.to_owned())
+            .name(thread_name.to_owned())
             .spawn(move || {
                 for job in jobs {
                     if worker_cancel.load(Ordering::Relaxed) {
@@ -424,7 +478,6 @@ impl MatteController {
             }
             Err(error) => self.last_error = Some(error.to_string()),
         }
-        plan
     }
 
     /// Applies finished background work. Call once per UI frame before rendering the preview.
@@ -517,17 +570,31 @@ impl MatteController {
         project
             .clips()
             .filter(|clip| needs_matte(clip))
-            .map(|clip| MatteJob {
-                clip_id: clip.id.clone(),
-                media: clip.media_id.clone(),
-                name: clip.name.clone(),
-                signature: ClipSignature {
-                    media: clip.media_id.clone(),
-                    source_in: clip.source_in,
-                    duration: clip.duration,
-                },
-            })
+            .map(Self::job_for)
             .collect()
+    }
+
+    /// Every webcam clip with media, whether its blur is on or not — the
+    /// pre-warm working set.
+    fn prewarm_jobs(&self, project: &Project) -> Vec<MatteJob> {
+        project
+            .clips()
+            .filter(|clip| clip.kind == ClipKind::Webcam && clip.media_id.is_some())
+            .map(Self::job_for)
+            .collect()
+    }
+
+    fn job_for(clip: &Clip) -> MatteJob {
+        MatteJob {
+            clip_id: clip.id.clone(),
+            media: clip.media_id.clone(),
+            name: clip.name.clone(),
+            signature: ClipSignature {
+                media: clip.media_id.clone(),
+                source_in: clip.source_in,
+                duration: clip.duration,
+            },
+        }
     }
 
     fn insert(&mut self, matte: PreparedMatte) {
@@ -565,10 +632,13 @@ impl MatteController {
     }
 }
 
-/// `true` when a clip is a webcam layer with background removal enabled.
+/// `true` when a clip is a webcam layer with background blur enabled.
+///
+/// Legacy documents that only stored the cutout flag (`matte: true`) count as
+/// blur-enabled via [`ClipEffects::background_blur_enabled`].
 #[must_use]
 pub fn needs_matte(clip: &Clip) -> bool {
-    clip.kind == ClipKind::Webcam && clip.effects.matte.unwrap_or(false)
+    clip.kind == ClipKind::Webcam && clip.effects.background_blur_enabled()
 }
 
 fn prepare_job<P>(
@@ -769,15 +839,64 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_drops_a_disabled_cache_without_touching_the_worker() {
+    fn reconcile_retains_a_disabled_cache_for_instant_reenable() {
         let (mut controller, _, frames) = controller();
         let plan = controller.reconcile(&project(true, 4.0), frames.clone());
         assert_eq!(plan.pending, vec![ClipId::from("clip-webcam")]);
         wait(&mut controller);
 
+        // Blur off: the cache is retained (prewarm semantics) so turning blur
+        // back on is instant, but it no longer counts as "ready".
         let plan = controller.plan(&project(false, 4.0));
+        assert!(!plan.dropped.contains(&ClipId::from("clip-webcam")));
+        assert!(plan.ready.is_empty());
+        assert_eq!(controller.source().len(), 1);
+
+        // A source-range change still invalidates the retained cache.
+        let plan = controller.plan(&project(false, 6.0));
         assert!(plan.dropped.contains(&ClipId::from("clip-webcam")));
         assert!(controller.source().is_empty());
+    }
+
+    #[test]
+    fn prewarm_prepares_blur_off_webcam_clips_in_the_background() {
+        let (mut controller, _, frames) = controller();
+        // Blur is off, yet prewarm segments the webcam clip anyway.
+        let plan = controller.prewarm(&project(false, 2.0), frames.clone());
+        assert_eq!(plan.pending, vec![ClipId::from("clip-webcam")]);
+        wait(&mut controller);
+        assert_eq!(controller.source().len(), 1);
+
+        // Toggling blur on now finds the cache ready with no new work queued.
+        let plan = controller.plan(&project(true, 2.0));
+        assert_eq!(plan.ready, vec![ClipId::from("clip-webcam")]);
+        assert!(plan.pending.is_empty());
+    }
+
+    #[test]
+    fn prewarm_without_a_model_is_a_silent_noop() {
+        let mut controller = MatteController::new(MatteSettings::default());
+        let frames = Arc::new(FakeFrames::new());
+        let plan = controller.prewarm(&project(false, 2.0), frames);
+        assert!(plan.pending.is_empty());
+        assert!(!controller.is_preparing());
+        assert!(controller.source().is_empty());
+    }
+
+    #[test]
+    fn background_blur_flag_drives_needs_matte_including_legacy_matte() {
+        let mut clip = project(false, 2.0).clips().next().unwrap().clone();
+        assert!(!needs_matte(&clip));
+        clip.effects.background_blur = Some(true);
+        assert!(needs_matte(&clip), "explicit blur on needs segmentation");
+        clip.effects.background_blur = Some(false);
+        clip.effects.matte = Some(true);
+        assert!(
+            !needs_matte(&clip),
+            "explicit blur off wins over the legacy cutout flag"
+        );
+        clip.effects.background_blur = None;
+        assert!(needs_matte(&clip), "legacy matte=true maps onto blur");
     }
 
     #[test]

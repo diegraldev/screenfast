@@ -222,6 +222,8 @@
               "frameColor": "#0b0f14",
               "matte": false,
               "matteSoftness": 0.35,
+              "backgroundBlur": false,
+              "backgroundBlurStrength": 0.5,
               "cursorStyle": "precise",
               "cursorSize": 1
             },
@@ -255,6 +257,8 @@
               "frameColor": "#0b0f14",
               "matte": false,
               "matteSoftness": 0.35,
+              "backgroundBlur": false,
+              "backgroundBlurStrength": 0.5,
               "cursorStyle": "precise",
               "cursorSize": 1
             }
@@ -326,6 +330,8 @@
               "frameColor": "#0b0f14",
               "matte": false,
               "matteSoftness": 0.35,
+              "backgroundBlur": false,
+              "backgroundBlurStrength": 0.5,
               "cursorStyle": "precise",
               "cursorSize": 1
             },
@@ -359,6 +365,8 @@
               "frameColor": "#0b0f14",
               "matte": false,
               "matteSoftness": 0.35,
+              "backgroundBlur": false,
+              "backgroundBlurStrength": 0.5,
               "cursorStyle": "precise",
               "cursorSize": 1
             }
@@ -430,6 +438,8 @@
               "frameColor": "#0b0f14",
               "matte": false,
               "matteSoftness": 0.35,
+              "backgroundBlur": false,
+              "backgroundBlurStrength": 0.5,
               "cursorStyle": "precise",
               "cursorSize": 1
             },
@@ -463,6 +473,8 @@
               "frameColor": "#0b0f14",
               "matte": false,
               "matteSoftness": 0.35,
+              "backgroundBlur": false,
+              "backgroundBlurStrength": 0.5,
               "cursorStyle": "precise",
               "cursorSize": 1
             }

@@ -1,9 +1,12 @@
 //! Captions cards: general typography defaults and the selected caption's editor.
 
-use ezdit_model::{Caption, CaptionFont, CaptionPatch, CaptionPosition, CaptionStyle};
+use ezdit_model::{
+    CAPTION_PRESETS, Caption, CaptionFont, CaptionPatch, CaptionPosition, CaptionPreset,
+    CaptionStyle,
+};
 use rune::edit::TextEdit;
 use rune::tok::TextStyle;
-use rune::{El, col, el, row};
+use rune::{El, col, el, row, text};
 
 use super::super::pure;
 use super::super::{Host, Section, sorted_captions, widgets};
@@ -113,6 +116,98 @@ fn generate_button<S: Host>() -> El {
     .w_full()
 }
 
+fn preset_color(hex: &str, opacity: Option<f64>) -> rune::Color {
+    let color = rune::color::hex(hex).unwrap_or_default();
+    match opacity {
+        // A fully transparent plate (Neon Outline) must read as "no plate".
+        Some(opacity) => color.alpha(opacity.clamp(0.0, 1.0) as f32),
+        None => color,
+    }
+}
+
+/// One preset as a visual mini-preview card: sample words painted with the
+/// preset's own plate, outline and highlight accent, on a button that applies
+/// the whole look (one undo entry) while preserving the caption's position.
+fn preset_card<S: Host>(active: &Caption, preset: &'static CaptionPreset, selected: bool) -> El {
+    let p = crate::theme::palette();
+    let plate = preset_color(preset.background_color, Some(preset.background_opacity));
+    let ink = preset_color(preset.text_color, None);
+    let accent = preset_color(preset.highlight_color, None);
+    let outline = preset.outline_color.map(|hex| preset_color(hex, None));
+    let outline_width = preset
+        .outline_width
+        .filter(|width| *width > 0.0)
+        .map_or(0.0, |width| (width as f32).clamp(0.5, 2.5));
+    let radius = (preset.background_radius as f32).clamp(0.0, 12.0);
+    let mut sample_style = TextStyle::new(14.0, preset.font_weight as f32);
+    if preset.font == CaptionFont::Mono {
+        sample_style = sample_style.mono();
+    }
+    let trigger = active.clone();
+    let target = active.clone();
+    col()
+        .key(format!("captions/preset/{}", preset.id))
+        .role("radio")
+        .label(preset.name)
+        .help(preset.name)
+        .checked(selected)
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .padding(6.0)
+        .gap(5.0)
+        .items_center()
+        .radius(8.0)
+        .fill(p.sunken)
+        .border(
+            if selected { 1.5 } else { 1.0 },
+            if selected { p.bone } else { p.line },
+        )
+        .hover_fill(p.hover)
+        .on_press(move |s: &mut S| {
+            let next = pure::apply_caption_preset(&trigger, preset);
+            write_style(s, &target, next);
+        })
+        .child(
+            el().radius(radius)
+                .fill(plate)
+                .border(outline_width, outline.unwrap_or_default())
+                .px(8.0)
+                .py(4.0)
+                .child(text("Aa Hello").font(sample_style).color(ink)),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(5.0)
+                .child(el().size(10.0, 3.0).radius(1.5).fill(accent))
+                .child(
+                    text(preset.name)
+                        .font(TextStyle::new(10.0, 500.0))
+                        .color(if selected { p.ink } else { p.faint })
+                        .truncate(),
+                ),
+        )
+}
+
+/// The preset gallery: two visual preview cards per row.
+fn preset_cards<S: Host>(active: &Caption) -> El {
+    let style = pure::resolve_caption_style(active);
+    let mut grid = col().w_full().gap(6.0);
+    for pair in CAPTION_PRESETS.chunks(2) {
+        let mut row_el = row().w_full().gap(6.0);
+        for preset in pair {
+            row_el = row_el.child(preset_card::<S>(active, preset, preset.matches(&style)));
+        }
+        grid = grid.child(row_el);
+    }
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(crate::ui::section_label("STYLE PRESETS"))
+        .child(grid)
+}
+
 fn style_controls<S: Host>(state: &S, active: &Caption) -> El {
     let style = pure::resolve_caption_style(active);
 
@@ -163,6 +258,8 @@ fn style_controls<S: Host>(state: &S, active: &Caption) -> El {
     col()
         .w_full()
         .gap(8.0)
+        .child(preset_cards::<S>(active))
+        .child(crate::ui::hairline())
         .child(crate::ui::section_label("TYPOGRAPHY"))
         .child(fonts)
         .child(size)

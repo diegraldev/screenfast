@@ -42,6 +42,7 @@ pub use idle_speedup::{
 };
 pub use keystrokes::{
     KeystrokeGenerateOptions, KeystrokeGenerateResult, KeystrokeOptions, MIN_KEYSTROKE_DURATION,
+    SMART_BURST_MIN_KEYS, SMART_BURST_WINDOW_SECS, SMART_ISOLATED_QUIET_SECS,
     apply_keystrokes_from_telemetry, build_keystroke_chips, clear_keystrokes_for_clip,
     describe_modifiers, describe_modifiers_for, normalize_chip, plan_keystroke_blocks,
 };

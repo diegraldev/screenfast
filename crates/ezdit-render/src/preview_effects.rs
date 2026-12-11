@@ -60,6 +60,7 @@ fn project() -> Project {
                     { "text": "captions", "start": 1.0, "end": 2.0 }
                 ]
             }],
+            "keystrokeStyle": { "enabled": true, "position": "bottomLeft", "size": 30, "opacity": 0.92 },
             "keystrokes": [{
                 "id": "key-1",
                 "start": 0.0,

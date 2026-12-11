@@ -172,7 +172,10 @@ impl KeystrokePass {
         target: &wgpu::TextureView,
         load: wgpu::LoadOp<wgpu::Color>,
     ) {
-        if style_override.is_some_and(|style| !style.enabled) {
+        // No stored style means a new project: the overlay is off by default
+        // (`KeystrokeOverlayStyle::default().enabled == false`) until the user
+        // enables it in the Text/Keys inspector, which writes an explicit style.
+        if style_override.is_none_or(|style| !style.enabled) {
             return;
         }
         if chips.is_empty() {

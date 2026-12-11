@@ -80,14 +80,34 @@ pub fn resolve_caption_style(caption: &Caption) -> CaptionStyle {
         size: DEFAULT_CAPTION_SIZE,
         position: CaptionPosition::Bottom,
         highlight_word: true,
+        ..CaptionStyle::default()
     };
     if let Some(custom) = &caption.style {
         style.font = custom.font;
         style.size = custom.size;
         style.position = custom.position;
         style.highlight_word = custom.highlight_word;
+        style.text_color = custom.text_color.clone();
+        style.outline_color = custom.outline_color.clone();
+        style.outline_width = custom.outline_width;
+        style.background_color = custom.background_color.clone();
+        style.background_opacity = custom.background_opacity;
+        style.background_radius = custom.background_radius;
+        style.highlight_color = custom.highlight_color.clone();
+        style.font_weight = custom.font_weight;
     }
     style
+}
+
+/// Applies a caption preset to a caption, preserving its position so picking a
+/// look never moves the caption on screen.
+#[must_use]
+pub fn apply_caption_preset(
+    caption: &Caption,
+    preset: &ezdit_model::CaptionPreset,
+) -> CaptionStyle {
+    let position = resolve_caption_style(caption).position;
+    preset.style(position)
 }
 
 /// Spreads words evenly across a degenerate source range.
@@ -606,6 +626,33 @@ mod tests {
             style.highlight_word,
             "the Highlight-current-word toggle shows ON by default"
         );
+    }
+
+    #[test]
+    fn caption_preset_application_preserves_position_and_rematches() {
+        let mut current = caption();
+        current.style = Some(CaptionStyle {
+            position: CaptionPosition::TopLeft,
+            ..CaptionStyle::default()
+        });
+        for preset in ezdit_model::CAPTION_PRESETS {
+            let applied = apply_caption_preset(&current, preset);
+            assert_eq!(
+                applied.position,
+                CaptionPosition::TopLeft,
+                "{} must not move the caption",
+                preset.id
+            );
+            assert!(preset.matches(&applied), "{} applies cleanly", preset.id);
+            let resolved = resolve_caption_style(&Caption {
+                style: Some(applied.clone()),
+                ..current.clone()
+            });
+            assert_eq!(resolved.text_color, applied.text_color);
+            assert_eq!(resolved.background_color, applied.background_color);
+            assert_eq!(resolved.highlight_color, applied.highlight_color);
+            assert_eq!(resolved.font_weight, applied.font_weight);
+        }
     }
 
     #[test]

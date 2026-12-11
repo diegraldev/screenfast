@@ -175,6 +175,8 @@ fn base_clip(
             motion_blur: 0.0,
             matte: None,
             matte_softness: None,
+            background_blur: None,
+            background_blur_strength: None,
         },
         shadow: options.shadow,
         crop: None,

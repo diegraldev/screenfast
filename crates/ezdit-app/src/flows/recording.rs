@@ -444,6 +444,18 @@ mod tests {
                     modifiers: KeyModifiers::default(),
                     down: true,
                 },
+                // A real chord survives the smart hotkey filter (the bare
+                // "ab" typing above must not become chips).
+                TelemetryEvent::Key {
+                    t: 5.0,
+                    key: "s".to_owned(),
+                    code: "KeyS".to_owned(),
+                    modifiers: KeyModifiers {
+                        ctrl: true,
+                        ..KeyModifiers::default()
+                    },
+                    down: true,
+                },
             ],
             hud_rects: None,
         }

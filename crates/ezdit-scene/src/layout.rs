@@ -688,7 +688,13 @@ pub fn write_layer(
             .and_then(|frame| frame.color.as_deref())
             .unwrap_or("#0b0f14"),
     );
-    layer.matte = clip.kind == ClipKind::Webcam && clip.effects.matte.unwrap_or(false);
+    // Webcam background blur: the segmentation matte is requested only for
+    // blur (never a transparent cutout). Legacy `matte: true` documents map
+    // onto blur via `background_blur_enabled`.
+    let blur = clip.kind == ClipKind::Webcam && clip.effects.background_blur_enabled();
+    layer.matte = blur;
+    layer.background_blur = blur;
+    layer.background_blur_strength = clamp(clip.effects.background_blur_strength_value(), 0.0, 1.0);
     layer.matte_softness = clamp(clip.effects.matte_softness.unwrap_or(0.35), 0.0, 1.0);
     layer.cursor_style = clip.effects.cursor_style.unwrap_or_default();
     layer.cursor_size = clamp(clip.effects.cursor_size.unwrap_or(1.0), 0.2, 4.0);

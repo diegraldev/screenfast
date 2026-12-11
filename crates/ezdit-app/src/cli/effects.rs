@@ -1727,7 +1727,8 @@ mod tests {
                 {"kind": "down", "t": 1.0, "x": 0.4, "y": 0.4, "button": "left"},
                 {"kind": "up", "t": 1.08, "x": 0.4, "y": 0.4, "button": "left"},
                 {"kind": "key", "t": 2.0, "key": "a", "code": "KeyA", "modifiers": {"ctrl": false, "shift": false, "alt": false, "meta": false}, "down": true},
-                {"kind": "key", "t": 2.2, "key": "b", "code": "KeyB", "modifiers": {"ctrl": false, "shift": false, "alt": false, "meta": false}, "down": true}
+                {"kind": "key", "t": 2.2, "key": "b", "code": "KeyB", "modifiers": {"ctrl": false, "shift": false, "alt": false, "meta": false}, "down": true},
+                {"kind": "key", "t": 4.0, "key": "s", "code": "KeyS", "modifiers": {"ctrl": true, "shift": false, "alt": false, "meta": false}, "down": true}
             ]
         });
         std::fs::write(

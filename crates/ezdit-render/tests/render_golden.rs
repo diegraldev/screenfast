@@ -17,6 +17,8 @@ use std::time::Instant;
 struct TestSource {
     rgba: Vec<u8>,
     nv12: Option<(Vec<u8>, Vec<u8>)>,
+    width: u32,
+    height: u32,
 }
 
 impl TestSource {
@@ -28,7 +30,34 @@ impl TestSource {
                 rgba.extend_from_slice(&[value, 255 - value, 128, 255]);
             }
         }
-        Self { rgba, nv12: None }
+        Self {
+            rgba,
+            nv12: None,
+            width: 4,
+            height: 4,
+        }
+    }
+
+    /// Deterministic high-frequency pattern: any neighbourhood average differs
+    /// sharply from the texel itself, which is what a blur test needs.
+    fn noise() -> Self {
+        let mut rgba = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let value = if (x.wrapping_mul(31) ^ y.wrapping_mul(17) ^ (x * y * 7)) % 5 < 2 {
+                    240
+                } else {
+                    24
+                };
+                rgba.extend_from_slice(&[value, 255 - value, 128, 255]);
+            }
+        }
+        Self {
+            rgba,
+            nv12: None,
+            width: 64,
+            height: 64,
+        }
     }
 
     fn nv12() -> Self {
@@ -36,6 +65,8 @@ impl TestSource {
         Self {
             rgba: Vec::new(),
             nv12: Some((vec![128; 4 * 4], vec![128; 4 * 2])),
+            width: 4,
+            height: 4,
         }
     }
 }
@@ -45,7 +76,7 @@ impl FrameSource for TestSource {
         if let Some((y, uv)) = &self.nv12 {
             Some(FrameRef::nv12(y, uv, 4, 4))
         } else {
-            Some(FrameRef::rgba(&self.rgba, 4, 4))
+            Some(FrameRef::rgba(&self.rgba, self.width, self.height))
         }
     }
 
@@ -273,31 +304,76 @@ impl ezdit_scene::MatteSource for TestMatte {
 }
 
 #[test]
-fn matte_alpha_cuts_the_layer_out() {
-    let mut scene = scene(160, 90);
-    scene.background.from = String::from("#3366cc");
-    let mut layer = layer("asset-a");
-    layer.matte = true;
-    scene.layers.push(layer);
-    scene.layer_count = 1;
-    let source = TestSource::checker();
-    let matte = TestMatte {
-        frame: ezdit_scene::MatteFrame {
-            width: 4,
-            height: 4,
-            alpha: vec![0; 16],
-        },
+fn matte_background_blur_keeps_speaker_sharp_and_blurs_background() {
+    fn green_stddev(pixels: &[u8], width: u32) -> f64 {
+        // Sample the layer interior (layer at x=40, y=13, 80x64, no rotation
+        // overrides below keep the sample region inside the layer).
+        let mut values = Vec::new();
+        for y in 25..65u32 {
+            for x in 50..110u32 {
+                values.push(f64::from(pixels[((y * width + x) * 4 + 1) as usize]));
+            }
+        }
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        (values
+            .iter()
+            .map(|value| (value - mean).powi(2))
+            .sum::<f64>()
+            / values.len() as f64)
+            .sqrt()
+    }
+
+    let make_scene = |alpha: u8| {
+        let mut scene = scene(160, 90);
+        scene.background.from = String::from("#3366cc");
+        let mut layer = layer("asset-a");
+        layer.matte = true;
+        layer.background_blur = true;
+        layer.background_blur_strength = 1.0;
+        layer.matte_softness = 0.1;
+        layer.rotation = 0.0;
+        layer.radius = 0.0;
+        scene.layers.push(layer);
+        scene.layer_count = 1;
+        let matte = TestMatte {
+            frame: ezdit_scene::MatteFrame {
+                width: 4,
+                height: 4,
+                alpha: vec![alpha; 16],
+            },
+        };
+        (scene, matte)
     };
+    let source = TestSource::noise();
+
+    // Person everywhere (alpha 255): the speaker stays pixel-sharp, identical
+    // to rendering without any matte, and keeps the source's full contrast.
+    let (scene, matte) = make_scene(255);
     let options = RenderOptions {
         matte_source: Some(&matte),
         ..RenderOptions::default()
     };
-    let (width, height, pixels) = render_with(&scene, &source, &options);
-    let centre = ((height / 2 * width + width / 2) * 4) as usize;
-    let pixel = &pixels[centre..centre + 4];
+    let (width, _height, sharp_pixels) = render_with(&scene, &source, &options);
+    let (_, _, plain_pixels) = render_with(&scene, &source, &RenderOptions::default());
+    assert_eq!(
+        sharp_pixels, plain_pixels,
+        "the speaker must render sharp under background blur"
+    );
+    let sharp = green_stddev(&sharp_pixels, width);
+
+    // No person anywhere (alpha 0): the background is blurred, not cut out —
+    // contrast collapses toward the local average instead of showing the
+    // scene background colour.
+    let (scene, matte) = make_scene(0);
+    let options = RenderOptions {
+        matte_source: Some(&matte),
+        ..RenderOptions::default()
+    };
+    let (width, _height, blurred_pixels) = render_with(&scene, &source, &options);
+    let blurred = green_stddev(&blurred_pixels, width);
     assert!(
-        (i16::from(pixel[2]) - 204).abs() <= 2,
-        "layer should vanish"
+        blurred < sharp * 0.6,
+        "background should blur (stddev {blurred:.1} < sharp {sharp:.1} x 0.6)"
     );
 }
 

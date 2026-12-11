@@ -138,6 +138,10 @@ pub struct SceneLayer {
     pub frame_color: String,
     pub matte: bool,
     pub matte_softness: f64,
+    /// Blur only the background behind the speaker (the matte stays sharp).
+    pub background_blur: bool,
+    /// Background blur strength in `0..=1`.
+    pub background_blur_strength: f64,
     pub cursor_style: CursorStyle,
     pub cursor_size: f64,
 }
@@ -174,6 +178,8 @@ impl Default for SceneLayer {
             frame_color: String::from("#0b0f14"),
             matte: false,
             matte_softness: 0.35,
+            background_blur: false,
+            background_blur_strength: 0.5,
             cursor_style: CursorStyle::Precise,
             cursor_size: 1.0,
         }

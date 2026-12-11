@@ -629,6 +629,7 @@ fn captions_fixture() {
         size: 42.0,
         position: ezdit_model::CaptionPosition::Bottom,
         highlight_word: false,
+        ..ezdit_model::CaptionStyle::default()
     });
     check(
         "captions-layout",

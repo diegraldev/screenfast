@@ -188,13 +188,18 @@ impl CaptionPass {
         for (index, block) in blocks.iter().enumerate() {
             let active_word = self.active_words.get(index).copied().unwrap_or(-1);
             let style = block.style;
+            // Per-caption preset overrides fall back to the shared theme.
+            let mut plate = style.background_color.unwrap_or(theme.plate);
+            if let Some(opacity) = style.background_opacity {
+                plate[3] = opacity as f32;
+            }
             self.image.rounded_rect(
                 block.x,
                 block.y,
                 block.width,
                 block.height,
                 block.radius,
-                theme.plate,
+                plate,
                 Some(theme.plate_stroke),
             );
             let face = face_for(style.font);
@@ -210,10 +215,39 @@ impl CaptionPass {
                         && token.word_index >= 0
                         && token.word_index == active_word;
                     let color = if highlighted {
-                        theme.active_word
+                        style.highlight_color.unwrap_or(theme.active_word)
                     } else {
-                        theme.text
+                        style.text_color.unwrap_or(theme.text)
                     };
+                    // Preset text outline: stroke the glyphs with offset copies
+                    // in the outline colour before painting the fill. This runs
+                    // only when the caption texture re-rasterises (cached
+                    // otherwise), never per frame.
+                    if let (Some(outline), width) = (style.outline_color, style.outline_width)
+                        && width > 0.25
+                    {
+                        for (dx, dy) in [
+                            (width, 0.0),
+                            (-width, 0.0),
+                            (0.0, width),
+                            (0.0, -width),
+                            (width, width),
+                            (width, -width),
+                            (-width, width),
+                            (-width, -width),
+                        ] {
+                            self.rasterizer.draw_text(
+                                &mut self.image,
+                                face,
+                                style.size,
+                                &token.text,
+                                line_x + token.x + dx,
+                                baseline + dy,
+                                outline,
+                                false,
+                            );
+                        }
+                    }
                     self.rasterizer.draw_text(
                         &mut self.image,
                         face,
@@ -305,6 +339,23 @@ pub fn caption_fingerprint(caption: &Caption, active_word: i32) -> u64 {
         std::mem::discriminant(&style.font).hash(&mut hasher);
         std::mem::discriminant(&style.position).hash(&mut hasher);
         style.highlight_word.hash(&mut hasher);
+        style.text_color.hash(&mut hasher);
+        style.outline_color.hash(&mut hasher);
+        style
+            .outline_width
+            .map_or(0_u64, f64::to_bits)
+            .hash(&mut hasher);
+        style.background_color.hash(&mut hasher);
+        style
+            .background_opacity
+            .map_or(0_u64, f64::to_bits)
+            .hash(&mut hasher);
+        style
+            .background_radius
+            .map_or(0_u64, f64::to_bits)
+            .hash(&mut hasher);
+        style.highlight_color.hash(&mut hasher);
+        style.font_weight.hash(&mut hasher);
     }
     active_word.hash(&mut hasher);
     hasher.finish()

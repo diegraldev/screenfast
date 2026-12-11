@@ -23,6 +23,8 @@ struct LayerUniform {
     matte: [f32; 4],
     /// x = 1 when the frame is NV12 and must be converted in-shader from the plane bindings.
     yuv: [f32; 4],
+    /// Webcam background blur: x = enabled, y = strength in `0..=1`.
+    background_blur: [f32; 4],
 }
 
 impl LayerUniform {
@@ -40,6 +42,7 @@ impl LayerUniform {
             border_color: [0.0; 4],
             matte: [0.0; 4],
             yuv: [0.0; 4],
+            background_blur: [0.0; 4],
         }
     }
 }
@@ -271,6 +274,16 @@ impl LayerPass {
                 yuv: [
                     if texture.nv12.is_some() { 1.0 } else { 0.0 },
                     0.0,
+                    0.0,
+                    0.0,
+                ],
+                background_blur: [
+                    if matte.is_some() && layer.background_blur {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    layer.background_blur_strength.clamp(0.0, 1.0) as f32,
                     0.0,
                     0.0,
                 ],
