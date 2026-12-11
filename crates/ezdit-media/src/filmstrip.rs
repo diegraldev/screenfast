@@ -36,7 +36,13 @@ pub(crate) fn build(
         ));
     } else {
         let fps = metadata.fps.unwrap_or(30.0);
-        let worker = DecodeWorker::spawn(path.to_path_buf(), metadata.duration, fps)?;
+        let worker = DecodeWorker::spawn(
+            path.to_path_buf(),
+            metadata.duration,
+            fps,
+            metadata.width,
+            metadata.height,
+        )?;
         for time in times {
             let frame = worker.frame(time, SeekMode::Exact)?;
             let color = frame.color;

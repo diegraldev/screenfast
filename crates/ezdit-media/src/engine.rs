@@ -482,8 +482,12 @@ impl MediaEngine {
     }
 
     /// Drops every cached frame. Decoders stay open and refill the cache on demand.
+    ///
+    /// The cache lock is released before trimming the allocator, so
+    /// `malloc_trim` never runs under a lock other threads may need.
     pub fn clear_cache(&self) {
         self.cache.lock().clear();
+        crate::trim_allocator();
     }
 
     /// Idle trim: releases every cached frame except the one each preview pump
@@ -499,7 +503,11 @@ impl MediaEngine {
             .iter()
             .filter_map(|pump| pump.last_playhead().map(|time| (pump.asset.clone(), time)))
             .collect();
-        self.cache.lock().trim_idle(&keep)
+        let freed = self.cache.lock().trim_idle(&keep);
+        // Hand the freed pages back to the OS (Linux/glibc) instead of
+        // letting RSS sit at the high-water mark while paused.
+        crate::trim_allocator();
+        freed
     }
 
     /// Exact frame with a lease the caller releases when done drawing or uploading.
@@ -731,6 +739,8 @@ impl MediaEngine {
             entry.path.clone(),
             entry.metadata.duration,
             entry.metadata.fps.unwrap_or(30.0),
+            entry.metadata.width,
+            entry.metadata.height,
         )?);
         workers.insert(asset.clone(), Arc::clone(&worker));
         Ok(worker)

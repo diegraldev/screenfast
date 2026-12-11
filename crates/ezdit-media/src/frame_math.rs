@@ -2,12 +2,25 @@
 
 use ezdit_core::AssetId;
 
-/// Default pixel budget for cached frames (192 MiB).
-pub const DEFAULT_FRAME_CACHE_BYTES: usize = 192 * 1024 * 1024;
+/// Default pixel budget for cached frames (96 MiB).
+///
+/// Tuned on the real two-stream take (`two_stream_bench`, 1080p screen +
+/// 720p webcam through one engine): 96 MiB is the smallest budget in the
+/// 80–96 MiB range that still serves continuous playback, resume-after-
+/// seek-back and scrub-tail all exact (300/300, 0 stale); 80–88 MiB at a
+/// 12-frame lead thrash the shared cache (webcam frames evicted by the
+/// screen pump, dozens of stale frames), and 64 MiB fails at every lead.
+pub const DEFAULT_FRAME_CACHE_BYTES: usize = 96 * 1024 * 1024;
 /// Default hard cap on cached frames.
 pub const DEFAULT_FRAME_CACHE_ENTRIES: usize = 120;
 /// Default number of frames decoded ahead during playback.
-pub const DEFAULT_LOOK_AHEAD_FRAMES: usize = 48;
+///
+/// 12 frames (was 48): with the silent 48-frame floor removed from
+/// [`preview_lead_secs`], a 12-frame lead — capped at
+/// [`MAX_PREVIEW_LEAD_SECS`] for low-fps sources — is enough for the pumps
+/// to stay ahead of the playhead on the real take while the shared cache
+/// holds roughly half the bytes of the old 48-frame/192 MiB pairing.
+pub const DEFAULT_LOOK_AHEAD_FRAMES: usize = 12;
 /// Hard cap, in seconds, on how far ahead of the playhead a preview pump decodes.
 ///
 /// Capping by duration (not just frame count) stops a low-fps source such as a
@@ -26,8 +39,10 @@ const EPSILON: f64 = 1e-4;
 /// How far ahead of the playhead, in seconds, a preview pump may decode.
 ///
 /// The frame-count request is converted with the source frame step and then
-/// capped at [`MAX_PREVIEW_LEAD_SECS`], so a 10 fps webcam no longer runs
-/// 4.7 s ahead while a 60 fps screen still gets the full 48-frame lead (0.8 s).
+/// capped at [`MAX_PREVIEW_LEAD_SECS`]. The caller's request is honored
+/// exactly: an explicit request for 6 frames (export), 0 frames (thumbnails)
+/// or 12 frames (preview) must not silently become 48 frames of lookahead,
+/// so there is no floor under `look_ahead_frames` here.
 #[must_use]
 pub fn preview_lead_secs(fps: f64, look_ahead_frames: usize) -> f64 {
     let frame_step = if fps.is_finite() && fps > 0.0 {
@@ -35,8 +50,7 @@ pub fn preview_lead_secs(fps: f64, look_ahead_frames: usize) -> f64 {
     } else {
         1.0 / 30.0
     };
-    let frames = look_ahead_frames.max(DEFAULT_LOOK_AHEAD_FRAMES);
-    (frame_step * frames as f64).min(MAX_PREVIEW_LEAD_SECS)
+    (frame_step * look_ahead_frames as f64).min(MAX_PREVIEW_LEAD_SECS)
 }
 
 /// The cache window a pump protects for `playhead`: `[playhead - slack, playhead + lead]`.
@@ -192,6 +206,18 @@ mod tests {
         assert!((preview_lead_secs(f64::NAN, 48) - MAX_PREVIEW_LEAD_SECS).abs() < 1e-9);
         // An explicit request above the cap is capped too.
         assert!((preview_lead_secs(30.0, 480) - MAX_PREVIEW_LEAD_SECS).abs() < 1e-9);
+    }
+
+    #[test]
+    fn preview_lead_honors_the_callers_request_without_a_floor() {
+        // Regression: a silent `.max(DEFAULT_LOOK_AHEAD_FRAMES)` floor forced
+        // 48 frames even when the caller asked for 0, 6 or 12.
+        assert_eq!(preview_lead_secs(60.0, 0), 0.0);
+        assert_eq!(preview_lead_secs(10.0, 0), 0.0);
+        assert!((preview_lead_secs(60.0, 6) - 0.1).abs() < 1e-9);
+        assert!((preview_lead_secs(60.0, 12) - 0.2).abs() < 1e-9);
+        assert!((preview_lead_secs(30.0, 12) - 0.4).abs() < 1e-9);
+        assert!((preview_lead_secs(10.0, 12) - 1.15).abs() < 1e-9);
     }
 
     #[test]

@@ -92,13 +92,23 @@ pub(crate) struct DecodeWorker {
 
 impl DecodeWorker {
     /// Opens the decoder and starts its worker thread.
-    pub(crate) fn spawn(path: PathBuf, duration: f64, fps: f64) -> Result<Self, MediaError> {
+    ///
+    /// `width`/`height`/`fps` are the probed stream hints used to cap the
+    /// FFmpeg decoder thread count (see [`decoder_thread_count`]); zero or
+    /// non-finite hints fall back to the conservative small-stream cap.
+    pub(crate) fn spawn(
+        path: PathBuf,
+        duration: f64,
+        fps: f64,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, MediaError> {
         let (sender, receiver) = mpsc::channel();
         let thread_path = path.clone();
         let handle = thread::Builder::new()
             .name(format!("ezdit-decode-{}", path.display()))
             .spawn(
-                move || match VideoSession::open(&thread_path, duration, fps) {
+                move || match VideoSession::open(&thread_path, duration, fps, width, height) {
                     Ok(session) => run(session, receiver),
                     Err(error) => tracing::error!(
                         path = %thread_path.display(),
@@ -264,7 +274,13 @@ struct VideoSession {
 }
 
 impl VideoSession {
-    fn open(path: &Path, duration: f64, fps: f64) -> Result<Self, MediaError> {
+    fn open(
+        path: &Path,
+        duration: f64,
+        fps: f64,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, MediaError> {
         ffmpeg::init().map_err(|error| MediaError::open(path, error))?;
         let input = ffmpeg::format::input(path).map_err(|error| MediaError::open(path, error))?;
 
@@ -283,7 +299,7 @@ impl VideoSession {
             )
         };
 
-        let (decoder, backend) = open_decoder(parameters, path)?;
+        let (decoder, backend) = open_decoder(parameters, path, width, height, fps)?;
         let width = decoder.width() & !1;
         let height = decoder.height() & !1;
         if width == 0 || height == 0 {
@@ -642,19 +658,67 @@ impl VideoSession {
     }
 }
 
-/// Opens a multi-threaded software decoder. Hardware decode belongs here once FFmpeg exposes it to Rust.
+/// FFmpeg frame-thread budget for one decoder, from the probed stream shape.
+///
+/// `count: 0` ("all cores") is the thread leak this replaces: on a 16-core
+/// machine every decoder — including a 720p 10 fps webcam — spawned 16
+/// frame threads (≈32 threads for screen + webcam alone). Small or
+/// low-fps streams cap at 2 threads, ≥1080p streams at 4, anything in
+/// between at 3; the result is always clamped to the available parallelism
+/// (and to at least 1). Zero/unknown dimensions use the small-stream cap.
+#[must_use]
+pub(crate) fn decoder_thread_count(
+    width: u32,
+    height: u32,
+    fps: f64,
+    available_parallelism: usize,
+) -> usize {
+    let pixels = u64::from(width) * u64::from(height);
+    let low_fps = fps.is_finite() && fps > 0.0 && fps <= 15.0;
+    let budget = if pixels <= 1280 * 720 || low_fps {
+        2
+    } else if pixels >= 1920 * 1080 {
+        4
+    } else {
+        3
+    };
+    budget.min(available_parallelism.max(1)).max(1)
+}
+
+/// Opens a capped multi-threaded software decoder. Hardware decode belongs here once FFmpeg
+/// exposes it to Rust.
 fn open_decoder(
     parameters: ffmpeg_next::codec::Parameters,
     path: &Path,
+    width: u32,
+    height: u32,
+    fps_hint: f64,
 ) -> Result<(ffmpeg::decoder::Video, DecodeBackend), MediaError> {
     if let Some(decoder) = try_hardware_decoder(&parameters, path) {
         return Ok((decoder, DecodeBackend::Hardware));
     }
     let mut context = ffmpeg_next::codec::context::Context::from_parameters(parameters)
         .map_err(|error| MediaError::open(path, error))?;
+    let fps = if fps_hint.is_finite() && fps_hint > 0.0 {
+        fps_hint
+    } else {
+        f64::from(context.frame_rate())
+    };
+    let available = thread::available_parallelism()
+        .map(|parallelism| parallelism.get())
+        .unwrap_or(1);
+    let count = decoder_thread_count(width, height, fps, available);
+    tracing::debug!(
+        path = %path.display(),
+        width,
+        height,
+        fps,
+        threads = count,
+        "capping FFmpeg decoder threads"
+    );
     context.set_threading(ffmpeg_next::codec::threading::Config {
         kind: ffmpeg_next::codec::threading::Type::Frame,
-        count: 0,
+        count,
     });
     let decoder = context
         .decoder()
@@ -769,5 +833,31 @@ mod tests {
     #[test]
     fn software_is_the_default_backend() {
         assert_eq!(DecodeBackend::Software, DecodeBackend::Software);
+    }
+
+    #[test]
+    fn decoder_threads_cap_small_and_low_fps_streams_at_two() {
+        // 720p webcam at 10 fps, and 720p at any fps: 2 threads, never all cores.
+        assert_eq!(decoder_thread_count(1280, 720, 10.0, 16), 2);
+        assert_eq!(decoder_thread_count(1280, 720, 60.0, 16), 2);
+        assert_eq!(decoder_thread_count(640, 480, 30.0, 16), 2);
+        // Unknown shape is conservative too.
+        assert_eq!(decoder_thread_count(0, 0, 0.0, 16), 2);
+        assert_eq!(decoder_thread_count(0, 0, f64::NAN, 16), 2);
+        // Low fps caps even a large frame at 2.
+        assert_eq!(decoder_thread_count(1920, 1080, 10.0, 16), 2);
+    }
+
+    #[test]
+    fn decoder_threads_cap_hd_at_four_and_clamp_to_parallelism() {
+        assert_eq!(decoder_thread_count(1920, 1080, 42.0, 16), 4);
+        assert_eq!(decoder_thread_count(3840, 2160, 30.0, 16), 4);
+        assert_eq!(decoder_thread_count(1920, 1080, f64::NAN, 16), 4);
+        // Between 720p and 1080p: 3.
+        assert_eq!(decoder_thread_count(1600, 900, 30.0, 16), 3);
+        // Never more threads than the machine offers, never zero.
+        assert_eq!(decoder_thread_count(1920, 1080, 60.0, 2), 2);
+        assert_eq!(decoder_thread_count(1920, 1080, 60.0, 1), 1);
+        assert_eq!(decoder_thread_count(1920, 1080, 60.0, 0), 1);
     }
 }

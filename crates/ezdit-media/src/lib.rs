@@ -4,7 +4,10 @@
 //! or CPU frames. The `demo` feature adds a procedural [`demo::DemoFrameSource`] so the shell and
 //! renderer work before FFmpeg is wired up.
 
-#![forbid(unsafe_code)]
+// `unsafe` is denied crate-wide except in the `trim` FFI module, which is
+// the one place that must call glibc's `malloc_trim`. Media is an FFI crate
+// (FFmpeg), so unlike the pure crates it cannot be blanket-`forbid`.
+#![deny(unsafe_code)]
 
 mod audio;
 mod cache;
@@ -18,6 +21,7 @@ pub mod frame_math;
 mod image_source;
 mod media_kind;
 mod probe;
+mod trim;
 pub mod waveform_math;
 
 use ezdit_core::AssetId;
@@ -33,6 +37,7 @@ pub use frame_math::{
     DEFAULT_FRAME_CACHE_BYTES, DEFAULT_FRAME_CACHE_ENTRIES, DEFAULT_LOOK_AHEAD_FRAMES,
     MAX_PREVIEW_LEAD_SECS, PROTECTED_SLACK_SECS, frame_key, preview_lead_secs, protected_window,
 };
+pub use trim::trim_allocator;
 pub use waveform_math::{MAX_PEAK_BUCKETS, MIN_PEAK_BUCKETS, PEAKS_PER_SECOND};
 
 #[cfg(feature = "demo")]
@@ -500,7 +505,8 @@ mod tests {
         assert_eq!(options.max_frame_bytes, DEFAULT_FRAME_CACHE_BYTES);
         assert_eq!(options.max_frame_entries, DEFAULT_FRAME_CACHE_ENTRIES);
         assert_eq!(options.look_ahead_frames, DEFAULT_LOOK_AHEAD_FRAMES);
-        assert_eq!(DEFAULT_LOOK_AHEAD_FRAMES, 48);
+        assert_eq!(DEFAULT_LOOK_AHEAD_FRAMES, 12);
+        assert_eq!(DEFAULT_FRAME_CACHE_BYTES, 96 * 1024 * 1024);
     }
 
     #[test]
