@@ -68,16 +68,32 @@ enum VisionMsg {
     },
 }
 
+/// Builds the capture detector: strict 0.8 floor (see `vision_loop`), plus the
+/// active theme's full Xcursor shape bank when one was loaded.
+fn make_cursor_detector(
+    bank: Option<Arc<ezdit_telemetry::TemplateBank>>,
+) -> ezdit_telemetry::CursorDetector {
+    let options = ezdit_telemetry::CursorVisionOptions {
+        min_confidence: 0.8,
+        ..ezdit_telemetry::CursorVisionOptions::default()
+    };
+    match bank {
+        Some(bank) => ezdit_telemetry::CursorDetector::with_template_bank(options, bank),
+        None => ezdit_telemetry::CursorDetector::new(options),
+    }
+}
+
 /// Runs the cursor-vision detector until the hand-off sender drops.
-fn vision_loop(receiver: Receiver<VisionMsg>, cursor: CursorTelemetry) {
+fn vision_loop(
+    receiver: Receiver<VisionMsg>,
+    cursor: CursorTelemetry,
+    bank: Option<Arc<ezdit_telemetry::TemplateBank>>,
+) {
     // A strict floor: with the cursor hidden from the pixels (metadata mode on a compositor
     // that never sends the meta, e.g. niri) the detector otherwise happily locks onto
     // arrow-like artwork at ~0.65 confidence and would poison the track with static false
     // anchors. A real embedded cursor (white fill, dark outline) matches far above this.
-    let mut detector = ezdit_telemetry::CursorDetector::new(ezdit_telemetry::CursorVisionOptions {
-        min_confidence: 0.8,
-        ..ezdit_telemetry::CursorVisionOptions::default()
-    });
+    let mut detector = make_cursor_detector(bank);
     let mut epoch = 0_u64;
     while let Ok(message) = receiver.recv() {
         match message {
@@ -123,6 +139,8 @@ pub(crate) struct CaptureOptions {
     pub(crate) cursor: CursorTelemetry,
     /// Erase the burned-in native cursor (embedded mode) once vision has located it.
     pub(crate) erase_native_cursor: bool,
+    /// Active-theme Xcursor bank (all shapes, deduplicated) for the detectors.
+    pub(crate) cursor_bank: Option<Arc<ezdit_telemetry::TemplateBank>>,
 }
 
 /// A running screen-capture thread.
@@ -350,12 +368,7 @@ fn run(
         skipped: 0,
         logged_unmappable: false,
         vision_tx: None,
-        cursor_detector: ezdit_telemetry::CursorDetector::new(
-            ezdit_telemetry::CursorVisionOptions {
-                min_confidence: 0.8,
-                ..ezdit_telemetry::CursorVisionOptions::default()
-            },
-        ),
+        cursor_detector: make_cursor_detector(options.cursor_bank.clone()),
         erase_native_cursor: options.erase_native_cursor,
         prev_erased_rgba: Vec::new(),
         prev_erased_width: 0,
@@ -427,9 +440,10 @@ fn run(
     // detection latency can never back-pressure the PipeWire loop, and a busy detector simply
     // drops hand-offs. It idles cheaply once SPA samples arrive (no more hand-off).
     let (vision_tx, vision_rx) = sync_channel::<VisionMsg>(1);
+    let vision_bank = options.cursor_bank.clone();
     let mut vision_handle = std::thread::Builder::new()
         .name("ezdit-cursor-vision".to_owned())
-        .spawn(move || vision_loop(vision_rx, vision_cursor))
+        .spawn(move || vision_loop(vision_rx, vision_cursor, vision_bank))
         .ok();
     if vision_handle.is_some() {
         shared.borrow_mut().vision_tx = Some(vision_tx);
@@ -687,28 +701,51 @@ fn process_buffer(
                 screen_y: tip_y,
                 visible: true,
             });
-            // Size the mask to the matched glyph: template scale is relative to a 16 px
-            // sprite at the 960 px working width, so full-res glyph ≈ scale × 16 × factor.
-            // Erasure is silhouette-tight (not a square box) and restores the exact pixels
-            // from the previous erased frame when the scene around the cursor is static.
+            // Size the mask to the matched glyph: template width/height are working-frame
+            // pixels at the 960 px width, so full-res glyph ≈ working size × factor.
+            // When the match came from the theme bank the mask is that glyph's exact
+            // alpha (I-beam, resize arrows, busy clock…), not a built-in silhouette.
+            // Erasure restores exact pixels from the previous erased frame when the
+            // scene around the cursor is static.
             let factor = (f64::from(width) / 960.0).ceil().max(1.0);
-            let sprite = (detection.scale * 16.0 * factor).clamp(16.0, 96.0);
+            let dest_w = (detection.width_px * factor).round().clamp(8.0, 160.0) as usize;
+            let dest_h = (detection.height_px * factor).round().clamp(8.0, 160.0) as usize;
+            let exact_mask = state
+                .cursor_detector
+                .erasure_mask(&detection, dest_w, dest_h);
             let previous = (state.prev_erased_width == width
                 && state.prev_erased_height == height
                 && state.prev_erased_rgba.len() == rgba.len())
             .then_some(state.prev_erased_rgba.as_slice());
-            crate::session::erase_native_cursor_masked_temporal(
-                &mut rgba,
-                previous,
-                width,
-                height,
-                tip_x,
-                tip_y,
-                detection.shape,
-                detection.hotspot_x,
-                detection.hotspot_y,
-                sprite,
-            );
+            match exact_mask {
+                Some(glyph) => crate::session::erase_native_cursor_with_mask_temporal(
+                    &mut rgba,
+                    previous,
+                    width,
+                    height,
+                    tip_x,
+                    tip_y,
+                    &glyph,
+                    dest_w,
+                    dest_h,
+                    detection.hotspot_x,
+                    detection.hotspot_y,
+                    dest_w as f64,
+                    dest_h as f64,
+                ),
+                None => crate::session::erase_native_cursor_masked_temporal(
+                    &mut rgba,
+                    previous,
+                    width,
+                    height,
+                    tip_x,
+                    tip_y,
+                    detection.shape,
+                    detection.hotspot_x,
+                    detection.hotspot_y,
+                    dest_w as f64,
+                ),
+            }
         }
     } else if state.erase_native_cursor
         && state.cursor.mode() == CursorMetadataMode::Embedded

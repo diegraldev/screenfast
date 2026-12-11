@@ -2,14 +2,18 @@
 //!
 //! When the screen is recorded with the pointer baked into the frames (Wayland, where niri emits
 //! no cursor metadata) this module finds it: frame differencing proposes candidate regions, then a
-//! small set of arrow/pointer/I-beam silhouettes is matched at several scales with normalized
-//! cross-correlation. The input is a downscaled grayscale frame; the caller runs this on a worker
+//! template bank is matched at several scales with normalized cross-correlation. The bank always
+//! contains the built-in arrow/pointer/I-beam silhouettes, and the Linux capture thread can add
+//! every shape from the active Xcursor theme ([`TemplateBank`]) so resize arrows, the move cross,
+//! `not-allowed`, busy/progress clocks and the rest are detected and erased too — not just the
+//! default arrow. The input is a downscaled grayscale frame; the caller runs this on a worker
 //! thread, never on the render thread.
 //!
 //! The detector is deliberately conservative. On unfamiliar cursor themes it returns fewer samples
 //! rather than wrong ones; relative-delta fusion can coast between measurements.
 
-use std::sync::OnceLock;
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 
 use ezdit_core::CursorShape;
 
@@ -38,13 +42,14 @@ pub struct GrayFrame {
 }
 
 /// One cursor hit in a frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CursorDetection {
     /// Normalized `(0..=1)` position of the cursor hotspot in the full frame.
     pub x: f64,
     /// Normalized `(0..=1)` position of the cursor hotspot in the full frame.
     pub y: f64,
-    /// Classified shape.
+    /// Classified shape. Resize/move/busy shapes the core enum cannot name collapse to
+    /// [`CursorShape::Other`]; use `template_name` for the exact theme shape.
     pub shape: CursorShape,
     /// Template correlation confidence in `0..=1`.
     pub confidence: f64,
@@ -54,6 +59,17 @@ pub struct CursorDetection {
     pub hotspot_x: f64,
     /// Hotspot y as a fraction of the matched template sprite.
     pub hotspot_y: f64,
+    /// Canonical Xcursor/X11 name of the matched template (e.g. `sb_h_double_arrow`,
+    /// `xterm`, `hand2`), or the built-in silhouette name for fallback templates.
+    pub template_name: String,
+    /// Index into the detector's [`TemplateBank`] when the match came from a loaded
+    /// theme image; `None` for the built-in silhouettes. Pairs with
+    /// [`CursorDetector::erasure_mask`] for exact-mask erasure.
+    pub bank_index: Option<u32>,
+    /// Matched template width in working-frame pixels.
+    pub width_px: f64,
+    /// Matched template height in working-frame pixels.
+    pub height_px: f64,
 }
 
 /// Detector tuning. Fill the rest with [`Default`].
@@ -84,6 +100,350 @@ impl Default for CursorVisionOptions {
             search_radius: DEFAULT_SEARCH_RADIUS,
         }
     }
+}
+
+/// Xcursor/CSS cursor names in load priority order: the canonical alias of each
+/// symlinked group comes first, so deduplication keeps e.g. `left_ptr` over
+/// `default`/`arrow` and `xterm` over `text`/`ibeam`. The Linux capture loader feeds
+/// files in this order (then scans the theme directory for anything else).
+pub const CURSOR_NAME_PRIORITY: &[&str] = &[
+    "left_ptr",
+    "default",
+    "arrow",
+    "top_left_arrow",
+    "xterm",
+    "text",
+    "ibeam",
+    "vertical-text",
+    "hand2",
+    "pointer",
+    "pointing_hand",
+    "link",
+    "grab",
+    "hand1",
+    "openhand",
+    "grabbing",
+    "closedhand",
+    "sb_h_double_arrow",
+    "ew-resize",
+    "col-resize",
+    "h_double_arrow",
+    "size_hor",
+    "size-hor",
+    "split_h",
+    "sb_v_double_arrow",
+    "ns-resize",
+    "row-resize",
+    "size_ver",
+    "size-ver",
+    "split_v",
+    "v_double_arrow",
+    "double_arrow",
+    "bd_double_arrow",
+    "nwse-resize",
+    "size_fdiag",
+    "fd_double_arrow",
+    "nesw-resize",
+    "size_bdiag",
+    "move",
+    "fleur",
+    "all-scroll",
+    "size_all",
+    "crosshair",
+    "cross",
+    "plus",
+    "cell",
+    "not-allowed",
+    "crossed_circle",
+    "circle",
+    "forbidden",
+    "wait",
+    "watch",
+    "progress",
+    "left_ptr_watch",
+    "n-resize",
+    "s-resize",
+    "e-resize",
+    "w-resize",
+    "ne-resize",
+    "nw-resize",
+    "se-resize",
+    "sw-resize",
+    "top_side",
+    "bottom_side",
+    "left_side",
+    "right_side",
+    "sb_left_arrow",
+    "sb_right_arrow",
+    "sb_up_arrow",
+    "sb_down_arrow",
+    "help",
+    "question_arrow",
+    "left_ptr_help",
+    "whats_this",
+    "zoom-in",
+    "zoom-out",
+    "context-menu",
+    "copy",
+    "dnd-copy",
+    "alias",
+    "dnd-link",
+    "no-drop",
+    "dnd_no_drop",
+    "vertical_resize",
+    "horizontal_resize",
+];
+
+/// One decoded Xcursor image (a single nominal size, first animation frame).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XcursorImage {
+    /// Canonical cursor name this image was loaded under.
+    pub name: String,
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Hotspot x in image pixels.
+    pub xhot: u32,
+    /// Hotspot y in image pixels.
+    pub yhot: u32,
+    /// Straight RGBA8 pixels, `width * height * 4` long.
+    pub pixels_rgba: Vec<u8>,
+}
+
+impl XcursorImage {
+    /// Hotspot as fractions of the image width/height.
+    #[must_use]
+    pub fn hotspot(&self) -> (f64, f64) {
+        (
+            if self.width > 0 {
+                f64::from(self.xhot) / f64::from(self.width)
+            } else {
+                0.0
+            },
+            if self.height > 0 {
+                f64::from(self.yhot) / f64::from(self.height)
+            } else {
+                0.0
+            },
+        )
+    }
+
+    /// FNV-1a content hash over dimensions, hotspot and pixels. Symlinked aliases
+    /// (`left_ptr`/`default`/`arrow`) share one hash and collapse to one template.
+    #[must_use]
+    pub fn content_hash(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |value: u64| {
+            hash ^= value;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(u64::from(self.width));
+        mix(u64::from(self.height));
+        mix(u64::from(self.xhot));
+        mix(u64::from(self.yhot));
+        for &byte in &self.pixels_rgba {
+            mix(u64::from(byte));
+        }
+        hash
+    }
+}
+
+/// Classifies an Xcursor/CSS cursor name into the coarse core shape enum. Resize,
+/// move, busy and forbidden shapes have no core variant and report
+/// [`CursorShape::Other`]; their exact identity survives in the template name.
+#[must_use]
+pub fn classify_cursor_name(name: &str) -> CursorShape {
+    match name {
+        "left_ptr" | "default" | "arrow" | "top_left_arrow" => CursorShape::Arrow,
+        "hand2" | "pointer" | "pointing_hand" | "link" => CursorShape::Pointer,
+        "xterm" | "text" | "ibeam" => CursorShape::Text,
+        "grab" | "hand1" | "openhand" => CursorShape::Grab,
+        "grabbing" | "closedhand" => CursorShape::Grabbing,
+        "crosshair" | "cross" | "plus" | "cell" | "tcross" => CursorShape::Crosshair,
+        _ => CursorShape::Other,
+    }
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Parses one Xcursor file, picking the image whose nominal size is closest to
+/// `preferred_size` (first frame wins for animated cursors). Returns `None` for
+/// anything that is not a well-formed Xcursor file; never panics on bad input.
+#[must_use]
+pub fn parse_xcursor(name: &str, bytes: &[u8], preferred_size: u32) -> Option<XcursorImage> {
+    // Header: magic "Xcur", header size, version, TOC count.
+    if bytes.get(0..4)? != b"Xcur" {
+        return None;
+    }
+    let header_size = read_u32(bytes, 4)? as usize;
+    let toc_count = read_u32(bytes, 12)? as usize;
+    if header_size < 16 || toc_count == 0 || toc_count > 4096 {
+        return None;
+    }
+    let mut best: Option<(u32, u32, u32, u32, u32, usize)> = None;
+    for index in 0..toc_count {
+        let entry = header_size + index * 12;
+        let chunk_type = read_u32(bytes, entry)?;
+        let nominal = read_u32(bytes, entry + 4)?;
+        let position = read_u32(bytes, entry + 8)? as usize;
+        if chunk_type != 0xfffd_0002 {
+            continue;
+        }
+        let chunk_header = read_u32(bytes, position)? as usize;
+        if chunk_header < 36 {
+            continue;
+        }
+        let width = read_u32(bytes, position + 16)?;
+        let height = read_u32(bytes, position + 20)?;
+        let xhot = read_u32(bytes, position + 24)?;
+        let yhot = read_u32(bytes, position + 28)?;
+        if width == 0 || height == 0 || width > 512 || height > 512 {
+            continue;
+        }
+        let pixels_at = position + chunk_header;
+        if bytes.len() < pixels_at + (width as usize) * (height as usize) * 4 {
+            continue;
+        }
+        let distance = nominal.abs_diff(preferred_size.max(1));
+        let better = best.is_none_or(|(best_distance, ..)| distance < best_distance);
+        if better {
+            best = Some((distance, width, height, xhot, yhot, pixels_at));
+        }
+    }
+    let (_, width, height, xhot, yhot, pixels_at) = best?;
+    let count = (width as usize) * (height as usize);
+    let mut pixels_rgba = Vec::with_capacity(count * 4);
+    for index in 0..count {
+        let pixel = read_u32(bytes, pixels_at + index * 4)?;
+        // Xcursor stores ARGB in a little-endian u32: bytes B, G, R, A.
+        pixels_rgba.push(((pixel >> 16) & 0xff) as u8);
+        pixels_rgba.push(((pixel >> 8) & 0xff) as u8);
+        pixels_rgba.push((pixel & 0xff) as u8);
+        pixels_rgba.push(((pixel >> 24) & 0xff) as u8);
+    }
+    Some(XcursorImage {
+        name: name.to_owned(),
+        width,
+        height,
+        xhot: xhot.min(width - 1),
+        yhot: yhot.min(height - 1),
+        pixels_rgba,
+    })
+}
+
+/// A deduplicated bank of theme cursor images. Aliases with identical pixels
+/// (the bulk of a theme's `cursors/` symlinks) collapse to a single entry under
+/// the first — highest priority — name they were loaded with.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TemplateBank {
+    images: Vec<XcursorImage>,
+}
+
+impl TemplateBank {
+    /// Builds a bank from already-parsed images, deduplicating by pixel hash.
+    #[must_use]
+    pub fn from_images(images: Vec<XcursorImage>) -> Self {
+        let mut seen = HashSet::new();
+        let mut unique = Vec::new();
+        for image in images {
+            if seen.insert(image.content_hash()) {
+                unique.push(image);
+            }
+        }
+        Self { images: unique }
+    }
+
+    /// Parses `(name, bytes)` Xcursor files at `preferred_size` and deduplicates
+    /// them by pixel content. Unparseable entries are skipped.
+    #[must_use]
+    pub fn from_files(
+        files: impl IntoIterator<Item = (String, Vec<u8>)>,
+        preferred_size: u32,
+    ) -> Self {
+        Self::from_images(
+            files
+                .into_iter()
+                .filter_map(|(name, bytes)| parse_xcursor(&name, &bytes, preferred_size))
+                .collect(),
+        )
+    }
+
+    /// Number of unique cursor shapes in the bank.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.images.len()
+    }
+
+    /// Whether the bank holds no shapes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty()
+    }
+
+    /// Canonical names of the unique shapes, in bank order.
+    #[must_use]
+    pub fn names(&self) -> Vec<&str> {
+        self.images
+            .iter()
+            .map(|image| image.name.as_str())
+            .collect()
+    }
+
+    /// The image at `index`, if any.
+    #[must_use]
+    pub fn image(&self, index: usize) -> Option<&XcursorImage> {
+        self.images.get(index)
+    }
+
+    /// Exact erasure mask for shape `index` resized to `width`×`height`: 255 where
+    /// the theme glyph's area-averaged alpha is visible (>= 48), else 0. The soft
+    /// drop shadow most themes bake in (alpha < 48) stays out of the mask; the
+    /// capture-side dilation covers the anti-aliased fringe.
+    #[must_use]
+    pub fn mask(&self, index: usize, width: usize, height: usize) -> Vec<u8> {
+        let Some(image) = self.images.get(index) else {
+            return Vec::new();
+        };
+        resize_image_alpha(image, width, height)
+    }
+}
+
+/// Area-averages an image's alpha into a `width`×`height` 0/255 mask.
+fn resize_image_alpha(image: &XcursorImage, width: usize, height: usize) -> Vec<u8> {
+    let mut out = vec![0_u8; width * height];
+    if width == 0 || height == 0 || image.width == 0 || image.height == 0 {
+        return out;
+    }
+    let (sw, sh) = (image.width as usize, image.height as usize);
+    for y in 0..height {
+        let src_y0 = y * sh / height;
+        let src_y1 = ((y + 1) * sh).div_ceil(height).max(src_y0 + 1).min(sh);
+        for x in 0..width {
+            let src_x0 = x * sw / width;
+            let src_x1 = ((x + 1) * sw).div_ceil(width).max(src_x0 + 1).min(sw);
+            let mut alpha_sum = 0_u64;
+            let mut cells = 0_u64;
+            for sy in src_y0..src_y1 {
+                for sx in src_x0..src_x1 {
+                    let alpha = image
+                        .pixels_rgba
+                        .get((sy * sw + sx) * 4 + 3)
+                        .copied()
+                        .unwrap_or(0);
+                    alpha_sum += u64::from(alpha);
+                    cells += 1;
+                }
+            }
+            if cells > 0 && alpha_sum / cells >= 48 {
+                out[y * width + x] = 255;
+            }
+        }
+    }
+    out
 }
 
 const DEFAULT_MAX_WIDTH: usize = 960;
@@ -357,23 +717,91 @@ fn hotspot(base: BaseShape) -> (f64, f64) {
     }
 }
 
+#[derive(Clone, Debug)]
 struct Template {
     shape: CursorShape,
-    base: BaseShape,
-    size: usize,
+    /// Canonical template name (`left_ptr`, `sb_h_double_arrow`, `bibata-arrow`, …).
+    name: String,
+    width: usize,
+    height: usize,
     scale: f64,
     values: Vec<f32>,
     coords: Vec<i32>,
     sum: f64,
     sum_sq: f64,
+    /// Evenly strided subset of `coords` for the coarse pre-NCC reject.
+    sub_coords: Vec<i32>,
+    sub_sum: f64,
+    sub_sum_sq: f64,
+    hotspot_x: f64,
+    hotspot_y: f64,
+    /// Index into the loaded [`TemplateBank`]; `None` for built-in silhouettes.
+    bank_index: Option<usize>,
+    /// Default-arrow templates are tried right after the last-matched shape.
+    is_default_arrow: bool,
+}
+
+/// Builds a template from a `width`×`height` values grid + opaque coords, filling
+/// the subset statistics the coarse reject needs.
+#[allow(clippy::too_many_arguments)]
+fn finish_template(
+    shape: CursorShape,
+    name: String,
+    width: usize,
+    height: usize,
+    scale: f64,
+    values: Vec<f32>,
+    coords: Vec<i32>,
+    hotspot_x: f64,
+    hotspot_y: f64,
+    bank_index: Option<usize>,
+    is_default_arrow: bool,
+) -> Template {
+    let mut sum = 0.0_f64;
+    let mut sum_sq = 0.0_f64;
+    for pair in coords.as_chunks::<2>().0 {
+        let value = f64::from(values[pair[1] as usize * width + pair[0] as usize]);
+        sum += value;
+        sum_sq += value * value;
+    }
+    let stride = (coords.len() / 2 / 16).max(1);
+    let mut sub_coords = Vec::new();
+    let mut sub_sum = 0.0_f64;
+    let mut sub_sum_sq = 0.0_f64;
+    for (index, pair) in coords.as_chunks::<2>().0.iter().enumerate() {
+        if index % stride != 0 {
+            continue;
+        }
+        sub_coords.push(pair[0]);
+        sub_coords.push(pair[1]);
+        let value = f64::from(values[pair[1] as usize * width + pair[0] as usize]);
+        sub_sum += value;
+        sub_sum_sq += value * value;
+    }
+    Template {
+        shape,
+        name,
+        width,
+        height,
+        scale,
+        values,
+        coords,
+        sum,
+        sum_sq,
+        sub_coords,
+        sub_sum,
+        sub_sum_sq,
+        hotspot_x,
+        hotspot_y,
+        bank_index,
+        is_default_arrow,
+    }
 }
 
 fn build_template(shape: CursorShape, base: BaseShape, scale: f64) -> Template {
     let size = ((16.0 * scale).round() as usize).max(8);
     let mut values = vec![0.0_f32; size * size];
     let mut coords = Vec::new();
-    let mut sum = 0.0_f64;
-    let mut sum_sq = 0.0_f64;
     let sprite = art(base);
     for y in 0..size {
         for x in 0..size {
@@ -386,22 +814,104 @@ fn build_template(shape: CursorShape, base: BaseShape, scale: f64) -> Template {
             values[y * size + x] = value as f32;
             coords.push(x as i32);
             coords.push(y as i32);
-            let value = f64::from(value);
-            sum += value;
-            sum_sq += value * value;
         }
     }
-    Template {
+    let (hx, hy) = hotspot(base);
+    finish_template(
         shape,
-        base,
+        base.to_owned(),
+        size,
         size,
         scale,
         values,
         coords,
-        sum,
-        sum_sq,
-    }
+        hx,
+        hy,
+        None,
+        matches!(base, "arrow" | "bibata-arrow"),
+    )
 }
+
+/// Builds scaled matcher templates from one loaded theme image. The image is
+/// area-averaged into the template grid the same way the capture working frame
+/// averages blocks (opaque pixels only, at least a third of each block), so a
+/// 2 px stem lands as mid-gray in both and still correlates. Aspect ratio and
+/// the theme hotspot are preserved; templates with almost no opaque pixels
+/// (a thin glyph downscaled past legibility) are dropped.
+fn build_templates_from_image(image: &XcursorImage, bank_index: usize) -> Vec<Template> {
+    if image.width == 0
+        || image.height == 0
+        || image.pixels_rgba.len() < image.width as usize * image.height as usize * 4
+    {
+        return Vec::new();
+    }
+    let (sw, sh) = (image.width as usize, image.height as usize);
+    let longest = sw.max(sh) as f64;
+    let (hx, hy) = image.hotspot();
+    let shape = classify_cursor_name(&image.name);
+    let is_default_arrow = shape == CursorShape::Arrow;
+    let mut out = Vec::new();
+    for scale in BANK_SCALES {
+        let width = (((16.0 * scale) * sw as f64 / longest).round() as usize).max(4);
+        let height = (((16.0 * scale) * sh as f64 / longest).round() as usize).max(4);
+        let mut values = vec![0.0_f32; width * height];
+        let mut coords = Vec::new();
+        for y in 0..height {
+            let src_y0 = y * sh / height;
+            let src_y1 = ((y + 1) * sh).div_ceil(height).max(src_y0 + 1).min(sh);
+            for x in 0..width {
+                let src_x0 = x * sw / width;
+                let src_x1 = ((x + 1) * sw).div_ceil(width).max(src_x0 + 1).min(sw);
+                let mut luma_sum = 0.0_f64;
+                let mut opaque = 0_usize;
+                let mut cells = 0_usize;
+                for sy in src_y0..src_y1 {
+                    for sx in src_x0..src_x1 {
+                        cells += 1;
+                        let at = (sy * sw + sx) * 4;
+                        let alpha = image.pixels_rgba.get(at + 3).copied().unwrap_or(0);
+                        if alpha < 64 {
+                            continue;
+                        }
+                        let r = f64::from(image.pixels_rgba.get(at).copied().unwrap_or(0));
+                        let g = f64::from(image.pixels_rgba.get(at + 1).copied().unwrap_or(0));
+                        let b = f64::from(image.pixels_rgba.get(at + 2).copied().unwrap_or(0));
+                        luma_sum += 0.299 * r + 0.587 * g + 0.114 * b;
+                        opaque += 1;
+                    }
+                }
+                if cells == 0 || opaque * 3 < cells {
+                    continue;
+                }
+                values[y * width + x] = (luma_sum / opaque as f64) as f32;
+                coords.push(x as i32);
+                coords.push(y as i32);
+            }
+        }
+        if coords.len() / 2 < 8 {
+            continue;
+        }
+        out.push(finish_template(
+            shape,
+            image.name.clone(),
+            width,
+            height,
+            scale,
+            values,
+            coords,
+            hx,
+            hy,
+            Some(bank_index),
+            is_default_arrow,
+        ));
+    }
+    out
+}
+
+/// Template scales for loaded theme shapes, relative to the 16 px base sprite
+/// (so `scale × 16 × factor` stays the full-resolution glyph size). 0.5 covers
+/// hi-dpi downscale of a 24 px theme cursor into the 960 px working frame.
+const BANK_SCALES: [f64; 4] = [0.5, 0.75, 1.0, 1.6];
 
 fn build_template_24(
     shape: CursorShape,
@@ -412,8 +922,6 @@ fn build_template_24(
     let size = ((16.0 * scale).round() as usize).max(8);
     let mut values = vec![0.0_f32; size * size];
     let mut coords = Vec::new();
-    let mut sum = 0.0_f64;
-    let mut sum_sq = 0.0_f64;
     for y in 0..size {
         for x in 0..size {
             // Area-average over the source block this template pixel covers: the capture
@@ -456,20 +964,22 @@ fn build_template_24(
             values[y * size + x] = value as f32;
             coords.push(x as i32);
             coords.push(y as i32);
-            sum += value;
-            sum_sq += value * value;
         }
     }
-    Template {
+    let (hx, hy) = hotspot(base);
+    finish_template(
         shape,
-        base,
+        base.to_owned(),
+        size,
         size,
         scale,
         values,
         coords,
-        sum,
-        sum_sq,
-    }
+        hx,
+        hy,
+        None,
+        matches!(base, "arrow" | "bibata-arrow"),
+    )
 }
 
 fn templates() -> &'static [Template] {
@@ -512,6 +1022,47 @@ fn templates() -> &'static [Template] {
         }
         all
     })
+}
+
+/// Loaded theme templates (exact glyphs win ties over the generic built-ins)
+/// plus the built-in silhouettes as fallback, at [`BANK_SCALES`] for the bank.
+fn templates_with_bank(bank: Option<&TemplateBank>) -> Vec<Template> {
+    let mut all = Vec::new();
+    if let Some(bank) = bank {
+        for (index, image) in bank.images.iter().enumerate() {
+            all.extend(build_templates_from_image(image, index));
+        }
+    }
+    all.extend(templates().iter().cloned());
+    all
+}
+
+/// Search order for one frame: the last matched template first (the common case
+/// is the same shape persisting across frames), then the default-arrow
+/// templates, then the rest of the bank in priority order. Returns the order
+/// plus how many leading entries form the priority phase.
+fn template_order(templates: &[Template], last: Option<usize>) -> (Vec<usize>, usize) {
+    let mut order = Vec::with_capacity(templates.len());
+    let mut seen = vec![false; templates.len()];
+    let push = |index: usize, order: &mut Vec<usize>, seen: &mut [bool]| {
+        if index < templates.len() && !seen[index] {
+            seen[index] = true;
+            order.push(index);
+        }
+    };
+    if let Some(last) = last {
+        push(last, &mut order, &mut seen);
+    }
+    for (index, template) in templates.iter().enumerate() {
+        if template.is_default_arrow {
+            push(index, &mut order, &mut seen);
+        }
+    }
+    let priority = order.len();
+    for index in 0..templates.len() {
+        push(index, &mut order, &mut seen);
+    }
+    (order, priority)
 }
 
 /// Rasterizes a cursor silhouette; useful for tests, tooling and the editor's cursor sprite.
@@ -600,30 +1151,88 @@ pub fn to_gray_rgba(data: &[u8], width: usize, height: usize, max_width: usize) 
 }
 
 fn score_at(gray: &GrayFrame, template: &Template, left: i32, top: i32) -> f64 {
-    let size = template.size as i32;
-    if left < 0 || top < 0 || left + size > gray.width as i32 || top + size > gray.height as i32 {
+    if left < 0
+        || top < 0
+        || left + template.width as i32 > gray.width as i32
+        || top + template.height as i32 > gray.height as i32
+    {
         return -1.0;
     }
-    let count = (template.coords.len() / 2) as f64;
+    ncc_over(
+        gray,
+        template,
+        left,
+        top,
+        &template.coords,
+        template.sum,
+        template.sum_sq,
+    )
+}
+
+/// Normalized cross-correlation over an arbitrary coordinate subset of a template.
+fn ncc_over(
+    gray: &GrayFrame,
+    template: &Template,
+    left: i32,
+    top: i32,
+    coords: &[i32],
+    template_sum: f64,
+    template_sum_sq: f64,
+) -> f64 {
+    let count = (coords.len() / 2) as f64;
+    if count < 2.0 {
+        return -1.0;
+    }
     let mut frame_sum = 0.0_f64;
     let mut frame_sum_sq = 0.0_f64;
     let mut dot = 0.0_f64;
     let mut index = 0;
-    while index + 1 < template.coords.len() {
-        let tx = template.coords[index];
-        let ty = template.coords[index + 1];
+    while index + 1 < coords.len() {
+        let tx = coords[index];
+        let ty = coords[index + 1];
         index += 2;
         let value = f64::from(gray.data[(top + ty) as usize * gray.width + (left + tx) as usize]);
         frame_sum += value;
         frame_sum_sq += value * value;
-        dot += value * f64::from(template.values[ty as usize * template.size + tx as usize]);
+        dot += value * f64::from(template.values[ty as usize * template.width + tx as usize]);
     }
     let frame_var = count * frame_sum_sq - frame_sum * frame_sum;
-    let template_var = count * template.sum_sq - template.sum * template.sum;
+    let template_var = count * template_sum_sq - template_sum * template_sum;
     if frame_var <= 1e-6 || template_var <= 1e-6 {
         return -1.0;
     }
-    (count * dot - frame_sum * template.sum) / (frame_var * template_var).sqrt()
+    (count * dot - frame_sum * template_sum) / (frame_var * template_var).sqrt()
+}
+
+/// Coarse subset correlation used to reject non-matching shapes in microseconds:
+/// ~16 evenly spread opaque pixels instead of the full glyph. The threshold is
+/// deliberately loose — a true match scores near its full NCC on any spread
+/// subset, while a wrong shape (or plain UI texture) rarely clears 0.35.
+const COARSE_REJECT: f64 = 0.35;
+
+fn passes_coarse(gray: &GrayFrame, template: &Template, left: i32, top: i32) -> bool {
+    if left < 0
+        || top < 0
+        || left + template.width as i32 > gray.width as i32
+        || top + template.height as i32 > gray.height as i32
+    {
+        return false;
+    }
+    // Degenerate subsets (flat template rows) cannot reject; let full NCC judge.
+    let sub_var =
+        template.sub_coords.len() as f64 / 2.0 * template.sub_sum_sq - template.sub_sum.powf(2.0);
+    if sub_var <= 1e-6 {
+        return true;
+    }
+    ncc_over(
+        gray,
+        template,
+        left,
+        top,
+        &template.sub_coords,
+        template.sub_sum,
+        template.sub_sum_sq,
+    ) >= COARSE_REJECT
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -707,39 +1316,77 @@ fn component_centers(
 
 struct Best {
     score: f64,
-    template: &'static Template,
+    template_index: usize,
     left: i32,
     top: i32,
 }
 
-fn search(gray: &GrayFrame, centers: &[Center], radius: i32) -> Option<(CursorDetection, f64)> {
+/// Score at/above which the priority phase (last-matched shape, then default
+/// arrow) stops early — the common persisting-shape case. A non-priority
+/// template needs [`NEAR_PERFECT`] to stop the scan: look-alike shapes reach
+/// ~0.9 on each other's glyphs (move vs horizontal resize), and erasing with
+/// the wrong exact mask would leave arrowheads behind.
+const EARLY_ACCEPT: f64 = 0.85;
+const NEAR_PERFECT: f64 = 0.98;
+
+/// Searches `order` (last-matched, then default arrow, then the rest of the
+/// bank). Priority-phase templates scan every offset with full NCC; the rest
+/// scan at step 2 behind the coarse subset reject, then refine. Returns the
+/// detection, its score and the winning template index.
+fn search(
+    gray: &GrayFrame,
+    centers: &[Center],
+    radius: i32,
+    templates: &[Template],
+    order: &[usize],
+    priority_count: usize,
+) -> Option<(CursorDetection, f64, usize)> {
     let mut best: Option<Best> = None;
-    for center in centers {
-        for template in templates() {
-            let base_left = (center.x - template.size as f64 / 2.0).round() as i32;
-            let base_top = (center.y - template.size as f64 / 2.0).round() as i32;
-            for oy in -radius..=radius {
-                for ox in -radius..=radius {
+    for (position, &template_index) in order.iter().enumerate() {
+        let template = &templates[template_index];
+        let priority = position < priority_count;
+        let step: i32 = if priority { 1 } else { 2 };
+        for center in centers {
+            let base_left = (center.x - template.width as f64 / 2.0).round() as i32;
+            let base_top = (center.y - template.height as f64 / 2.0).round() as i32;
+            let mut oy = -radius;
+            while oy <= radius {
+                let mut ox = -radius;
+                while ox <= radius {
                     let left = base_left + ox;
                     let top = base_top + oy;
-                    let score = score_at(gray, template, left, top);
-                    let better = best.as_ref().is_none_or(|current| score > current.score);
-                    if better {
-                        best = Some(Best {
-                            score,
-                            template,
-                            left,
-                            top,
-                        });
+                    if priority || passes_coarse(gray, template, left, top) {
+                        let score = score_at(gray, template, left, top);
+                        let better = best.as_ref().is_none_or(|current| score > current.score);
+                        if better {
+                            best = Some(Best {
+                                score,
+                                template_index,
+                                left,
+                                top,
+                            });
+                        }
                     }
+                    ox += step;
                 }
+                oy += step;
             }
+        }
+        // The priority phase is short (last shape + arrows): a strong hit there
+        // ends the search without scoring the whole bank. Elsewhere only a
+        // near-perfect hit stops early (see EARLY_ACCEPT).
+        let score = best
+            .as_ref()
+            .map_or(f64::NEG_INFINITY, |current| current.score);
+        if score >= NEAR_PERFECT || (position + 1 == priority_count && score >= EARLY_ACCEPT) {
+            break;
         }
     }
     let mut best = best?;
 
     // Refine the winning template at single-pixel resolution.
-    let winner = best.template;
+    let winner_index = best.template_index;
+    let winner = &templates[winner_index];
     let winner_left = best.left;
     let winner_top = best.top;
     for oy in -2_i32..=2 {
@@ -750,7 +1397,7 @@ fn search(gray: &GrayFrame, centers: &[Center], radius: i32) -> Option<(CursorDe
             if score > best.score {
                 best = Best {
                     score,
-                    template: winner,
+                    template_index: winner_index,
                     left,
                     top,
                 };
@@ -758,37 +1405,76 @@ fn search(gray: &GrayFrame, centers: &[Center], radius: i32) -> Option<(CursorDe
         }
     }
 
-    let (hotspot_x, hotspot_y) = hotspot(best.template.base);
-    let size = best.template.size as f64;
+    let template = &templates[best.template_index];
     let detection = CursorDetection {
-        x: (f64::from(best.left) + hotspot_x * size) / gray.width as f64,
-        y: (f64::from(best.top) + hotspot_y * size) / gray.height as f64,
-        shape: best.template.shape,
+        x: (f64::from(best.left) + template.hotspot_x * template.width as f64) / gray.width as f64,
+        y: (f64::from(best.top) + template.hotspot_y * template.height as f64) / gray.height as f64,
+        shape: template.shape,
         confidence: best.score.max(0.0),
-        scale: best.template.scale,
-        hotspot_x,
-        hotspot_y,
+        scale: template.scale,
+        hotspot_x: template.hotspot_x,
+        hotspot_y: template.hotspot_y,
+        template_name: template.name.clone(),
+        bank_index: template.bank_index.map(|index| index as u32),
+        width_px: template.width as f64,
+        height_px: template.height as f64,
     };
-    Some((detection, best.score))
+    Some((detection, best.score, best.template_index))
 }
 
 /// Cheap whole-frame pass used only when there is no motion to propose candidates.
-fn coarse_centers(gray: &GrayFrame) -> Vec<Center> {
+/// Scans the built-in silhouettes plus the bank's priority shapes (arrow, text,
+/// hands, crosshair, move, resize) with the coarse subset score; the full search
+/// then scores every template around the proposed centers.
+fn coarse_centers(gray: &GrayFrame, templates: &[Template]) -> Vec<Center> {
+    const PRIORITY_NAMES: &[&str] = &[
+        "left_ptr",
+        "default",
+        "arrow",
+        "bibata-arrow",
+        "xterm",
+        "text",
+        "hand2",
+        "pointer",
+        "grab",
+        "hand1",
+        "grabbing",
+        "crosshair",
+        "move",
+        "sb_h_double_arrow",
+        "sb_v_double_arrow",
+        "ew-resize",
+        "ns-resize",
+        "not-allowed",
+        "wait",
+        "progress",
+    ];
     let step = 4_i32;
     let mut centers = Vec::new();
-    for template in templates().iter().filter(|item| item.scale == 1.0) {
+    for template in templates.iter().filter(|item| {
+        item.scale == 1.0
+            && (item.bank_index.is_none() || PRIORITY_NAMES.contains(&item.name.as_str()))
+    }) {
         let mut best = 0.25_f64;
         let mut best_center: Option<Center> = None;
         let mut top = 0_i32;
-        while top + template.size as i32 <= gray.height as i32 {
+        while top + template.height as i32 <= gray.height as i32 {
             let mut left = 0_i32;
-            while left + template.size as i32 <= gray.width as i32 {
-                let score = score_at(gray, template, left, top);
+            while left + template.width as i32 <= gray.width as i32 {
+                let score = ncc_over(
+                    gray,
+                    template,
+                    left,
+                    top,
+                    &template.sub_coords,
+                    template.sub_sum,
+                    template.sub_sum_sq,
+                );
                 if score > best {
                     best = score;
                     best_center = Some(Center {
-                        x: f64::from(left) + template.size as f64 / 2.0,
-                        y: f64::from(top) + template.size as f64 / 2.0,
+                        x: f64::from(left) + template.width as f64 / 2.0,
+                        y: f64::from(top) + template.height as f64 / 2.0,
                     });
                 }
                 left += step;
@@ -799,7 +1485,21 @@ fn coarse_centers(gray: &GrayFrame) -> Vec<Center> {
             centers.push(center);
         }
     }
-    centers
+    // Templates that agree on the spot propose near-identical centers; keep one
+    // per neighbourhood so the full search stays cheap on the first frame.
+    let mut unique: Vec<Center> = Vec::new();
+    for center in centers {
+        let duplicate = unique
+            .iter()
+            .any(|kept| (kept.x - center.x).powi(2) + (kept.y - center.y).powi(2) <= 36.0);
+        if !duplicate {
+            unique.push(center);
+        }
+        if unique.len() >= 12 {
+            break;
+        }
+    }
+    unique
 }
 
 /// Finds the cursor in a frame.
@@ -828,10 +1528,19 @@ pub fn detect_cursor(
             )
         })
         .unwrap_or_default();
+    let builtin = templates();
     if centers.is_empty() {
-        centers = coarse_centers(&current);
+        centers = coarse_centers(&current, builtin);
     }
-    let (detection, _) = search(&current, &centers, options.search_radius)?;
+    let (order, priority_count) = template_order(builtin, None);
+    let (detection, _, _) = search(
+        &current,
+        &centers,
+        options.search_radius,
+        builtin,
+        &order,
+        priority_count,
+    )?;
     (detection.confidence >= options.min_confidence).then_some(detection)
 }
 
@@ -844,17 +1553,27 @@ const MAX_PERSIST_FRAMES: usize = 45;
 const REACQUIRE_CONFIDENCE: f64 = 0.55;
 
 /// Stateful detector used by the cursor-vision worker.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CursorDetector {
     previous: Option<GrayFrame>,
     last: Option<CursorDetection>,
     max_width: usize,
     min_confidence: f64,
     misses: usize,
+    bank: Option<Arc<TemplateBank>>,
+    templates: Arc<Vec<Template>>,
+    /// Index into `templates` of the last accepted match; tried first next frame.
+    last_template: Option<usize>,
+}
+
+impl Default for CursorDetector {
+    fn default() -> Self {
+        Self::new(CursorVisionOptions::default())
+    }
 }
 
 impl CursorDetector {
-    /// Creates a detector tuned by `options`.
+    /// Creates a detector tuned by `options` with only the built-in silhouettes.
     #[must_use]
     pub fn new(options: CursorVisionOptions) -> Self {
         Self {
@@ -863,7 +1582,59 @@ impl CursorDetector {
             max_width: options.max_width,
             min_confidence: options.min_confidence,
             misses: 0,
+            bank: None,
+            templates: Arc::new(templates_with_bank(None)),
+            last_template: None,
         }
+    }
+
+    /// Creates a detector that also matches every shape in `bank` (the active
+    /// Xcursor theme, loaded by the capture thread). Thin shapes (I-beam,
+    /// resize arrows) match against their exact theme glyphs here.
+    #[must_use]
+    pub fn with_template_bank(options: CursorVisionOptions, bank: Arc<TemplateBank>) -> Self {
+        let templates = Arc::new(templates_with_bank(Some(&bank)));
+        Self {
+            previous: None,
+            last: None,
+            max_width: options.max_width,
+            min_confidence: options.min_confidence,
+            misses: 0,
+            bank: Some(bank),
+            templates,
+            last_template: None,
+        }
+    }
+
+    /// The loaded template bank, if any.
+    #[must_use]
+    pub fn template_bank(&self) -> Option<&TemplateBank> {
+        self.bank.as_deref()
+    }
+
+    /// Replaces the template bank and forgets the last-matched template.
+    pub fn set_template_bank(&mut self, bank: Option<Arc<TemplateBank>>) {
+        self.templates = Arc::new(templates_with_bank(bank.as_deref()));
+        self.bank = bank;
+        self.last_template = None;
+    }
+
+    /// Exact erasure mask for `detection` at `width`×`height` full-resolution
+    /// pixels: the matched theme glyph's alpha when it came from the bank, the
+    /// built-in silhouette otherwise. `None` only for a non-square built-in
+    /// detection (cannot happen today) or a stale bank index.
+    #[must_use]
+    pub fn erasure_mask(
+        &self,
+        detection: &CursorDetection,
+        width: usize,
+        height: usize,
+    ) -> Option<Vec<u8>> {
+        if let (Some(bank), Some(index)) = (&self.bank, detection.bank_index) {
+            let mask = bank.mask(index as usize, width, height);
+            return (!mask.is_empty()).then_some(mask);
+        }
+        (width == height).then(|| build_cursor_mask(detection.shape, width))
     }
 
     /// Runs detection on one frame, reusing the previous frame for motion candidates.
@@ -896,7 +1667,7 @@ impl CursorDetector {
             ),
             _ => Vec::new(),
         };
-        let last_center = self.last.map(|last| Center {
+        let last_center = self.last.as_ref().map(|last| Center {
             x: last.x * current.width as f64,
             y: last.y * current.height as f64,
         });
@@ -915,17 +1686,26 @@ impl CursorDetector {
             centers.push(last);
         }
         if centers.is_empty() {
-            centers = coarse_centers(&current);
+            centers = coarse_centers(&current, &self.templates);
         }
-        let found = search(&current, &centers, DEFAULT_SEARCH_RADIUS);
+        let (order, priority_count) = template_order(&self.templates, self.last_template);
+        let found = search(
+            &current,
+            &centers,
+            DEFAULT_SEARCH_RADIUS,
+            &self.templates,
+            &order,
+            priority_count,
+        );
         let (work_width, work_height) = (current.width as f64, current.height as f64);
         self.previous = Some(current);
-        let Some((detection, _)) = found else {
+        let Some((detection, _, winner)) = found else {
             return self.coast(motion_near_last);
         };
         if detection.confidence >= self.min_confidence {
             self.misses = 0;
-            self.last = Some(detection);
+            self.last_template = Some(winner);
+            self.last = Some(detection.clone());
             return Some(detection);
         }
         // Faint re-match at (essentially) the tracked spot: the cursor is still there, the
@@ -937,7 +1717,8 @@ impl CursorDetector {
         });
         if near_last && detection.confidence >= REACQUIRE_CONFIDENCE {
             self.misses = 0;
-            self.last = Some(detection);
+            self.last_template = Some(winner);
+            self.last = Some(detection.clone());
             return Some(detection);
         }
         self.coast(motion_near_last)
@@ -946,7 +1727,7 @@ impl CursorDetector {
     /// Returns the tracked position while the cursor appears stationary, so the capture
     /// thread keeps erasing there through a detection dip instead of flickering.
     fn coast(&mut self, motion_near_last: bool) -> Option<CursorDetection> {
-        let last = self.last?;
+        let last = self.last.clone()?;
         if motion_near_last || self.misses >= MAX_PERSIST_FRAMES {
             self.misses += 1;
             return None;
@@ -960,6 +1741,7 @@ impl CursorDetector {
         self.previous = None;
         self.last = None;
         self.misses = 0;
+        self.last_template = None;
     }
 }
 
@@ -1306,6 +2088,276 @@ mod tests {
             detection.y * 1080.0
         );
         assert!(detection.confidence >= 0.8, "{}", detection.confidence);
+    }
+
+    /// Builds a minimal one-or-more-image Xcursor file (ARGB u32 pixels).
+    /// Each entry is (nominal, width, height, xhot, yhot, pixels).
+    #[allow(clippy::type_complexity)]
+    fn xcursor_bytes(images: &[(u32, u32, u32, u32, u32, Vec<u32>)]) -> Vec<u8> {
+        let mut positions = Vec::new();
+        let mut cursor = 16 + images.len() * 12;
+        for (_, _, _, _, _, pixels) in images {
+            positions.push(cursor);
+            cursor += 36 + pixels.len() * 4;
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"Xcur");
+        out.extend_from_slice(&16_u32.to_le_bytes());
+        out.extend_from_slice(&0x0001_0000_u32.to_le_bytes());
+        out.extend_from_slice(&(images.len() as u32).to_le_bytes());
+        for ((nominal, ..), position) in images.iter().zip(&positions) {
+            out.extend_from_slice(&0xfffd_0002_u32.to_le_bytes());
+            out.extend_from_slice(&nominal.to_le_bytes());
+            out.extend_from_slice(&(*position as u32).to_le_bytes());
+        }
+        for (nominal, width, height, xhot, yhot, pixels) in images {
+            out.extend_from_slice(&36_u32.to_le_bytes());
+            out.extend_from_slice(&0xfffd_0002_u32.to_le_bytes());
+            out.extend_from_slice(&nominal.to_le_bytes());
+            out.extend_from_slice(&1_u32.to_le_bytes());
+            out.extend_from_slice(&width.to_le_bytes());
+            out.extend_from_slice(&height.to_le_bytes());
+            out.extend_from_slice(&xhot.to_le_bytes());
+            out.extend_from_slice(&yhot.to_le_bytes());
+            out.extend_from_slice(&50_u32.to_le_bytes());
+            for pixel in pixels {
+                out.extend_from_slice(&pixel.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn argb_pixels_24(fill: u32) -> Vec<u32> {
+        vec![fill; 24 * 24]
+    }
+
+    #[test]
+    fn parses_xcursor_picks_closest_size_and_first_animation_frame() {
+        let small = (
+            16_u32,
+            16_u32,
+            16_u32,
+            8_u32,
+            8_u32,
+            argb_pixels_24(0xffff_ffff),
+        );
+        let frame_a = (
+            24_u32,
+            24_u32,
+            24_u32,
+            5_u32,
+            1_u32,
+            argb_pixels_24(0xff00_0000),
+        );
+        let frame_b = (
+            24_u32,
+            24_u32,
+            24_u32,
+            5_u32,
+            1_u32,
+            argb_pixels_24(0xffff_ffff),
+        );
+        let bytes = xcursor_bytes(&[small, frame_a, frame_b]);
+        let image = parse_xcursor("left_ptr", &bytes, 24).expect("parse");
+        assert_eq!((image.width, image.height), (24, 24));
+        assert_eq!((image.xhot, image.yhot), (5, 1));
+        // First 24 px frame is solid black opaque -> RGBA (0,0,0,255).
+        assert_eq!(&image.pixels_rgba[0..4], &[0, 0, 0, 255]);
+        assert_eq!(parse_xcursor("junk", b"not a cursor", 24), None);
+        assert_eq!(parse_xcursor("junk", &bytes[..20], 24), None);
+    }
+
+    fn image_from_art24(name: &str, art: &[&str; 24], xhot: u32, yhot: u32) -> XcursorImage {
+        let mut pixels_rgba = vec![0_u8; 24 * 24 * 4];
+        for (row, line) in art.iter().enumerate() {
+            for (col, pixel) in line.bytes().enumerate() {
+                let value = match pixel {
+                    b'#' => [255_u8, 255, 255, 255],
+                    b'X' => [0, 0, 0, 255],
+                    _ => continue,
+                };
+                let at = (row * 24 + col) * 4;
+                pixels_rgba[at..at + 4].copy_from_slice(&value);
+            }
+        }
+        XcursorImage {
+            name: name.to_owned(),
+            width: 24,
+            height: 24,
+            xhot,
+            yhot,
+            pixels_rgba,
+        }
+    }
+
+    /// Procedural horizontal double-arrow (Bibata-style white fill, black outline).
+    fn sb_h_double_arrow_image() -> XcursorImage {
+        let inside = |x: i32, y: i32| {
+            let dy = (y - 12).abs();
+            let left_head = (1..=10).contains(&x) && dy <= (x - 1) * 2;
+            let shaft = (10..=14).contains(&x) && dy <= 2;
+            let right_head = (14..=23).contains(&x) && dy <= (23 - x) * 2;
+            left_head || shaft || right_head
+        };
+        let mut pixels_rgba = vec![0_u8; 24 * 24 * 4];
+        for y in 0..24_i32 {
+            for x in 0..24_i32 {
+                if !inside(x, y) {
+                    continue;
+                }
+                let border = !inside(x - 1, y)
+                    || !inside(x + 1, y)
+                    || !inside(x, y - 1)
+                    || !inside(x, y + 1);
+                let value = if border {
+                    [0_u8, 0, 0, 255]
+                } else {
+                    [255, 255, 255, 255]
+                };
+                let at = ((y as usize) * 24 + x as usize) * 4;
+                pixels_rgba[at..at + 4].copy_from_slice(&value);
+            }
+        }
+        XcursorImage {
+            name: "sb_h_double_arrow".to_owned(),
+            width: 24,
+            height: 24,
+            xhot: 12,
+            yhot: 12,
+            pixels_rgba,
+        }
+    }
+
+    fn draw_image(frame: &mut Frame, image: &XcursorImage, left: usize, top: usize) {
+        for y in 0..image.height as usize {
+            for x in 0..image.width as usize {
+                let at = (y * image.width as usize + x) * 4;
+                if image.pixels_rgba[at + 3] == 0 {
+                    continue;
+                }
+                let dst = ((top + y) * frame.width + left + x) * 4;
+                frame.data[dst] = image.pixels_rgba[at];
+                frame.data[dst + 1] = image.pixels_rgba[at + 1];
+                frame.data[dst + 2] = image.pixels_rgba[at + 2];
+                frame.data[dst + 3] = 255;
+            }
+        }
+    }
+
+    #[test]
+    fn bank_deduplicates_symlinked_aliases_by_pixel_hash() {
+        let arrow = image_from_art24("left_ptr", &BIBATA_24, 5, 1);
+        let mut alias = arrow.clone();
+        alias.name = "default".to_owned();
+        let mut alias2 = arrow.clone();
+        alias2.name = "arrow".to_owned();
+        let text = image_from_art24("xterm", &BIBATA_TEXT_24, 12, 12);
+        let bank = TemplateBank::from_images(vec![arrow, alias, alias2, text]);
+        assert_eq!(bank.len(), 2);
+        assert_eq!(bank.names(), ["left_ptr", "xterm"]);
+        let image = bank.image(0).expect("arrow image");
+        assert_eq!((image.xhot, image.yhot), (5, 1));
+        assert_eq!(classify_cursor_name("left_ptr"), CursorShape::Arrow);
+        assert_eq!(classify_cursor_name("xterm"), CursorShape::Text);
+        assert_eq!(classify_cursor_name("hand2"), CursorShape::Pointer);
+        assert_eq!(
+            classify_cursor_name("sb_h_double_arrow"),
+            CursorShape::Other
+        );
+        assert_eq!(classify_cursor_name("ew-resize"), CursorShape::Other);
+    }
+
+    #[test]
+    fn bank_detector_finds_ibeam_and_resize_and_erases_with_exact_mask() {
+        let arrow = image_from_art24("left_ptr", &BIBATA_24, 5, 1);
+        let text = image_from_art24("xterm", &BIBATA_TEXT_24, 12, 12);
+        let resize = sb_h_double_arrow_image();
+        let bank = Arc::new(TemplateBank::from_images(vec![arrow, text, resize]));
+        assert_eq!(bank.len(), 3);
+
+        let mut detector = CursorDetector::with_template_bank(
+            CursorVisionOptions {
+                min_confidence: 0.8,
+                ..CursorVisionOptions::default()
+            },
+            Arc::clone(&bank),
+        );
+
+        // I-beam over a text field.
+        let mut frame = bibata_frame();
+        draw_image(&mut frame, bank.image(1).expect("text"), 400, 240);
+        let detection = detector
+            .detect_rgba(&frame.data, frame.width, frame.height)
+            .expect("I-beam detection via bank");
+        assert_eq!(detection.shape, CursorShape::Text);
+        assert_eq!(detection.template_name, "xterm");
+        assert_eq!(detection.bank_index, Some(1));
+        assert!(
+            (detection.x * 1920.0 - 412.0).abs() < 6.0,
+            "x {}",
+            detection.x * 1920.0
+        );
+        assert!(
+            (detection.y * 1080.0 - 252.0).abs() < 6.0,
+            "y {}",
+            detection.y * 1080.0
+        );
+
+        // Last-matched template is tried first on the next frame.
+        let last = detector.last_template.expect("last template recorded");
+        let (order, _) = template_order(&detector.templates, detector.last_template);
+        assert_eq!(order.first(), Some(&last));
+        assert_eq!(detector.templates[last].name, "xterm");
+
+        // Exact erasure mask covers precisely the glyph's opaque pixels.
+        let mask = detector
+            .erasure_mask(&detection, 24, 24)
+            .expect("exact mask");
+        let text_opaque = BIBATA_TEXT_24
+            .iter()
+            .flat_map(|line| line.bytes())
+            .filter(|pixel| *pixel != b'.')
+            .count();
+        let masked = mask.iter().filter(|value| **value > 0).count();
+        assert!(
+            (masked as i64 - text_opaque as i64).abs() <= 4,
+            "masked {masked} glyph {text_opaque}"
+        );
+
+        // Horizontal resize arrow.
+        let mut frame = bibata_frame();
+        draw_image(&mut frame, bank.image(2).expect("resize"), 400, 240);
+        let mut detector2 = CursorDetector::with_template_bank(
+            CursorVisionOptions {
+                min_confidence: 0.8,
+                ..CursorVisionOptions::default()
+            },
+            Arc::clone(&bank),
+        );
+        let detection = detector2
+            .detect_rgba(&frame.data, frame.width, frame.height)
+            .expect("resize detection via bank");
+        assert_eq!(detection.template_name, "sb_h_double_arrow");
+        assert_eq!(detection.shape, CursorShape::Other);
+        assert!(
+            detection.confidence >= 0.8,
+            "confidence {}",
+            detection.confidence
+        );
+
+        // No cursor burned in: the bank detector stays silent.
+        let empty = bibata_frame();
+        let mut detector3 = CursorDetector::with_template_bank(
+            CursorVisionOptions {
+                min_confidence: 0.8,
+                ..CursorVisionOptions::default()
+            },
+            Arc::clone(&bank),
+        );
+        assert_eq!(
+            detector3.detect_rgba(&empty.data, empty.width, empty.height),
+            None
+        );
     }
 
     #[test]

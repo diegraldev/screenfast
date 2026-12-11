@@ -17,8 +17,9 @@ pub use buffer::{
     normalize_client_point,
 };
 pub use cursor_vision::{
-    CursorDetection, CursorDetector, CursorVisionOptions, Frame, GrayFrame, build_cursor_mask,
-    detect_cursor, to_gray,
+    CURSOR_NAME_PRIORITY, CursorDetection, CursorDetector, CursorVisionOptions, Frame, GrayFrame,
+    TemplateBank, XcursorImage, build_cursor_mask, classify_cursor_name, detect_cursor,
+    parse_xcursor, to_gray,
 };
 pub use fuse::{
     AbsoluteSample, CompanionEvent, FusionOptions, FusionResult, FusionStats, VisionSample,

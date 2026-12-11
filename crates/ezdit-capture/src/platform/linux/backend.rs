@@ -12,7 +12,7 @@
 //! default is a fresh [`SystemClock`], which is only safe when the backend is constructed next to
 //! the session.
 
-use crate::platform::linux::cursor::CursorTelemetry;
+use crate::platform::linux::cursor::{CursorTelemetry, load_system_cursor_bank};
 use crate::platform::linux::pipewire_capture::{CaptureControl, CaptureOptions};
 use crate::platform::linux::portal::PortalSource;
 use crate::platform::linux::system_audio::SystemAudioCapture;
@@ -34,6 +34,9 @@ pub struct LinuxCaptureBackend {
     /// own styled cursor from telemetry, so keeping the native one doubles it — on niri,
     /// where embedded is the only accurate mode, this is the only way to avoid the double).
     erase_native_cursor: bool,
+    /// Deduplicated Xcursor template bank for the active theme, loaded lazily on
+    /// first prepare (all shapes, for native-cursor detection/erasure).
+    cursor_bank: Option<Arc<ezdit_telemetry::TemplateBank>>,
     screen: Option<CaptureControl>,
     /// Shared slot the prepared screen thread forwards frames through.
     ///
@@ -63,6 +66,7 @@ impl LinuxCaptureBackend {
             cursor: CursorTelemetry::new(),
             webcam_device: None,
             erase_native_cursor: true,
+            cursor_bank: None,
             screen: None,
             screen_sink: None,
             audio: None,
@@ -145,12 +149,16 @@ impl CaptureBackend for LinuxCaptureBackend {
         // Frames that arrive during the picker/countdown are discarded; `start` swaps in the
         // session sink once recording actually begins.
         let shared: Arc<Mutex<FrameSink>> = Arc::new(Mutex::new(Box::new(|_| {})));
+        if self.erase_native_cursor && self.cursor_bank.is_none() {
+            self.cursor_bank = load_system_cursor_bank();
+        }
         let options = CaptureOptions {
             source: portal_source(request.surface_id.as_deref()),
             frame_rate: request.frame_rate.clamp(1.0, 120.0),
             clock: Arc::clone(&self.clock),
             cursor: self.cursor.clone(),
             erase_native_cursor: self.erase_native_cursor,
+            cursor_bank: self.cursor_bank.clone(),
         };
         let control = CaptureControl::spawn(options, shared_sink(&shared))?;
         self.screen = Some(control);

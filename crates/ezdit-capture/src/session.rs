@@ -1665,6 +1665,43 @@ pub(crate) fn erase_native_cursor_masked(
     );
 }
 
+/// Erases with an explicit glyph mask (`glyph_w`×`glyph_h`, already at destination
+/// size, non-zero = erase) instead of a built-in silhouette — the exact theme
+/// alpha of the matched Xcursor shape. `sprite_w`/`sprite_h` are the glyph's
+/// full-resolution size for hotspot placement.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn erase_native_cursor_with_mask_temporal(
+    rgba: &mut [u8],
+    previous: Option<&[u8]>,
+    frame_width: u32,
+    frame_height: u32,
+    tip_x: f64,
+    tip_y: f64,
+    glyph: &[u8],
+    glyph_w: usize,
+    glyph_h: usize,
+    hotspot_x: f64,
+    hotspot_y: f64,
+    sprite_w: f64,
+    sprite_h: f64,
+) {
+    erase_with_glyph(
+        rgba,
+        previous,
+        frame_width,
+        frame_height,
+        tip_x,
+        tip_y,
+        glyph,
+        glyph_w,
+        glyph_h,
+        hotspot_x,
+        hotspot_y,
+        sprite_w,
+        sprite_h,
+    );
+}
+
 /// Like [`erase_native_cursor_masked`], but when `previous` (the last forwarded, already
 /// erased frame) matches the current frame around the cursor, the exact clean pixels from
 /// it are restored under the silhouette — a stroke or glyph edge under the cursor comes
@@ -1683,12 +1720,56 @@ pub(crate) fn erase_native_cursor_masked_temporal(
     hotspot_y: f64,
     sprite_px: f64,
 ) {
+    if !sprite_px.is_finite() {
+        return;
+    }
+    let size = sprite_px.clamp(8.0, 160.0).round() as usize;
+    let glyph = ezdit_telemetry::build_cursor_mask(shape, size);
+    erase_with_glyph(
+        rgba,
+        previous,
+        frame_width,
+        frame_height,
+        tip_x,
+        tip_y,
+        &glyph,
+        size,
+        size,
+        hotspot_x,
+        hotspot_y,
+        sprite_px,
+        sprite_px,
+    );
+}
+
+/// Shared masked-erase core: dilate `glyph` by 2 px, restore exact pixels from
+/// `previous` when the surround is static, otherwise diffusion-inpaint.
+#[allow(clippy::too_many_arguments)]
+fn erase_with_glyph(
+    rgba: &mut [u8],
+    previous: Option<&[u8]>,
+    frame_width: u32,
+    frame_height: u32,
+    tip_x: f64,
+    tip_y: f64,
+    glyph: &[u8],
+    glyph_w: usize,
+    glyph_h: usize,
+    hotspot_x: f64,
+    hotspot_y: f64,
+    sprite_w: f64,
+    sprite_h: f64,
+) {
     const DILATE: i64 = 2;
     if !tip_x.is_finite()
         || !tip_y.is_finite()
-        || !sprite_px.is_finite()
+        || !sprite_w.is_finite()
+        || !sprite_h.is_finite()
         || !hotspot_x.is_finite()
         || !hotspot_y.is_finite()
+        || glyph_w == 0
+        || glyph_h == 0
+        || glyph.len() < glyph_w * glyph_h
     {
         return;
     }
@@ -1697,14 +1778,16 @@ pub(crate) fn erase_native_cursor_masked_temporal(
     if fw == 0 || fh == 0 || rgba.len() < fw * fh * 4 {
         return;
     }
-    let sprite = sprite_px.clamp(8.0, 160.0);
-    let size = sprite.round() as usize;
-    let origin_x = tip_x - hotspot_x * sprite;
-    let origin_y = tip_y - hotspot_y * sprite;
+    let sprite_w = sprite_w.clamp(8.0, 160.0);
+    let sprite_h = sprite_h.clamp(8.0, 160.0);
+    let origin_x = tip_x - hotspot_x * sprite_w;
+    let origin_y = tip_y - hotspot_y * sprite_h;
     let bx0 = (origin_x.floor() as i64 - DILATE).clamp(0, fw as i64) as usize;
     let by0 = (origin_y.floor() as i64 - DILATE).clamp(0, fh as i64) as usize;
-    let bx1 = (origin_x.ceil() as i64 + size as i64 + DILATE).clamp(0, fw as i64) as usize;
-    let by1 = (origin_y.ceil() as i64 + size as i64 + DILATE).clamp(0, fh as i64) as usize;
+    let bx1 =
+        (origin_x.ceil() as i64 + sprite_w.round() as i64 + DILATE).clamp(0, fw as i64) as usize;
+    let by1 =
+        (origin_y.ceil() as i64 + sprite_h.round() as i64 + DILATE).clamp(0, fh as i64) as usize;
     if bx0 >= bx1 || by0 >= by1 {
         return;
     }
@@ -1713,13 +1796,12 @@ pub(crate) fn erase_native_cursor_masked_temporal(
 
     // Dilated silhouette over the bounding box. Dilation covers anti-aliased fringes and
     // the 1–2 px outline-thickness difference between cursor themes.
-    let glyph = ezdit_telemetry::build_cursor_mask(shape, size);
     let mut mask = vec![false; bw * bh];
     let ox = origin_x.round() as i64;
     let oy = origin_y.round() as i64;
-    for sy in 0..size as i64 {
-        for sx in 0..size as i64 {
-            if glyph[sy as usize * size + sx as usize] == 0 {
+    for sy in 0..glyph_h as i64 {
+        for sx in 0..glyph_w as i64 {
+            if glyph[sy as usize * glyph_w + sx as usize] == 0 {
                 continue;
             }
             for dy in -DILATE..=DILATE {
@@ -2984,6 +3066,124 @@ mod tests {
                     &[24, 18, 36, 255],
                     "Bibata pixel ({col}, {row}) survived the erase"
                 );
+            }
+        }
+    }
+
+    /// Bibata-style I-beam at 24 px (white fill, black outline), hotspot (12, 12).
+    const IBEAM_24: [&str; 24] = [
+        "........................",
+        "........XXX..XXX........",
+        ".......XXXXXXXXXX.......",
+        ".......X###XX###X.......",
+        ".......XX######XX.......",
+        ".......XXXX##XXXX.......",
+        ".........XX##XX.........",
+        "..........X##X..........",
+        "..........X##X..........",
+        "..........X##X..........",
+        "..........X##X..........",
+        "..........X##X..........",
+        "..........X##X..........",
+        "..........X##X..........",
+        "..........X##X..........",
+        "..........X##X..........",
+        "..........X##X..........",
+        "..........X##X..........",
+        ".........XX##XX.........",
+        ".......XXXX##XXXX.......",
+        ".......XX######XX.......",
+        ".......X###XX###X.......",
+        ".......XXXXXXXXXX.......",
+        "........XXX..XXX........",
+    ];
+
+    /// Horizontal double-arrow at 24 px, hotspot (12, 12).
+    const H_RESIZE_24: [&str; 24] = [
+        "........................",
+        "........................",
+        "........................",
+        "........................",
+        "........................",
+        "....XXXXX......XXXXX....",
+        "...X.....X....X.....X...",
+        ".XX.XXXX........XXXX.XX.",
+        ".X.XXXXXXXXXXXXXXXXXX.X.",
+        "X.XX?##?XXXXXXXX?##?XX.X",
+        ".XX?####????????####?XX.",
+        ".XX##################XX.",
+        ".XX##################XX.",
+        ".XX?####????????####?XX.",
+        "X.XX?##?XXXXXXXX?##?XX.X",
+        ".XX.XXXX........XXXX.XX.",
+        "...X.....X....X.....X...",
+        "....XXXXX......XXXXX....",
+        "........................",
+        "........................",
+        "........................",
+        "........................",
+        "........................",
+        "........................",
+    ];
+
+    fn mask_from_art24(art: &[&str; 24]) -> Vec<u8> {
+        let mut mask = vec![0_u8; 24 * 24];
+        for (row, line) in art.iter().enumerate() {
+            for (col, pixel) in line.bytes().enumerate() {
+                if pixel != b'.' {
+                    mask[row * 24 + col] = 255;
+                }
+            }
+        }
+        mask
+    }
+
+    fn draw_art24(rgba: &mut [u8], w: u32, art: &[&str; 24], left: usize, top: usize) {
+        for (row, line) in art.iter().enumerate() {
+            for (col, pixel) in line.bytes().enumerate() {
+                let value = match pixel {
+                    b'#' | b'?' => [250_u8, 250, 250, 255],
+                    b'X' => [0, 0, 0, 255],
+                    _ => continue,
+                };
+                let idx = ((top + row) * w as usize + left + col) * 4;
+                rgba[idx..idx + 4].copy_from_slice(&value);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_mask_erase_removes_ibeam_and_resize_without_touching_clean_frame() {
+        for art in [&IBEAM_24, &H_RESIZE_24] {
+            let (w, h) = (320_u32, 240_u32);
+            let mut rgba = vec![0_u8; (w * h * 4) as usize];
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel.copy_from_slice(&[24, 18, 36, 255]);
+            }
+            // No false erase: a clean frame is byte-identical after an erase pass.
+            let clean = rgba.clone();
+            let mask = mask_from_art24(art);
+            erase_native_cursor_with_mask_temporal(
+                &mut rgba, None, w, h, 112.0, 92.0, &mask, 24, 24, 0.5, 0.5, 24.0, 24.0,
+            );
+            assert_eq!(rgba, clean, "clean frame must not be altered");
+
+            draw_art24(&mut rgba, w, art, 100, 80);
+            erase_native_cursor_with_mask_temporal(
+                &mut rgba, None, w, h, 112.0, 92.0, &mask, 24, 24, 0.5, 0.5, 24.0, 24.0,
+            );
+            for (row, line) in art.iter().enumerate() {
+                for (col, pixel) in line.bytes().enumerate() {
+                    if pixel == b'.' {
+                        continue;
+                    }
+                    let idx = ((80 + row) * w as usize + 100 + col) * 4;
+                    assert_eq!(
+                        &rgba[idx..idx + 4],
+                        &[24, 18, 36, 255],
+                        "glyph pixel ({col}, {row}) survived exact-mask erase"
+                    );
+                }
             }
         }
     }
