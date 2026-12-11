@@ -87,6 +87,7 @@ pub fn run(
 ) {
     let mut session: Option<RecordingSession> = None;
     let mut cursor_handle: CursorHandle = None;
+    #[cfg(target_os = "linux")]
     let mut current_media_dir: Option<PathBuf> = None;
     let mut hud_mask_enabled = false;
     let mut last_key = String::new();
@@ -167,7 +168,10 @@ pub fn run(
                 last_key.clear();
                 let next_hud_mask = options.floating_panel == Some(true)
                     && options.hud_capture_excluded == Some(false);
-                current_media_dir = Some(media_dir.clone());
+                #[cfg(target_os = "linux")]
+                {
+                    current_media_dir = Some(media_dir.clone());
+                }
                 match start_session(
                     *options,
                     media_dir,
@@ -203,7 +207,9 @@ pub fn run(
             Ok(RecorderCommand::Stop) => {
                 if let Some(mut active) = session.take() {
                     match active.stop() {
-                        Ok(Some(mut result)) => {
+                        Ok(Some(result)) => {
+                            #[cfg(target_os = "linux")]
+                            let mut result = result;
                             // The session already wrote its telemetry sidecars from the raw
                             // track. Re-anchor onto absolute cursor measurements (PipeWire
                             // SPA_META_Cursor, or cursor vision where the compositor sends no
@@ -244,7 +250,10 @@ pub fn run(
                     last_key.clear();
                     hud_mask_enabled = false;
                     cursor_handle = None;
-                    current_media_dir = None;
+                    #[cfg(target_os = "linux")]
+                    {
+                        current_media_dir = None;
+                    }
                 }
             }
             Ok(RecorderCommand::Cancel) => {
@@ -253,7 +262,10 @@ pub fn run(
                     last_key.clear();
                     hud_mask_enabled = false;
                     cursor_handle = None;
-                    current_media_dir = None;
+                    #[cfg(target_os = "linux")]
+                    {
+                        current_media_dir = None;
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
