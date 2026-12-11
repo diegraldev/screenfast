@@ -1,0 +1,12 @@
+#!/usr/bin/env sh
+# Fast local gate before anything leaves the machine: formatting, clippy, the pure-crate
+# tests and `cargo deny check`. The full workspace suite stays in CI.
+# Install with `cargo xtask install-hooks`. Skip once with EZDIT_SKIP_PRE_PUSH=1.
+set -eu
+
+if [ "${EZDIT_SKIP_PRE_PUSH:-}" = "1" ]; then
+	echo "ezdit: skipping pre-push checks (EZDIT_SKIP_PRE_PUSH=1)"
+	exit 0
+fi
+
+exec cargo xtask verify --quick

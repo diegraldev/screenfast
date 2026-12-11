@@ -725,6 +725,9 @@ pub fn export_project(
     let capabilities = probe_capabilities(&capability_options(&base_plan, &options.settings));
     timings.probe_ms = millis(probe_started);
     tracing::info!(probe_ms = timings.probe_ms, "export encoder probe finished");
+    // A cancel that landed during the probe must not pay for an audio mixdown
+    // or a full GPU pipeline initialisation.
+    check_cancel(options)?;
     let Some(selection) = capabilities.chosen.clone() else {
         return Err(capabilities::unsupported_error(&capabilities));
     };
@@ -809,6 +812,12 @@ pub fn export_project(
     };
 
     // 2. GPU pipeline (cached across exports) and the encoder attempt loop.
+    if let Err(error) = check_cancel(options) {
+        if let Some(path) = audio_path.as_ref() {
+            sink::remove_quiet(path);
+        }
+        return Err(error);
+    }
     if let Some(on_phase) = callbacks.on_phase {
         on_phase(ExportPhase::Video);
     }

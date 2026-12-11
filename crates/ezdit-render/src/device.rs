@@ -25,8 +25,15 @@ pub struct GpuContext {
 
 impl GpuContext {
     /// Creates a headless context with the default high-performance adapter.
+    ///
+    /// Falls back to [`Self::new_software`] when no hardware adapter is available, so the
+    /// documented software driver (lavapipe/SwiftShader) is used on headless machines instead of
+    /// failing outright.
     pub fn new() -> Result<Self, RenderError> {
-        Self::with_options(wgpu::PowerPreference::HighPerformance, false)
+        match Self::with_options(wgpu::PowerPreference::HighPerformance, false) {
+            Ok(context) => Ok(context),
+            Err(_) => Self::new_software(),
+        }
     }
 
     /// Creates a headless context that prefers a software adapter, for deterministic tests.

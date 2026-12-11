@@ -131,29 +131,60 @@ jobs:
             ffmpeg-lgpl-macos-${{ runner.os }}-${{ env.FFMPEG_CHANNEL }}-
             ffmpeg-lgpl-macos-${{ runner.os }}-
 
-      - name: Download LGPL FFmpeg (Linux)
+      - name: Cache LGPL FFmpeg (Linux)
         if: runner.os == 'Linux'
+        id: ffmpeg-cache-linux
+        uses: actions/cache@v4
+        with:
+          path: .ffmpeg
+          key: ffmpeg-lgpl-${{ matrix.name }}-${{ env.FFMPEG_CHANNEL }}
+
+      - name: Cache LGPL FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        id: ffmpeg-cache-windows
+        uses: actions/cache@v4
+        with:
+          path: .ffmpeg
+          key: ffmpeg-lgpl-${{ matrix.name }}-${{ env.FFMPEG_CHANNEL }}
+
+      - name: Download LGPL FFmpeg (Linux)
+        if: runner.os == 'Linux' && steps.ffmpeg-cache-linux.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir -p .ffmpeg
           url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-${FFMPEG_CHANNEL}-latest-linux64-lgpl-shared-8.1.tar.xz"
           curl --fail --location --silent --show-error "$url" | tar -xJ -C .ffmpeg
-          root="$(find .ffmpeg -maxdepth 1 -type d -name 'ffmpeg-*' | head -n1)"
-          {
-            echo "FFMPEG_DIR=$PWD/$root"
-            echo "FFMPEG_LIB_DIR=$PWD/$root/lib"
-            echo "LD_LIBRARY_PATH=$PWD/$root/lib"
-          } >> "$GITHUB_ENV"
 
       - name: Download LGPL FFmpeg (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.ffmpeg-cache-windows.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-$env:FFMPEG_CHANNEL-latest-win64-lgpl-shared-8.1.zip"
           $zip = Join-Path $env:RUNNER_TEMP "ffmpeg-lgpl.zip"
           Invoke-WebRequest -Uri $url -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath .ffmpeg
+
+      # Export paths on every run: GITHUB_ENV is per-job, so a cache hit still
+      # needs FFMPEG_DIR/LD_LIBRARY_PATH (or PATH on Windows) set.
+      - name: Point at LGPL FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(find .ffmpeg -maxdepth 1 -type d -name 'ffmpeg-*' | head -n1)"
+          test -n "$root"
+          {
+            echo "FFMPEG_DIR=$PWD/$root"
+            echo "FFMPEG_LIB_DIR=$PWD/$root/lib"
+            echo "LD_LIBRARY_PATH=$PWD/$root/lib"
+          } >> "$GITHUB_ENV"
+
+      - name: Point at LGPL FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
           $root = Get-ChildItem .ffmpeg -Directory | Select-Object -First 1
+          if (-not $root) { throw "LGPL FFmpeg directory missing under .ffmpeg" }
           "FFMPEG_DIR=$($root.FullName)" >> $env:GITHUB_ENV
           "FFMPEG_LIB_DIR=$($root.FullName)\bin" >> $env:GITHUB_ENV
           "$($root.FullName)\bin" >> $env:GITHUB_PATH
@@ -286,7 +317,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.2
           export PATH="$PATH:$(go env GOPATH)/bin"
           nfpm package --config packaging/rpm/nfpm.yaml \
             --packager rpm --target dist
@@ -304,6 +335,16 @@ jobs:
             ditto -c -k --keepParent "$app" "dist/$(basename "$app" .app)_${VERSION}_aarch64.zip"
             rm -rf "$app"
           done
+
+      - name: Smoke check packaged artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! find dist -maxdepth 1 -type f -size +0c -print -quit | grep -q .; then
+            echo "::error::Packaging produced no non-empty artifacts in dist/"
+            ls -la dist || true
+            exit 1
+          fi
 
       - name: Checksums
         shell: bash

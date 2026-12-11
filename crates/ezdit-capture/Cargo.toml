@@ -15,6 +15,12 @@ workspace = true
 [dependencies]
 ezdit-core.workspace = true
 ezdit-input.workspace = true
+# `session.rs` builds styled cursor masks with `ezdit_telemetry::build_cursor_mask` on every
+# platform, so this cannot be target-gated to Linux (doing so broke macOS and Windows). On Linux
+# the same crate also backs the cursor-vision fallback for compositors that advertise
+# SPA_META_Cursor but never send it (niri): the detector runs on the capture thread's frames.
+# Pure logic, core-only deps.
+ezdit-telemetry.workspace = true
 cpal.workspace = true
 nokhwa = { workspace = true, default-features = false, features = ["input-native"] }
 serde.workspace = true
@@ -85,9 +91,6 @@ windows = { workspace = true, features = [
 # system PipeWire headers. Licences: ashpd/pipewire/tokio MIT, libc MIT OR Apache-2.0.
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { workspace = true, features = ["screencast"] }
-# Cursor-vision fallback for compositors that advertise SPA_META_Cursor but never send it
-# (niri): the detector runs on the capture thread's frames. Pure logic, core-only deps.
-ezdit-telemetry.workspace = true
 libc = "0.2.191"
 pipewire.workspace = true
 tokio = { version = "1.49.0", features = ["rt-multi-thread", "time"] }

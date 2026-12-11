@@ -11,7 +11,7 @@ cargo run -p ezdit          # build and launch
 
 Platform prerequisites (FFmpeg development libraries, PipeWire/Wayland, ALSA, Vulkan, Xcode or the
 MSVC toolchain) are listed in the [README](../README.md#build-from-source) and in
-[`.github/workflows/rust.yml`](../.github/workflows/rust.yml).
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
 
 Useful tools:
 

@@ -108,7 +108,7 @@ Platform prerequisites:
 - **Windows 10/11**: the MSVC toolchain and FFmpeg via `vcpkg install ffmpeg:x64-windows` (set
   `FFMPEG_DIR` to `…\vcpkg\installed\x64-windows`).
 - **Linux**: the development packages listed in
-  [`.github/workflows/rust.yml`](.github/workflows/rust.yml) (PipeWire, Wayland, ALSA, FFmpeg,
+  [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (PipeWire, Wayland, ALSA, FFmpeg,
   Vulkan). Wayland capture goes through the xdg-desktop-portal ScreenCast dialog.
 
 ## Development

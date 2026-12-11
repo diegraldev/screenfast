@@ -223,6 +223,10 @@ pub struct App {
     bundle_path: Arc<Mutex<PathBuf>>,
     export_generation: u64,
     export_cancel: CancelToken,
+    /// Export probe/worker threads, joined on teardown. A detached export worker
+    /// would still be inside wgpu/FFmpeg initialisation while libc runs static
+    /// destructors at process exit, corrupting the heap (SIGSEGV/SIGABRT).
+    export_workers: Vec<std::thread::JoinHandle<()>>,
     captions_generation: u64,
     captions_cancel: Arc<AtomicBool>,
     youtube_generation: u64,
@@ -373,6 +377,7 @@ impl App {
             bundle_path,
             export_generation: 0,
             export_cancel: CancelToken::new(),
+            export_workers: Vec::new(),
             captions_generation: 0,
             captions_cancel: Arc::new(AtomicBool::new(false)),
             youtube_generation: 0,
@@ -609,7 +614,8 @@ impl App {
             quality: Some(export_quality(self.export_state.quality)),
             ..Default::default()
         };
-        work::spawn_export_probe(self.events_tx.clone(), generation, options);
+        let worker = work::spawn_export_probe(self.events_tx.clone(), generation, options);
+        self.track_export_worker(worker);
     }
 
     /// Opens the shortcut cheatsheet.
@@ -1207,6 +1213,15 @@ impl App {
         }
     }
 
+    /// Keeps an export probe/worker handle so teardown can join it, dropping the
+    /// handles of workers that already finished so the list stays tiny.
+    fn track_export_worker(&mut self, worker: Option<std::thread::JoinHandle<()>>) {
+        self.export_workers.retain(|worker| !worker.is_finished());
+        if let Some(worker) = worker {
+            self.export_workers.push(worker);
+        }
+    }
+
     /// Starts the export worker from the dialog's current settings.
     fn start_export(&mut self) {
         self.export_generation = self.export_generation.wrapping_add(1);
@@ -1237,7 +1252,7 @@ impl App {
             export_captions: Some(self.export_state.wants_subtitles()),
             ..Default::default()
         };
-        work::spawn_export(
+        let worker = work::spawn_export(
             self.events_tx.clone(),
             generation,
             Arc::clone(&self.media_engine),
@@ -1245,6 +1260,7 @@ impl App {
             settings,
             self.export_cancel.clone(),
         );
+        self.track_export_worker(worker);
     }
 
     /// Inserts the reviewed voiceover take as one undo entry.
@@ -1911,6 +1927,24 @@ impl App {
 impl Default for App {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for App {
+    /// Cancels a running export and joins its probe/worker threads.
+    ///
+    /// The export worker initialises wgpu (libvulkan/GLX) and FFmpeg; a detached
+    /// worker outliving the shell keeps touching those process-global libraries
+    /// while libc runs static destructors at process exit, which aborts the
+    /// process with SIGSEGV or `double free or corruption` (SIGABRT) even though
+    /// the test itself already passed.
+    fn drop(&mut self) {
+        self.export_cancel.cancel();
+        for worker in self.export_workers.drain(..) {
+            if worker.join().is_err() {
+                tracing::debug!("an export worker panicked during shutdown");
+            }
+        }
     }
 }
 
@@ -3838,6 +3872,21 @@ mod tests {
             dialogs::export::Phase::Setup,
             "cancel returns to setup"
         );
+    }
+
+    #[test]
+    fn dropping_the_shell_joins_an_in_flight_export() {
+        let mut rt = runtime(1280.0, 800.0);
+        rt.update(|state, _| state.open_export());
+        rt.frame(0.05);
+        tap(&mut rt, "export/start");
+        rt.frame(0.06);
+        // The export worker is still probing/initialising wgpu at this point.
+        // Dropping the shell must cancel and join it: a detached worker would
+        // touch libvulkan/FFmpeg while libc runs static destructors at process
+        // exit, aborting the test process with SIGABRT/SIGSEGV after this body
+        // already succeeded.
+        drop(rt);
     }
 
     #[test]

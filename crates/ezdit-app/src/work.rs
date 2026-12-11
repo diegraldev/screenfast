@@ -181,12 +181,21 @@ pub enum WorkerEvent {
     },
 }
 
-fn spawn_thread(name: &'static str, body: impl FnOnce() + Send + 'static) {
-    if let Err(error) = std::thread::Builder::new()
+/// Starts a named worker. Callers that touch process-global engine state (GPU,
+/// FFmpeg, child processes) keep the handle so teardown can join it.
+fn spawn_thread(
+    name: &'static str,
+    body: impl FnOnce() + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    match std::thread::Builder::new()
         .name(name.to_owned())
         .spawn(body)
     {
-        tracing::error!(%error, "could not start worker thread {name}");
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            tracing::error!(%error, "could not start worker thread {name}");
+            None
+        }
     }
 }
 
@@ -853,7 +862,7 @@ pub fn spawn_export_probe(
     events: Sender<WorkerEvent>,
     generation: u64,
     options: CapabilityOptions,
-) {
+) -> Option<std::thread::JoinHandle<()>> {
     spawn_thread("ezdit-export-probe", move || {
         // The dialog needs every codec tile lit up, so it opts into the full scan;
         // the export path itself probes lazily and stops at the first verified encoder.
@@ -887,7 +896,7 @@ pub fn spawn_export_probe(
             generation,
             capabilities,
         });
-    });
+    })
 }
 
 /// Runs one export on a worker, reporting live progress.
@@ -899,7 +908,7 @@ pub fn spawn_export(
     project: Project,
     settings: ExportSettings,
     cancel: CancelToken,
-) {
+) -> Option<std::thread::JoinHandle<()>> {
     spawn_thread("ezdit-export", move || {
         let mut settings = settings;
         // The GIF preset renames the output to `.gif`; honour that here so a GIF
@@ -985,7 +994,7 @@ pub fn spawn_export(
                 });
             }
         }
-    });
+    })
 }
 
 fn codec_from_name(name: &str) -> Codec {

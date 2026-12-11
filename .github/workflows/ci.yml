@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -18,10 +19,36 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  # Stage 1: cheap, fail-fast gates. Nothing expensive starts until both pass.
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  deny:
+    name: deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check
+
+  # Stage 2: the required status check for branch protection on main.
   ci-ok:
     name: ci-ok
+    needs: [fmt, deny]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -34,19 +61,34 @@ jobs:
             libxkbcommon-dev libwayland-dev libx11-dev libxtst-dev \
             libavcodec-dev libavdevice-dev libavfilter-dev libavformat-dev \
             libavutil-dev libswresample-dev libswscale-dev \
-            libvulkan1 mesa-vulkan-drivers
+            libvulkan1 mesa-vulkan-drivers mold pkg-config
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+
+      # The Mesa lavapipe ICD filename differs across Ubuntu releases
+      # (lvp_icd.x86_64.json before 26.04, lvp_icd.json after), so discover it.
+      - name: Locate Mesa lavapipe ICD
+        shell: bash
+        run: |
+          set -euo pipefail
+          icd="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          if [ -z "$icd" ]; then
+            echo "::error::Mesa lavapipe Vulkan ICD not found under /usr/share/vulkan/icd.d"
+            exit 1
+          fi
+          echo "Using Vulkan ICD: $icd"
+          {
+            echo "VK_ICD_FILENAMES=$icd"
+            echo "VK_DRIVER_FILES=$icd"
+          } >> "$GITHUB_ENV"
 
       - uses: mozilla-actions/sccache-action@v0.0.9
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
-          components: rustfmt, clippy
+          components: clippy
 
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest,cargo-deny
-
-      - name: Format
-        run: cargo fmt --all --check
+          tool: cargo-nextest
 
       - name: Clippy
         env:
@@ -58,11 +100,80 @@ jobs:
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
-          # Mesa lavapipe: software Vulkan for headless wgpu and Rune tests.
-          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           WGPU_BACKEND: vulkan
           RUST_LOG: warn
         run: cargo nextest run --workspace --no-fail-fast --status-level fail
 
-      - name: Licences
-        run: cargo deny check
+  # Stage 2: keep macOS and Windows compiling, without duplicating Linux work.
+  cross-check:
+    name: check (${{ matrix.os }})
+    needs: [fmt, deny]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: clippy
+
+      - name: Install system dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg pkg-config
+
+      # Prebuilt BtbN LGPL FFmpeg (~seconds) instead of vcpkg building it from
+      # source (~14 min). Cached so warm runs skip the download entirely.
+      - name: Cache LGPL FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: .ffmpeg
+          key: ffmpeg-lgpl-windows-n8.1
+
+      - name: Install system dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $root = Get-ChildItem .ffmpeg -Directory -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $root) {
+            $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip"
+            $zip = Join-Path $env:RUNNER_TEMP "ffmpeg-lgpl.zip"
+            Invoke-WebRequest -Uri $url -OutFile $zip
+            New-Item -ItemType Directory -Force -Path .ffmpeg | Out-Null
+            Expand-Archive -Path $zip -DestinationPath .ffmpeg
+            $root = Get-ChildItem .ffmpeg -Directory | Select-Object -First 1
+          }
+          "FFMPEG_DIR=$($root.FullName)" >> $env:GITHUB_ENV
+          # FFmpeg is linked dynamically here, so the media tests need its DLLs on PATH.
+          "$($root.FullName)\bin" >> $env:GITHUB_PATH
+
+      - name: Windows fast linker (lld-link, when available)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Get-Command lld-link -ErrorAction SilentlyContinue) {
+            "RUSTFLAGS=-C linker=lld-link" >> $env:GITHUB_ENV
+          } else {
+            Write-Host "lld-link not found; using the default MSVC linker."
+          }
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        env:
+          RUST_LOG: warn
+        run: cargo nextest run --workspace --no-fail-fast --status-level fail
