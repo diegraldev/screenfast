@@ -1615,6 +1615,7 @@ fn resolve_audio_source_timestamp(chunk: &CapturedAudio, receipt: f64) -> f64 {
 /// which left a blurry smudge square travelling with the cursor and smeared whatever UI
 /// happened to be under it (worst at clicks and inside zoomed areas, where the smudge is
 /// magnified). The silhouette covers roughly a third of that square.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn erase_native_cursor_rgba(
     rgba: &mut [u8],
     frame_width: u32,
@@ -1639,6 +1640,7 @@ pub(crate) fn erase_native_cursor_rgba(
 /// only the dilated silhouette from its immediate clean neighbours (layer-by-layer
 /// diffusion, so horizontal/vertical strokes crossing the glyph fade over the glyph width
 /// only instead of being smeared across a square).
+#[cfg(any(target_os = "linux", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn erase_native_cursor_masked(
     rgba: &mut [u8],
@@ -1669,6 +1671,7 @@ pub(crate) fn erase_native_cursor_masked(
 /// size, non-zero = erase) instead of a built-in silhouette — the exact theme
 /// alpha of the matched Xcursor shape. `sprite_w`/`sprite_h` are the glyph's
 /// full-resolution size for hotspot placement.
+#[cfg(any(target_os = "linux", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn erase_native_cursor_with_mask_temporal(
     rgba: &mut [u8],
@@ -1707,6 +1710,7 @@ pub(crate) fn erase_native_cursor_with_mask_temporal(
 /// it are restored under the silhouette — a stroke or glyph edge under the cursor comes
 /// back sharp instead of diffused. Any real scene change around the cursor (scroll, video)
 /// fails the ring check and falls back to diffusion, so stale pixels never ghost through.
+#[cfg(any(target_os = "linux", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn erase_native_cursor_masked_temporal(
     rgba: &mut [u8],
@@ -1744,6 +1748,7 @@ pub(crate) fn erase_native_cursor_masked_temporal(
 
 /// Shared masked-erase core: dilate `glyph` by 2 px, restore exact pixels from
 /// `previous` when the surround is static, otherwise diffusion-inpaint.
+#[cfg(any(target_os = "linux", test))]
 #[allow(clippy::too_many_arguments)]
 fn erase_with_glyph(
     rgba: &mut [u8],

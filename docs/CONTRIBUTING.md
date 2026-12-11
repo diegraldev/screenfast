@@ -1,6 +1,7 @@
 # Contributing
 
-ezdit is a local-first desktop video editor. Keep changes small, scoped and verified.
+ezdit is a local-first desktop video editor. Solo trunk-based development on `main`: small commits,
+each one verified. Conventions and the definition of done live in [AGENTS.md](../AGENTS.md).
 
 ## Setup
 
@@ -20,37 +21,13 @@ rustup component add clippy rustfmt
 cargo install cargo-nextest cargo-deny   # or use the CI actions
 ```
 
-## Branches and PRs
+## Verify before pushing
 
-- Branch from `main`: `rs-<task>-<slug>` (for example `rs-t3.2-timeline-snapping`).
-- One task = one branch = one PR. Read your task card and [AGENTS.md](../AGENTS.md) first.
-- Before pushing:
-
-  ```bash
-  cargo fmt --all
-  cargo clippy --workspace --all-targets -- -D warnings
-  cargo nextest run --workspace
-  cargo deny check
-  ```
-
-- Rebase on `origin/main` before opening the PR. For `Cargo.lock` conflicts take `origin/main` and
-  re-run `cargo check`.
-- PR body: what / why / how verified / new dependencies with licences. Public API changes in
-  `ezdit-core` or `ezdit-model` need an RFC paragraph.
-- CI must be green (`ci-ok`). Reviews are advisory because agents share one account. Do **not**
-  merge your own PR; the reviewer agent squash-merges.
-
-## Code rules
-
-- Rust 2024. Pure crates use `#![forbid(unsafe_code)]`; `unsafe` only in FFI modules with a
-  `// SAFETY:` comment.
-- No `unwrap`/`expect`/`panic!` outside tests. Errors are `thiserror` enums with one actionable
-  sentence in `Display`; log with `tracing` and surface to the UI.
-- Pure logic lives in the pure crates and has tests. Ported behaviour keeps its golden fixture in
-  `fixtures/golden/`.
-- Performance-sensitive code respects the budgets in AGENTS.md; a counting-allocator test guards the
-  render loop and the audio callback.
-- UI work is a pure `view` of state. Read `crates/ezdit-app/RUNE_API.md`; do not crawl Rune's source.
+```bash
+cargo xtask verify           # fmt, clippy, nextest, cargo deny — the full definition of done
+cargo xtask verify --quick   # fast pure-crate gate (<15 s)
+cargo xtask install-hooks    # wire .githooks/pre-push to run verify --quick
+```
 
 ## UI checks without a display
 
@@ -60,10 +37,11 @@ cargo run -p ezdit -- --script /tmp/events.json --frames 60 --every 6 --strip /t
 cargo run -p ezdit -- --snap /tmp/ezdit.png --at 0.4 --size 1280x800
 ```
 
-Prefer the element tree and scripted input over screenshots. One or two PNGs per task is the budget.
+Prefer the element tree and scripted input over screenshots. One or two PNGs per change is the
+budget.
 
-## Adding a dependency
+## Dependencies and licences
 
-Add it to `[workspace.dependencies]` only through the orchestrator, or to your crate's
-`Cargo.toml` with `workspace = true` when the entry already exists. Note the licence and why it is
-needed in the PR. GPL/AGPL is never acceptable; `cargo deny check` enforces the allow-list.
+Dependencies are declared once in `[workspace.dependencies]` and consumed with `workspace = true`.
+GPL/AGPL is never acceptable; `cargo deny check` (part of `cargo xtask verify`) enforces the
+allow-list. See [AGENTS.md](../AGENTS.md) for the full dependency and licence policy.

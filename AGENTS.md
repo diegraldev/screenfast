@@ -1,8 +1,7 @@
 # AGENTS.md
 
 **ezdit** is a local-first desktop video editor for software demos (Rust workspace under `crates/`,
-UI built with [Rune](https://github.com/anomalyco/rune)). Do not port browser workarounds from
-[docs/history/RUST_MIGRATION.md](docs/history/RUST_MIGRATION.md).
+UI built with [Rune](https://github.com/anomalyco/rune)).
 
 ## Commands
 

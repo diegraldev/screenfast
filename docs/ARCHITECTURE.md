@@ -51,7 +51,6 @@ packaging/                cargo-packager config, Flatpak manifest, platform meta
 xtask/                    repository automation
 landing/                  static download page
 docs/                     this file and the rest
-docs/history/             the completed TS → Rust migration record
 ```
 
 | Crate             | Owns                                                                               | Purity              |
@@ -536,11 +535,9 @@ This section records decisions that used to live in separate documents.
 
 - **Desktop companion removed.** The browser needed a separate tray app to see the pointer outside
   the tab. The native app installs global hooks in-process (`ezdit-input`), so there is no loopback
-  server, pairing token, origin check or companion installer. `docs/history/RUST_MIGRATION.md`
-  records the port.
+  server, pairing token, origin check or companion installer.
 - **Cursor overlay** was documented separately as an integration contract between the renderer, the
   sampler and the inspector; its rules now live in "Cursor overlay contract" above.
 - **Landing page** used to be the editor host at `/editor/`; that routing, the service worker kill
   switch and the COOP/COEP rules are gone with the browser build. The page now serves downloads.
-- The complete TS PWA architecture is preserved in
-  [history/RUST_MIGRATION.md](history/RUST_MIGRATION.md) and in git history.
+- The complete TS PWA architecture is preserved in git history.

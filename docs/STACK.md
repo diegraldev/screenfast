@@ -2,8 +2,6 @@
 
 Chosen for the native rewrite (2026) and pinned in `Cargo.toml` / `Cargo.lock`. Every pick optimizes
 for one of: 1080p60 editing, hardware media, $0 licensing, or a small team shipping in parallel.
-The pre-rewrite comparison is preserved in
-[history/RUST_MIGRATION.md](history/RUST_MIGRATION.md).
 
 ## Core
 

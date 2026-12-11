@@ -1,8 +1,7 @@
 # Roadmap
 
 The browser → native migration is complete: the TypeScript PWA is deleted, the Rust workspace is the
-product, and the app ships as installers from GitHub Releases. The migration plan, task cards and
-decision record remain in [history/RUST_MIGRATION.md](history/RUST_MIGRATION.md).
+product, and the app ships as installers from GitHub Releases.
 
 This page tracks what comes next.
 
@@ -64,10 +63,3 @@ This page tracks what comes next.
 - A browser build: the product depends on native capture, hardware encode and a GPU-native UI.
 - Full NLE scope (3D, multicam, grading scopes, bezier mask editing).
 - GPL/AGPL dependencies or models in the shipped binary.
-
-## How work ships
-
-One task = one branch `rs-<task>-<slug>` = one PR. Every PR passes the definition of done in
-[AGENTS.md](../AGENTS.md). The reviewer agent merges; authors do not merge their own PRs. New pure
-logic ships with tests or golden fixtures, and cross-crate API changes get an RFC paragraph in the PR
-body so parallel work can adapt.

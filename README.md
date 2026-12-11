@@ -117,10 +117,9 @@ Platform prerequisites:
 | ------------------------------------ | ----------------------------------------------------- |
 | `cargo run -p ezdit`                 | Run the desktop app                                   |
 | `cargo check --workspace -q`         | Type check without linking                            |
-| `cargo fmt --all --check`            | Formatting check                                      |
-| `cargo clippy --workspace --all-targets -- -D warnings` | Lints                            |
-| `cargo nextest run --workspace`      | Unit and integration tests                            |
-| `cargo deny check`                   | Licence and advisory checks                           |
+| `cargo xtask verify`                 | Definition of done: fmt, clippy, nextest, cargo deny |
+| `cargo xtask verify --quick`         | Fast pre-push gate (<15 s, pure crates)               |
+| `cargo xtask install-hooks`          | Wire `.githooks/pre-push`                             |
 | `cargo xtask generate-sfx`           | Validate the bundled click/typing recordings          |
 | `cargo xtask package`                | Build the installer for the current platform          |
 | `cargo xtask bundle-ffmpeg`          | Stage the LGPL FFmpeg dynamic libraries               |
@@ -156,7 +155,6 @@ contract, and end-to-end recipes (demo-from-recording, batch polish, inspect-fir
 - [UI direction](docs/UI_PLAN.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Contributing](docs/CONTRIBUTING.md)
-- [Migration history](docs/history/RUST_MIGRATION.md)
 
 ## Built on
 
