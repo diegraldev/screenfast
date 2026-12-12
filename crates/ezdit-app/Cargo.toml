@@ -44,7 +44,7 @@ serde.workspace = true
 serde_json.workspace = true
 # QR pairing code for the phone camera (MIT OR Apache-2.0): the module grid is drawn as native
 # Rune squares in the recorder setup card.
-qrcode = "0.14"
+qrcode = "0.15"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "0.1"
