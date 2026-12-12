@@ -22,6 +22,7 @@ if ! compgen -G "$stage/*.dylib" >/dev/null; then
   exit 1
 fi
 
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.4}"
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,@executable_path/../Resources/lib"
 rustup target add aarch64-apple-darwin
 cargo build --release --locked -p ezdit-app --target aarch64-apple-darwin
