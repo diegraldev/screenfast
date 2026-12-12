@@ -34,7 +34,7 @@ ezdit-ml = { path = "crates/ezdit-ml", version = "0.5.0" }
 rune = { git = "https://github.com/anomalyco/rune", version = "0.0.1", rev = "c48ab3926e9bd93f8ed19b64aca6011b57124dd2" }
 
 # GPU / shaders.
-wgpu = "30.0.2"
+wgpu = "31.0.1"
 naga = "30.0.2"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 
