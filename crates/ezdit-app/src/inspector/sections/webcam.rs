@@ -1,10 +1,10 @@
-//! Webcam card: mask shape, morphs, border, shadow and background blur.
+//! Webcam card: mask shape, shadow, camera fullscreen and background blur.
 
-use ezdit_model::{Clip, ClipEffects, ClipPatch, MaskShape, MaskStyle, Shadow};
+use ezdit_model::{CameraFocusId, Clip, ClipEffects, ClipPatch, MaskShape, MaskStyle, Shadow};
 use rune::{El, col, el, row};
 
-use super::super::pure::{self, DEFAULT_MASK_BORDER, MAX_MASK_TRANSITION, MIN_MASK_TRANSITION};
-use super::super::{Host, Section, Swatch, widgets};
+use super::super::pure;
+use super::super::{BlurStatus, ContextPanel, Host, Section, widgets};
 
 const SHAPES: &[(&str, &str)] = &[
     ("circle", "Circle"),
@@ -12,25 +12,6 @@ const SHAPES: &[(&str, &str)] = &[
     ("square", "Square"),
     ("rect", "Rectangle"),
     ("full", "Full"),
-];
-
-const BORDERS: &[Swatch] = &[
-    Swatch {
-        hex: "#ffffff",
-        name: "White",
-    },
-    Swatch {
-        hex: "#141310",
-        name: "Black",
-    },
-    Swatch {
-        hex: "#a9bcc9",
-        name: "Steel",
-    },
-    Swatch {
-        hex: "#e9e4d8",
-        name: "Bone",
-    },
 ];
 
 fn shape_at(index: usize) -> MaskShape {
@@ -41,23 +22,6 @@ fn shape_at(index: usize) -> MaskShape {
         4 => MaskShape::Full,
         _ => MaskShape::Circle,
     }
-}
-
-fn shape_index(shape: MaskShape) -> usize {
-    match shape {
-        MaskShape::Circle => 0,
-        MaskShape::Rounded => 1,
-        MaskShape::Square => 2,
-        MaskShape::Rectangle => 3,
-        MaskShape::Full => 4,
-    }
-}
-
-fn shape_label(shape: MaskShape) -> &'static str {
-    SHAPES
-        .get(shape_index(shape))
-        .map(|(_, label)| *label)
-        .unwrap_or("Shape")
 }
 
 fn clip_patch(mask: MaskStyle) -> ClipPatch {
@@ -145,26 +109,81 @@ fn shape_selector<S: Host>(
     group
 }
 
+/// Status row under the blur controls: preparing progress, the missing-model
+/// download affordance, or the failure reason with retry. `None` when ready —
+/// background blur must never fail silently, so every non-ready state lands
+/// here (the shell logs and toasts alongside).
+fn blur_status_view<S: Host>(status: BlurStatus) -> Option<El> {
+    let p = crate::theme::palette();
+    let note = |text: String, color: rune::Color| {
+        rune::text(text)
+            .font(rune::tok::TextStyle::new(10.0, 430.0))
+            .color(color)
+    };
+    let percent = |fraction: f64| (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+    Some(match status {
+        BlurStatus::Ready => return None,
+        BlurStatus::Preparing(progress) => note(
+            format!("Preparing background blur… {}%", percent(progress)),
+            p.faint,
+        ),
+        BlurStatus::MissingModel => col()
+            .w_full()
+            .gap(6.0)
+            .child(note(
+                "Background blur needs the webcam model: one-time 0.44 MB download, \
+                 then it works offline."
+                    .to_owned(),
+                p.muted,
+            ))
+            .child(
+                crate::ui::button(
+                    "Download model",
+                    crate::ui::Variant::Primary,
+                    crate::ui::Size::Sm,
+                    |s: &mut S| s.download_matte_model(),
+                )
+                .key("webcam/blur/download"),
+            ),
+        BlurStatus::Downloading(progress) => col()
+            .w_full()
+            .gap(6.0)
+            .child(note(
+                format!("Downloading webcam model… {}%", percent(progress)),
+                p.faint,
+            ))
+            .child(
+                crate::ui::button(
+                    "Cancel download",
+                    crate::ui::Variant::Ghost,
+                    crate::ui::Size::Sm,
+                    |s: &mut S| s.cancel_matte_download(),
+                )
+                .key("webcam/blur/download-cancel"),
+            ),
+        BlurStatus::Failed(message) => col()
+            .w_full()
+            .gap(6.0)
+            .child(note(message, p.danger))
+            .child(
+                crate::ui::button(
+                    "Retry",
+                    crate::ui::Variant::Secondary,
+                    crate::ui::Size::Sm,
+                    |s: &mut S| s.download_matte_model(),
+                )
+                .key("webcam/blur/retry"),
+            ),
+    })
+}
+
 /// Builds the webcam card.
 pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
     let mask = clip.mask.clone();
     let effects = clip.effects;
-    let transitions = pure::mask_transitions(mask.as_ref());
-    let animated = !transitions.is_empty();
-    let shape = transitions
-        .last()
-        .map(|frame| frame.shape)
-        .or_else(|| mask.as_ref().map(|mask| mask.shape))
-        .unwrap_or(MaskShape::Rounded);
-    let duration = pure::mask_transition_duration(mask.as_ref());
-    let border_width = mask
-        .as_ref()
-        .and_then(|mask| mask.border_width)
-        .unwrap_or(0.0);
-    let border_color = mask
-        .as_ref()
-        .and_then(|mask| mask.border_color.clone())
-        .unwrap_or_else(|| DEFAULT_MASK_BORDER.to_owned());
+    // The static authored shape is the only shape: legacy shape-transition
+    // keyframes are never evaluated or edited here any more.
+    let shape = mask.as_ref().map_or(MaskShape::Rounded, |mask| mask.shape);
     let shadow_opacity = clip
         .shadow
         .as_ref()
@@ -181,106 +200,15 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
     let shape_id = target.clone();
     let shape_mask = mask.clone();
     let shape_tabs = shape_selector::<S>(shape, move |s, candidate| {
-        let next =
-            pure::with_mask_shape(shape_mask.as_ref(), candidate, playhead, animated, duration);
+        let mut next = shape_mask.clone().unwrap_or_default();
+        next.shape = candidate;
+        // Picking a shape also drops the legacy border/shape-transition data
+        // so stale values can never resurface on this clip.
+        next.border_width = None;
+        next.border_color = None;
+        next.keyframes = None;
         s.edit_clip("Mask shape", &shape_id, clip_patch(next));
     });
-
-    let animate_id = target.clone();
-    let animate_mask = mask.clone();
-    let animate = crate::ui::toggle("Animate shape changes", animated, move |s: &mut S, on| {
-        let next = if on {
-            pure::add_mask_transition(animate_mask.as_ref(), playhead, shape, duration)
-        } else {
-            pure::clear_mask_transitions(animate_mask.as_ref(), playhead)
-        };
-        s.edit_clip("Animate mask", &animate_id, clip_patch(next));
-    });
-
-    let duration_id = target.clone();
-    let duration_mask = mask.clone();
-    let transition = widgets::slider(
-        state,
-        "webcam/transition",
-        "Transition",
-        (duration * 1000.0) as f32,
-        (MIN_MASK_TRANSITION * 1000.0) as f32,
-        (MAX_MASK_TRANSITION * 1000.0) as f32,
-        "ms",
-        !animated,
-        move |s, value| {
-            let next =
-                pure::set_mask_transition_duration(duration_mask.as_ref(), value as f64 / 1000.0);
-            s.edit_clip("Mask transition", &duration_id, clip_patch(next));
-        },
-    );
-
-    let mut morphs = col().w_full().gap(3.0);
-    for frame in &transitions {
-        let time = frame.time;
-        let remove_id = target.clone();
-        let remove_mask = mask.clone();
-        morphs = morphs.child(
-            row()
-                .w_full()
-                .h(24.0)
-                .px(6.0)
-                .gap(6.0)
-                .items_center()
-                .radius(5.0)
-                .fill(crate::theme::palette().sunken)
-                .child(super::super::meta(crate::shell::timecode(time, fps)))
-                .child(
-                    rune::text(shape_label(frame.shape))
-                        .font(rune::tok::TextStyle::new(10.0, 440.0))
-                        .color(crate::theme::palette().faint)
-                        .grow(1.0)
-                        .truncate(),
-                )
-                .child(crate::ui::icon_button(
-                    &crate::icons::Trash,
-                    "Delete shape transition",
-                    crate::ui::Size::Sm,
-                    move |s: &mut S| {
-                        let next = pure::remove_mask_transition(remove_mask.as_ref(), time);
-                        s.edit_clip("Delete shape transition", &remove_id, clip_patch(next));
-                    },
-                )),
-        );
-    }
-
-    let border_id = target.clone();
-    let border_mask = mask.clone();
-    let border = widgets::slider(
-        state,
-        "webcam/border",
-        "Border",
-        border_width as f32,
-        0.0,
-        24.0,
-        "px",
-        false,
-        move |s, value| {
-            let mut next = border_mask.clone().unwrap_or_default();
-            next.border_width = Some(value as f64);
-            s.edit_clip("Mask border", &border_id, clip_patch(next));
-        },
-    );
-
-    let color_id = target.clone();
-    let color_mask = mask.clone();
-    let colors = widgets::colors(
-        state,
-        "webcam/border-color",
-        "Border colour",
-        &border_color,
-        BORDERS,
-        move |s, hex| {
-            let mut next = color_mask.clone().unwrap_or_default();
-            next.border_color = Some(hex.to_owned());
-            s.edit_clip("Border colour", &color_id, clip_patch(next));
-        },
-    );
 
     let shadow_id = target.clone();
     let shadow = widgets::slider(
@@ -307,6 +235,77 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
             );
         },
     );
+
+    // Camera fullscreen: one prominent action adds a 3.0s segment at the
+    // playhead, and the list below edits/deletes whatever already exists.
+    let add_focus = move |s: &mut S| {
+        let segment = pure::create_camera_focus_segment(playhead);
+        let id = segment.id.clone();
+        s.add_camera_focus("Add camera fullscreen", segment);
+        s.ui_mut().selected_camera_focus = Some(id.clone());
+        s.ui_mut().open_context(ContextPanel::CameraFocus(id));
+    };
+    let fullscreen = widgets::action(
+        state,
+        "Camera Fullscreen",
+        crate::ui::Variant::Primary,
+        add_focus,
+    );
+
+    let mut segments = state.project().camera_focus.clone();
+    segments.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut focuses = col().w_full().gap(3.0);
+    for segment in &segments {
+        let segment_id: CameraFocusId = segment.id.clone();
+        let select_id = segment.id.clone();
+        let delete_id = segment.id.clone();
+        let range = format!(
+            "{} → {}",
+            crate::shell::timecode(segment.start, fps),
+            crate::shell::timecode(segment.end, fps)
+        );
+        focuses = focuses.child(
+            row()
+                .key(format!("webcam/camera-focus/{}", segment.id))
+                .w_full()
+                .h(24.0)
+                .px(6.0)
+                .gap(6.0)
+                .items_center()
+                .radius(5.0)
+                .fill(crate::theme::palette().sunken)
+                .role("button")
+                .label("Camera Fullscreen segment")
+                .focusable(true)
+                .on_press(move |s: &mut S| {
+                    s.ui_mut().selected_camera_focus = Some(select_id.clone());
+                    s.ui_mut()
+                        .open_context(ContextPanel::CameraFocus(select_id.clone()));
+                })
+                .child(
+                    rune::text("Camera Fullscreen")
+                        .font(rune::tok::TextStyle::new(10.0, 440.0))
+                        .color(crate::theme::palette().faint)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(super::super::meta(range))
+                .child(
+                    crate::ui::icon_button(
+                        &crate::icons::Trash,
+                        "Delete camera fullscreen segment",
+                        crate::ui::Size::Sm,
+                        move |s: &mut S| {
+                            s.remove_camera_focus("Delete camera fullscreen", &delete_id);
+                            if s.ui().selected_camera_focus.as_ref() == Some(&delete_id) {
+                                s.ui_mut().selected_camera_focus = None;
+                            }
+                        },
+                    )
+                    .key(format!("webcam/camera-focus-delete/{segment_id}")),
+                ),
+        );
+    }
 
     // Only Background Blur is offered (no transparent cutout). The legacy
     // `matte` flag is kept in sync so older builds/exports that read it keep
@@ -351,19 +350,27 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
         },
     );
 
+    let blur_status = blur_status_view::<S>(state.background_blur_status(clip));
+
     widgets::section(state, Section::Webcam, None, None, move || {
-        col()
+        let mut card = col()
             .gap(8.0)
             .child(shape_tabs)
-            .child(animate)
-            .child(transition)
-            .child(morphs)
             .child(crate::ui::hairline())
-            .child(border)
-            .child(colors)
             .child(shadow)
             .child(crate::ui::hairline())
+            .child(fullscreen)
+            .child(focuses)
+            .child(widgets::note(
+                "Camera Fullscreen glides the camera from its corner to fullscreen \
+                 and back, while the screen fades behind it.",
+            ))
+            .child(crate::ui::hairline())
             .child(blur_toggle)
-            .child(strength_slider)
+            .child(strength_slider);
+        if let Some(status) = blur_status {
+            card = card.child(status);
+        }
+        card
     })
 }

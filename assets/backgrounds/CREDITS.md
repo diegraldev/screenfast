@@ -1,42 +1,49 @@
 # Credits — built-in Canvas backgrounds
 
-Every built-in background is real photography or footage released under
-CC0 / Public Domain. This file records the exact source of each shipped
-file; no attribution is required by the licences, but the authorship is
-kept here for provenance. All files were downloaded from Wikimedia
-Commons, centre-cropped/resized to the sizes below, and re-encoded
-(`images/`: 1920×1080 WebP; `videos/`: 720p-class H.264, seamless
-ping-pong loops — forward frames followed by the same frames in reverse,
-so the loop point is exact by construction).
+Every built-in background is an **original procedural artwork** rendered
+for ezdit (analytic mesh gradients, aurora ribbons, liquid-silk waves and
+studio sweeps; numpy/PIL, then a light Gaussian finish). No third-party
+photography or footage is shipped, so there are no licences to attribute
+and nothing to clear: the files below are ezdit's own work, released with
+the project. This replaces the previous CC0/Public Domain nature
+photography catalog with curated studio wallpapers in the spirit of
+Screen Studio / OpenScreen / Recordly / Cap demo backdrops — calm,
+centre-weighted, and safe behind screen recordings.
+
+Delivery formats: `images/` are 1920×1080 WebP; `videos/` are 1280×720
+H.264 yuv420p at 30 fps whose motion terms all advance by exactly 2π
+over the 4 s loop, so each loop is seamless by construction (the scene
+builder wraps `time % duration`). Thumbnails are 480×270 WebP previews
+derived from the shipped images and from the first frame of each loop.
 
 ## Images (`images/`, 1920×1080 WebP)
 
-| Shipped file | Subject | Author | Licence | Source |
-| --- | --- | --- | --- | --- |
-| `misty-mountains.webp` | Mist/shroud over mountain valley | Amolmore8999 | CC0 | <https://commons.wikimedia.org/wiki/File:Cloug_gusts_in_mountain.jpg> |
-| `calm-ocean.webp` | Long-exposure calm sea horizon, Haleiwa | Jeremy Bishop (via Unsplash) | CC0 | <https://commons.wikimedia.org/wiki/File:Calm-sea-haleiwa_(Unsplash).jpg> |
-| `desert-dunes.webp` | Sand dunes under a starry sky | Jared Evans (via Unsplash) | CC0 | <https://commons.wikimedia.org/wiki/File:Desert_Skies_(Unsplash).jpg> |
-| `twilight-ridge.webp` | Dunes before a twilight mountain ridge, Utah | Bureau of Land Management – Utah / Bob Wick | Public domain | <https://commons.wikimedia.org/wiki/File:Utah_Dunes_Landscape_-_West_Desert_District.jpg> |
-| `alpine-lake.webp` | Alpine lake reflecting snow peaks in low cloud | Kimon Maritz (via Unsplash) | CC0 | <https://commons.wikimedia.org/wiki/File:The_fog_was_rolling_in_(Unsplash).jpg> |
-| `night-fjord.webp` | Milky Way over Brofjorden, Sandvik | W. Carter | CC0 | <https://commons.wikimedia.org/wiki/File:Milky_Way_over_Brofjorden_as_seen_from_Sandvik_5.jpg> |
-| `dark-forest.webp` | Foggy Black Forest path | Tannenschleicher (Flickr) | Public domain | <https://commons.wikimedia.org/wiki/File:Moody,_foggy_black_forest_-_Flickr_-_Tannenschleicher.jpg> |
-| `arid-delta.webp` | Aerial arid delta coastline (ISS071-E-138692) | NASA Goddard Space Flight Center | Public domain | <https://commons.wikimedia.org/wiki/File:Baja_California%E2%80%99s_Arid_Delta_(154051).jpg> |
+| Shipped file | Subject | Notes |
+| --- | --- | --- |
+| `sonoma-mesh.webp` | macOS Sonoma-style mesh gradient (magenta / ember / cyan / violet) | Blurred colour-field blobs over a deep indigo base |
+| `sequoia-aurora.webp` | Sequoia aurora over a dark hill silhouette | Layered emerald / teal / violet aurora ribbons |
+| `liquid-silk.webp` | Liquid silk waves (violet / blue / magenta) | Warped horizontal colour ramp with flowing sheen bands |
+| `obsidian-aurora.webp` | Near-black obsidian studio aurora | Faint teal / violet ribbons on an almost-black base |
+| `sunset-abstract.webp` | Warm sunset abstract | Plum-to-amber gradient, glowing sun, silk banding |
+| `frosted-studio.webp` | Light frosted-glass studio | Pastel mesh on a pale backdrop (light demos) |
+| `midnight-studio.webp` | Midnight-blue studio sweep | Central spotlight with a seamless-backdrop floor curve |
+| `slate-studio.webp` | Neutral slate studio | Graphite mesh with steel, indigo and ember accents |
 
-## Videos (`videos/`, H.264 yuv420p, 30 fps seamless loops)
+## Videos (`videos/`, H.264 yuv420p, 30 fps, 4.0 s seamless loops)
 
-| Shipped file | Subject | Author | Licence | Source |
-| --- | --- | --- | --- | --- |
-| `ocean-sunset.mp4` | Sunset over calm ocean surface (03 s excerpt, gently desaturated) | Mostafameraji | CC0 | <https://commons.wikimedia.org/wiki/File:Ocean_surface_waves_06.ogv> |
-| `calm-ocean.mp4` | Blue-grey ocean surface waves | Mostafameraji | CC0 | <https://commons.wikimedia.org/wiki/File:Ocean_surface_waves_04.ogv> |
-| `twilight-clouds.mp4` | Twilight clouds drifting over hills (top-sky crop, frame-interpolated to 30 fps) | SvonHalenbach | Public domain | <https://commons.wikimedia.org/wiki/File:Cloudmovement_timescaled_1152x768_10fps.ogv> |
+| Shipped file | Subject | Loop construction |
+| --- | --- | --- |
+| `aurora-flow.mp4` | Aurora ribbons drifting over the hill silhouette | Ribbon phases advance one full turn per loop |
+| `mesh-drift.mp4` | Sonoma mesh blobs orbiting slowly | Each blob centre traces a closed ellipse per loop |
+| `silk-waves.mp4` | Liquid-silk waves flowing sideways | Warp phase advances exactly 2π per loop |
+| `sunset-glow.mp4` | Sunset glow with a breathing sun | Sun position/pulse use sin(phase)/sin(2·phase) |
 
 ## Picker thumbnails (`thumbs/`)
 
-480×270 WebP previews derived from the shipped images and from a frame of
-each shipped loop. They are part of the same CC0 / Public Domain material
-above and exist only so the Canvas picker can show a real preview.
+480×270 WebP previews derived from the shipped material above; they exist
+only so the Canvas picker can show a real preview instead of a swatch.
 
 ## Sizes
 
-Images total ≈ 0.95 MB (25–155 kB each), videos ≈ 1.6 MB
-(423–592 kB each), thumbnails ≈ 0.11 MB — ≈ 2.7 MB embedded in total.
+Images total ≈ 0.11 MB (8–22 kB each), videos ≈ 0.98 MB
+(188–355 kB each), thumbnails ≈ 0.02 MB — ≈ 1.1 MB embedded in total.

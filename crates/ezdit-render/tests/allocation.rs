@@ -110,6 +110,7 @@ fn scene() -> Scene {
         cursor_enabled: true,
         camera: Camera::identity(),
         spotlight: Default::default(),
+        lens: Default::default(),
     }
 }
 

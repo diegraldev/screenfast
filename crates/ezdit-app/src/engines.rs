@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use ezdit_audio::{AudioError, AudioSource};
 use ezdit_autoedit::{
@@ -20,7 +21,10 @@ use ezdit_media::{
     AudioBuffer as MediaAudioBuffer, AudioDecodeOptions, FrameLease, FramePixels, MediaEngine,
     MediaProvider as MediaEngineProvider,
 };
-use ezdit_model::{AssetMetadata, MediaKind};
+use ezdit_ml::{MatteInputFrame, MatteProgress, MlError, ProjectMattes};
+use ezdit_model::{AssetMetadata, MediaKind, Project};
+
+use crate::flows::matte::{MatteController, MatteError, MatteFrameSource, resolve_matte_settings};
 
 /// The bundled click sound, embedded so SFX playback never depends on the
 /// process working directory or on files inside a project bundle.
@@ -208,7 +212,7 @@ pub fn ensure_bundled_sfx_registered(
 /// picker works from any working directory and in any project.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BundledBackground {
-    /// Deterministic media id projects reference (`bg-img-calm-ocean`, …).
+    /// Deterministic media id projects reference (`bg-img-sonoma-mesh`, …).
     pub asset_id: &'static str,
     /// Picker label.
     pub name: &'static str,
@@ -232,163 +236,179 @@ pub struct BundledBackground {
     pub to: &'static str,
 }
 
-/// Built-in still backgrounds: real CC0 / public-domain minimalist photography,
-/// centre-cropped to 1920×1080 WebP (see `assets/backgrounds/CREDITS.md`).
+/// Built-in still backgrounds: original procedural studio wallpapers
+/// (macOS-style mesh gradients, aurora ribbons, liquid silk, frosted and
+/// midnight studio sweeps), rendered analytically at 1920×1080 WebP
+/// (see `assets/backgrounds/CREDITS.md`).
 pub const BUNDLED_BACKGROUND_IMAGES: &[BundledBackground] = &[
     BundledBackground {
-        asset_id: "bg-img-misty-mountains",
-        name: "Misty Mountains",
-        file_name: "misty-mountains.webp",
+        asset_id: "bg-img-sonoma-mesh",
+        name: "Sonoma Mesh",
+        file_name: "sonoma-mesh.webp",
         kind: MediaKind::Image,
-        bytes: include_bytes!("../../../assets/backgrounds/images/misty-mountains.webp"),
-        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/misty-mountains.webp"),
+        bytes: include_bytes!("../../../assets/backgrounds/images/sonoma-mesh.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/sonoma-mesh.webp"),
         duration: 0.0,
         width: 1920,
         height: 1080,
-        from: "#8496a6",
-        to: "#56676e",
+        from: "#c026d3",
+        to: "#f97316",
     },
     BundledBackground {
-        asset_id: "bg-img-calm-ocean",
-        name: "Calm Ocean",
-        file_name: "calm-ocean.webp",
+        asset_id: "bg-img-sequoia-aurora",
+        name: "Sequoia Aurora",
+        file_name: "sequoia-aurora.webp",
         kind: MediaKind::Image,
-        bytes: include_bytes!("../../../assets/backgrounds/images/calm-ocean.webp"),
-        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/calm-ocean.webp"),
+        bytes: include_bytes!("../../../assets/backgrounds/images/sequoia-aurora.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/sequoia-aurora.webp"),
         duration: 0.0,
         width: 1920,
         height: 1080,
-        from: "#9ba0a7",
-        to: "#5b5d62",
+        from: "#0f766e",
+        to: "#34d399",
     },
     BundledBackground {
-        asset_id: "bg-img-desert-dunes",
-        name: "Desert Dunes",
-        file_name: "desert-dunes.webp",
+        asset_id: "bg-img-liquid-silk",
+        name: "Liquid Silk",
+        file_name: "liquid-silk.webp",
         kind: MediaKind::Image,
-        bytes: include_bytes!("../../../assets/backgrounds/images/desert-dunes.webp"),
-        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/desert-dunes.webp"),
+        bytes: include_bytes!("../../../assets/backgrounds/images/liquid-silk.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/liquid-silk.webp"),
         duration: 0.0,
         width: 1920,
         height: 1080,
-        from: "#184677",
-        to: "#a3908a",
+        from: "#6d28d9",
+        to: "#db2777",
     },
     BundledBackground {
-        asset_id: "bg-img-twilight-ridge",
-        name: "Twilight Ridge",
-        file_name: "twilight-ridge.webp",
+        asset_id: "bg-img-obsidian-aurora",
+        name: "Obsidian Aurora",
+        file_name: "obsidian-aurora.webp",
         kind: MediaKind::Image,
-        bytes: include_bytes!("../../../assets/backgrounds/images/twilight-ridge.webp"),
-        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/twilight-ridge.webp"),
+        bytes: include_bytes!("../../../assets/backgrounds/images/obsidian-aurora.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/obsidian-aurora.webp"),
         duration: 0.0,
         width: 1920,
         height: 1080,
-        from: "#827a8e",
-        to: "#a38988",
+        from: "#134e4a",
+        to: "#312e81",
     },
     BundledBackground {
-        asset_id: "bg-img-alpine-lake",
-        name: "Alpine Lake",
-        file_name: "alpine-lake.webp",
+        asset_id: "bg-img-sunset-abstract",
+        name: "Sunset Abstract",
+        file_name: "sunset-abstract.webp",
         kind: MediaKind::Image,
-        bytes: include_bytes!("../../../assets/backgrounds/images/alpine-lake.webp"),
-        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/alpine-lake.webp"),
+        bytes: include_bytes!("../../../assets/backgrounds/images/sunset-abstract.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/sunset-abstract.webp"),
         duration: 0.0,
         width: 1920,
         height: 1080,
-        from: "#9fa1a9",
-        to: "#48545c",
+        from: "#be185d",
+        to: "#f59e0b",
     },
     BundledBackground {
-        asset_id: "bg-img-night-fjord",
-        name: "Night Fjord",
-        file_name: "night-fjord.webp",
+        asset_id: "bg-img-frosted-studio",
+        name: "Frosted Studio",
+        file_name: "frosted-studio.webp",
         kind: MediaKind::Image,
-        bytes: include_bytes!("../../../assets/backgrounds/images/night-fjord.webp"),
-        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/night-fjord.webp"),
+        bytes: include_bytes!("../../../assets/backgrounds/images/frosted-studio.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/frosted-studio.webp"),
         duration: 0.0,
         width: 1920,
         height: 1080,
-        from: "#424d58",
-        to: "#616666",
+        from: "#f9a8d4",
+        to: "#a5b4fc",
     },
     BundledBackground {
-        asset_id: "bg-img-dark-forest",
-        name: "Dark Forest",
-        file_name: "dark-forest.webp",
+        asset_id: "bg-img-midnight-studio",
+        name: "Midnight Studio",
+        file_name: "midnight-studio.webp",
         kind: MediaKind::Image,
-        bytes: include_bytes!("../../../assets/backgrounds/images/dark-forest.webp"),
-        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/dark-forest.webp"),
+        bytes: include_bytes!("../../../assets/backgrounds/images/midnight-studio.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/midnight-studio.webp"),
         duration: 0.0,
         width: 1920,
         height: 1080,
-        from: "#49524e",
-        to: "#333423",
+        from: "#1d4ed8",
+        to: "#0b1526",
     },
     BundledBackground {
-        asset_id: "bg-img-arid-delta",
-        name: "Arid Delta",
-        file_name: "arid-delta.webp",
+        asset_id: "bg-img-slate-studio",
+        name: "Slate Studio",
+        file_name: "slate-studio.webp",
         kind: MediaKind::Image,
-        bytes: include_bytes!("../../../assets/backgrounds/images/arid-delta.webp"),
-        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/arid-delta.webp"),
+        bytes: include_bytes!("../../../assets/backgrounds/images/slate-studio.webp"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/slate-studio.webp"),
         duration: 0.0,
         width: 1920,
         height: 1080,
-        from: "#8e8064",
-        to: "#858475",
+        from: "#475569",
+        to: "#1e1b4b",
     },
 ];
 
-/// Built-in looping video backgrounds: real CC0 / public-domain footage cut into
-/// seamless ping-pong loops (forward, then the same frames in reverse), H.264
-/// yuv420p at 30 fps. The scene builder wraps `time % duration`, so the stored
-/// `duration` (the full loop length) repeats them forever in preview and export.
+/// Built-in looping video backgrounds: the same procedural studio artwork
+/// in motion, H.264 yuv420p at 30 fps / 720p. Every motion term is a
+/// function of a phase that advances by exactly 2π over the 4 s loop,
+/// so the wrap point is seamless by construction. The scene builder wraps
+/// `time % duration`, so the stored `duration` repeats them forever.
 pub const BUNDLED_BACKGROUND_VIDEOS: &[BundledBackground] = &[
     BundledBackground {
-        asset_id: "bg-vid-ocean-sunset",
-        name: "Ocean Sunset",
-        file_name: "ocean-sunset.mp4",
+        asset_id: "bg-vid-aurora-flow",
+        name: "Aurora Flow",
+        file_name: "aurora-flow.mp4",
         kind: MediaKind::Video,
-        bytes: include_bytes!("../../../assets/backgrounds/videos/ocean-sunset.mp4"),
-        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/ocean-sunset.webp"),
-        duration: 5.933_333_3,
+        bytes: include_bytes!("../../../assets/backgrounds/videos/aurora-flow.mp4"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/aurora-flow.webp"),
+        duration: 4.0,
         width: 1280,
         height: 720,
-        from: "#e0814d",
-        to: "#a3624c",
+        from: "#0f766e",
+        to: "#a78bfa",
     },
     BundledBackground {
-        asset_id: "bg-vid-calm-ocean",
-        name: "Calm Ocean",
-        file_name: "calm-ocean.mp4",
+        asset_id: "bg-vid-mesh-drift",
+        name: "Mesh Drift",
+        file_name: "mesh-drift.mp4",
         kind: MediaKind::Video,
-        bytes: include_bytes!("../../../assets/backgrounds/videos/calm-ocean.mp4"),
-        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/calm-ocean.webp"),
-        duration: 5.933_333_3,
+        bytes: include_bytes!("../../../assets/backgrounds/videos/mesh-drift.mp4"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/mesh-drift.webp"),
+        duration: 4.0,
         width: 1280,
         height: 720,
-        from: "#7b91ac",
-        to: "#70829e",
+        from: "#7c3aed",
+        to: "#f97316",
     },
     BundledBackground {
-        asset_id: "bg-vid-twilight-clouds",
-        name: "Twilight Clouds",
-        file_name: "twilight-clouds.mp4",
+        asset_id: "bg-vid-silk-waves",
+        name: "Silk Waves",
+        file_name: "silk-waves.mp4",
         kind: MediaKind::Video,
-        bytes: include_bytes!("../../../assets/backgrounds/videos/twilight-clouds.mp4"),
-        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/twilight-clouds.webp"),
-        duration: 7.933_333_3,
-        width: 1152,
-        height: 648,
-        from: "#7391a1",
-        to: "#798886",
+        bytes: include_bytes!("../../../assets/backgrounds/videos/silk-waves.mp4"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/silk-waves.webp"),
+        duration: 4.0,
+        width: 1280,
+        height: 720,
+        from: "#6d28d9",
+        to: "#2563eb",
+    },
+    BundledBackground {
+        asset_id: "bg-vid-sunset-glow",
+        name: "Sunset Glow",
+        file_name: "sunset-glow.mp4",
+        kind: MediaKind::Video,
+        bytes: include_bytes!("../../../assets/backgrounds/videos/sunset-glow.mp4"),
+        thumbnail: include_bytes!("../../../assets/backgrounds/thumbs/sunset-glow.webp"),
+        duration: 4.0,
+        width: 1280,
+        height: 720,
+        from: "#e11d63",
+        to: "#f59e0b",
     },
 ];
 
 /// Lazily decoded picker thumbnails, built once from the embedded 480×270
-/// previews (decoding eleven tiny WebPs on first use, never per frame).
+/// previews (decoding twelve tiny WebPs on first use, never per frame).
 static BUNDLED_THUMBNAILS: std::sync::OnceLock<
     std::collections::HashMap<&'static str, rune::NativeSurface>,
 > = std::sync::OnceLock::new();
@@ -711,6 +731,61 @@ impl ExportMedia for EngineExportMedia {
     ) -> Result<(), ezdit_media::MediaError> {
         self.engine.prefetch(asset, from, frames)
     }
+}
+
+/// The matte frame seam over the media engine: decodes one RGBA frame at a
+/// source time for the segmentation worker. Runs only on worker threads
+/// (preview preparation and export), never on the UI thread.
+pub struct EngineMatteFrames {
+    engine: Arc<MediaEngine>,
+}
+
+impl EngineMatteFrames {
+    /// Wraps a shared media engine.
+    #[must_use]
+    pub fn new(engine: Arc<MediaEngine>) -> Self {
+        Self { engine }
+    }
+}
+
+impl MatteFrameSource for EngineMatteFrames {
+    fn frame(&self, asset: &AssetId, source_time: f64) -> Result<MatteInputFrame, MatteError> {
+        let lease = self.engine.frame_lease(asset, source_time).map_err(|error| {
+            tracing::warn!(asset = %asset, source_time, %error, "webcam matte frame decode failed");
+            MatteError::Ml(MlError::Matte {
+                message: format!(
+                    "Could not decode the webcam frame at {source_time:.2}s to blur its background: {error}"
+                ),
+            })
+        })?;
+        let (width, height, rgba) = frame_pixels_to_rgba(&lease).ok_or_else(|| {
+            MatteError::Ml(MlError::Matte {
+                message: "The webcam frame could not be read for background blur.".to_owned(),
+            })
+        })?;
+        Ok(MatteInputFrame {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
+/// Prepares fresh offline mattes for export (every enabled webcam clip).
+///
+/// Returns an empty source when no clip needs segmentation. Fails loudly
+/// ([`MatteError`]) when blur is requested but the model is missing or a
+/// frame cannot be decoded, so exports never silently drop the blur.
+pub fn export_matte_source(
+    engine: &Arc<MediaEngine>,
+    project: &Project,
+    models_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    on_progress: impl FnMut(MatteProgress),
+) -> Result<ProjectMattes, MatteError> {
+    let controller = MatteController::new(resolve_matte_settings(models_dir));
+    let frames = EngineMatteFrames::new(Arc::clone(engine));
+    controller.prepare_export(project, &frames, cancel, on_progress)
 }
 
 /// Converts decoded pixels to tightly packed RGBA8 for the preview cache.
@@ -1043,9 +1118,9 @@ mod tests {
         ));
         let engine = MediaEngine::new(Default::default());
         let count = ensure_bundled_backgrounds_registered(&engine, &base).expect("bgs prepared");
-        assert_eq!(count, 11);
+        assert_eq!(count, 12);
         assert_eq!(BUNDLED_BACKGROUND_IMAGES.len(), 8);
-        assert_eq!(BUNDLED_BACKGROUND_VIDEOS.len(), 3);
+        assert_eq!(BUNDLED_BACKGROUND_VIDEOS.len(), 4);
 
         for preset in BUNDLED_BACKGROUND_IMAGES
             .iter()
@@ -1084,8 +1159,8 @@ mod tests {
             "clip-asset",
             SFX_CLICK_ASSET_ID,
             SFX_TYPING_ASSET_ID,
-            "bg-img-calm-ocean",
-            "bg-vid-ocean-sunset",
+            "bg-img-sonoma-mesh",
+            "bg-vid-sunset-glow",
         ] {
             engine
                 .register(AssetId::from(id), "/nonexistent/test-media", metadata())
@@ -1093,9 +1168,9 @@ mod tests {
         }
 
         // The new project uses `project-asset` (persisted asset), `clip-asset`
-        // (a clip's media_id) and the bundled calm-ocean still as its background.
+        // (a clip's media_id) and the bundled sonoma-mesh still as its background.
         let mut project = ezdit_model::Project::blank(ProjectId::from("p"), "Next");
-        project.background.asset_id = Some(AssetId::from("bg-img-calm-ocean"));
+        project.background.asset_id = Some(AssetId::from("bg-img-sonoma-mesh"));
         project.assets = Some(vec![ProjectAsset {
             id: AssetId::from("project-asset"),
             name: "project-asset.png".to_owned(),
@@ -1126,8 +1201,8 @@ mod tests {
             "clip-asset",
             SFX_CLICK_ASSET_ID,
             SFX_TYPING_ASSET_ID,
-            "bg-img-calm-ocean",
-            "bg-vid-ocean-sunset",
+            "bg-img-sonoma-mesh",
+            "bg-vid-sunset-glow",
         ] {
             assert!(
                 engine.asset_metadata(&AssetId::from(kept)).is_some(),
@@ -1156,7 +1231,7 @@ mod tests {
         );
         assert!(
             engine
-                .asset_metadata(&AssetId::from("bg-img-calm-ocean"))
+                .asset_metadata(&AssetId::from("bg-img-sonoma-mesh"))
                 .is_some()
         );
     }
@@ -1164,7 +1239,7 @@ mod tests {
     #[test]
     fn bundled_backgrounds_are_real_decodable_assets_with_real_previews() {
         assert_eq!(BUNDLED_BACKGROUND_IMAGES.len(), 8);
-        assert_eq!(BUNDLED_BACKGROUND_VIDEOS.len(), 3);
+        assert_eq!(BUNDLED_BACKGROUND_VIDEOS.len(), 4);
         let mut ids = std::collections::HashSet::new();
         for preset in BUNDLED_BACKGROUND_IMAGES
             .iter()

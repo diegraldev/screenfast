@@ -443,7 +443,7 @@ struct ZoomSettings {
 fn parse_zoom_effect(value: &str) -> Result<ZoomEffect, CliError> {
     serde_json::from_value::<ZoomEffect>(Value::String(value.to_owned())).map_err(|_| {
         usage(format!(
-            "unknown zoom effect `{value}`; expected classic, tilt-3d, dynamic-3d, dolly or float"
+            "unknown zoom effect `{value}`; expected classic, tilt-3d, dynamic-3d, dolly, float or lens"
         ))
     })
 }
@@ -1532,7 +1532,7 @@ mod tests {
         let presets_json: Value = serde_json::from_str(&presets.stdout).unwrap();
         assert!(!presets_json["gradient"].as_array().unwrap().is_empty());
         assert_eq!(presets_json["image"].as_array().unwrap().len(), 8);
-        assert_eq!(presets_json["video"].as_array().unwrap().len(), 3);
+        assert_eq!(presets_json["video"].as_array().unwrap().len(), 4);
 
         let settings = run_cli(&tokens(&[
             "screenfast",

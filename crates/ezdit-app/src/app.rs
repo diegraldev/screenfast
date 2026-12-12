@@ -6,18 +6,19 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use ezdit_core::{TelemetryTrack, Transport};
 use ezdit_export::CancelToken;
 use ezdit_media::MediaEngine;
+use ezdit_ml::ProjectMattes;
 use ezdit_model::{
-    AssetId, AssetMetadata, ClipId, ClipKind, MediaKind, Project, ProjectAsset, Store,
+    AssetId, AssetMetadata, Clip, ClipId, ClipKind, MediaKind, Project, ProjectAsset, Store,
 };
 #[cfg(test)]
-use ezdit_model::{Clip, ProjectId, Track, TrackId, TrackKind, Transform};
+use ezdit_model::{ProjectId, Track, TrackId, TrackKind, Transform};
 use ezdit_storage::{Autosave, Bundle, ProjectBundle, SaveStatus, StorageError};
 use rune::edit::TextEdit;
 use rune::native_surface::{ByteFrame, ColorInfo, Format};
@@ -28,6 +29,7 @@ use std::time::Instant;
 use crate::command_palette::{self, Command, Palette};
 use crate::dialogs;
 use crate::engines;
+use crate::flows::matte::{MatteClipStatus, MatteController, MatteEvent, MatteFrameSource};
 use crate::icons;
 use crate::inspector;
 use crate::media::{self, MediaLibrary};
@@ -247,6 +249,27 @@ pub struct App {
     phone_camera: Option<Arc<ezdit_capture::PhoneCameraServer>>,
     /// Status events pushed by the phone server (event-driven UI updates, drained in `poll`).
     phone_status_rx: Option<std::sync::mpsc::Receiver<ezdit_capture::PhoneCameraStatus>>,
+    /// Webcam matte reconciliation for Background blur (preview caches).
+    pub matte: MatteController,
+    /// Matte frame source over the shared media engine (worker threads only).
+    matte_frames: Arc<engines::EngineMatteFrames>,
+    /// Immutable matte snapshot handed to the preview compositor each frame.
+    pub matte_snapshot: ProjectMattes,
+    /// Bumped whenever the snapshot changes; part of the preview signature.
+    pub matte_revision: u64,
+    /// Project arc identity the mattes were last reconciled against.
+    matte_project_epoch: usize,
+    /// Set by download completion / retry: reconcile on the next poll even
+    /// when the document did not change.
+    matte_dirty: bool,
+    /// Last matte error already toasted (dedupe across polls).
+    matte_error_shown: Option<String>,
+    /// Matte model download runbook.
+    matte_download_generation: u64,
+    matte_download_cancel: Option<Arc<AtomicBool>>,
+    matte_download_progress: Option<f64>,
+    /// Last preparing percent shown in the panel (rebuild gating).
+    matte_progress_percent_shown: i32,
 
     resize: Resize,
     resize_origin: f32,
@@ -313,6 +336,10 @@ impl App {
             dialogs::export::Capabilities::default(),
         );
         export_state.output_dir = app_data.join("exports").display().to_string();
+        let matte_frames = Arc::new(engines::EngineMatteFrames::new(Arc::clone(&media_engine)));
+        let matte = MatteController::new(crate::flows::matte::resolve_matte_settings(
+            &app_data.join("models"),
+        ));
         let mut app = Self {
             store: Store::new((*project_arc).clone()),
             transport,
@@ -392,6 +419,17 @@ impl App {
             recorder_warnings_seen: 0,
             phone_camera: None,
             phone_status_rx: None,
+            matte,
+            matte_frames,
+            matte_snapshot: ProjectMattes::default(),
+            matte_revision: 0,
+            matte_project_epoch: 0,
+            matte_dirty: true,
+            matte_error_shown: None,
+            matte_download_generation: 0,
+            matte_download_cancel: None,
+            matte_download_progress: None,
+            matte_progress_percent_shown: -1,
             resize: Resize::None,
             resize_origin: 0.0,
             last_clock: 0.0,
@@ -464,6 +502,12 @@ impl App {
             .map(ContextPanel::Blur)
             .or_else(|| {
                 self.inspector_ui
+                    .selected_camera_focus
+                    .clone()
+                    .map(ContextPanel::CameraFocus)
+            })
+            .or_else(|| {
+                self.inspector_ui
                     .selected_zoom
                     .clone()
                     .map(ContextPanel::Zoom)
@@ -493,7 +537,9 @@ impl App {
                     None => self.inspector_ui.left_tab,
                 }
             }
-            ContextPanel::Zoom(_) | ContextPanel::Blur(_) => LeftTab::Effects,
+            ContextPanel::Zoom(_) | ContextPanel::Blur(_) | ContextPanel::CameraFocus(_) => {
+                LeftTab::Effects
+            }
             ContextPanel::Caption(_) | ContextPanel::Keystroke(_) => LeftTab::Text,
         };
         self.inspector_ui.open_context(context);
@@ -637,9 +683,25 @@ impl App {
 
     /// Opens the YouTube import dialog. Pure state change: no thread and no
     /// subprocess start until the user clicks Import in the dialog.
+    ///
+    /// While a download is running in the background (floating card) this is
+    /// a no-op with a toast — one download at a time, and resetting would
+    /// orphan the worker. After a failure it reopens on the error state so
+    /// the kept URL/mode can be retried from the dialog too.
     pub fn open_youtube_dialog(&mut self) {
         self.collapse.media = false;
-        self.youtube_state.open();
+        match self.youtube_state.phase {
+            dialogs::youtube::Phase::Downloading => {
+                self.toast_info(
+                    "Download already in progress",
+                    "Cancel the download in the corner card before starting another.",
+                );
+            }
+            dialogs::youtube::Phase::Error => {
+                self.youtube_state.open = true;
+            }
+            _ => self.youtube_state.open(),
+        }
     }
 
     /// Cancels a running YouTube download: the message kills `yt-dlp` on its
@@ -1053,6 +1115,79 @@ impl App {
         self.toasts.error(title, Some(body.into()), now);
     }
 
+    /// Toasts a matte failure once per distinct message. Returns `true` when
+    /// a toast was shown (the caller then rebuilds the view).
+    fn toast_matte_error(&mut self, message: String) -> bool {
+        if self.matte_error_shown.as_deref() == Some(message.as_str()) {
+            return false;
+        }
+        tracing::warn!(%message, "background blur unavailable");
+        self.matte_error_shown = Some(message.clone());
+        self.toasts
+            .error("Background blur", Some(message), self.last_clock);
+        true
+    }
+
+    /// Publishes the controller's current caches to the preview and bumps the
+    /// revision the compositor signature keys on.
+    fn refresh_matte_snapshot(&mut self) {
+        self.matte_snapshot = self.matte.source();
+        self.matte_revision = self.matte_revision.wrapping_add(1);
+        self.preview
+            .set_matte_source(Some(self.matte_snapshot.clone()));
+        self.preview.request_render();
+    }
+
+    /// Drives webcam matte reconciliation from `poll`: reconcile on document
+    /// change (plus best-effort prewarm), drain worker events, surface
+    /// failures as toasts, and publish fresh snapshots. Returns `true` when
+    /// the view must rebuild. Segmentation itself runs on the controller's
+    /// worker thread; this only diffs and polls.
+    fn sync_mattes(&mut self) -> bool {
+        let mut changed = false;
+        let project = self.store.project_arc();
+        let epoch = Arc::as_ptr(&project) as usize;
+        if self.matte_dirty || epoch != self.matte_project_epoch {
+            self.matte_dirty = false;
+            self.matte_project_epoch = epoch;
+            let frames: Arc<dyn MatteFrameSource> = self.matte_frames.clone();
+            let plan = self.matte.reconcile(&project, frames.clone());
+            if !plan.dropped.is_empty() {
+                self.refresh_matte_snapshot();
+                changed = true;
+            }
+            if let Some(error) = self.matte.last_error().map(str::to_owned) {
+                changed |= self.toast_matte_error(error);
+            }
+            // Prewarm blur-off webcam clips so toggling blur on is instant.
+            // No-op without a model; never preempts the reconcile worker.
+            self.matte.prewarm(&project, frames);
+        }
+        for event in self.matte.poll() {
+            match event {
+                MatteEvent::Ready(_) => {
+                    self.matte_error_shown = None;
+                    self.refresh_matte_snapshot();
+                    changed = true;
+                }
+                MatteEvent::Failed { message, .. } => {
+                    changed |= self.toast_matte_error(message);
+                }
+                MatteEvent::Progress(progress) => {
+                    let percent = (progress.progress * 100.0).round() as i32;
+                    if percent != self.matte_progress_percent_shown {
+                        self.matte_progress_percent_shown = percent;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(error) = self.matte.last_error().map(str::to_owned) {
+            changed |= self.toast_matte_error(error);
+        }
+        changed
+    }
+
     /// Places media-batch assets on the timeline as one undo entry.
     ///
     /// Upserts the project asset records, inserts clips at the playhead
@@ -1103,6 +1238,31 @@ impl App {
         }
         if let Some(first) = placed.clips.first() {
             self.store.select_clip(Some(first.clip_id.clone()));
+        }
+        // Kick off first-frame decode for the placed clips now, without blocking this
+        // thread: `preview_frame` only hands the playhead to the engine's pump threads.
+        // A paused preview at the playhead (t=0 right after import) then paints as soon
+        // as the first frame lands, instead of staying blank until Play moves the
+        // playhead and happens to re-trigger the decode. Failures are ignored here —
+        // the preview loop surfaces them on its status line.
+        let first_frames: Vec<(AssetId, f64)> = placed
+            .clips
+            .iter()
+            .filter_map(|placed_clip| {
+                let clip = self.store.project().find_clip(&placed_clip.clip_id)?;
+                if !matches!(
+                    clip.kind,
+                    ClipKind::Screen | ClipKind::Video | ClipKind::Webcam
+                ) {
+                    return None;
+                }
+                clip.media_id
+                    .as_ref()
+                    .map(|media_id| (media_id.clone(), clip.source_in))
+            })
+            .collect();
+        for (media_id, source_in) in &first_frames {
+            let _ = self.media_engine.preview_frame(media_id, *source_in);
         }
         count
     }
@@ -1259,6 +1419,7 @@ impl App {
             self.store.project().clone(),
             settings,
             self.export_cancel.clone(),
+            self.app_data.join("models"),
         );
         self.track_export_worker(worker);
     }
@@ -1406,9 +1567,23 @@ impl App {
                 generation,
                 ratio,
                 message,
+                stage,
+                speed_bps,
+                eta_seconds,
+                downloaded_bytes,
+                total_bytes,
             } => {
                 if generation == self.youtube_generation {
-                    self.youtube_state.tick(ratio, message);
+                    self.youtube_state
+                        .tick_progress(&dialogs::youtube::ProgressUpdate {
+                            ratio,
+                            stage,
+                            message,
+                            speed_bps,
+                            eta_seconds,
+                            downloaded_bytes,
+                            total_bytes,
+                        });
                 }
             }
             WorkerEvent::YoutubeDone { generation } => {
@@ -1503,10 +1678,19 @@ impl App {
                 ratio,
                 eta,
                 done,
+                total,
+                fps,
+                phase,
             } => {
                 if generation == self.export_generation {
-                    self.export_state
-                        .apply(dialogs::export::Msg::Tick { ratio, eta, done });
+                    self.export_state.apply(dialogs::export::Msg::Tick {
+                        ratio,
+                        eta,
+                        done,
+                        total,
+                        fps,
+                        stage: phase.map(export_stage),
+                    });
                 }
             }
             WorkerEvent::ExportDone {
@@ -1627,6 +1811,46 @@ impl App {
             WorkerEvent::SaveFlushed(Err(message)) => {
                 self.toasts
                     .error("Save failed", Some(message), self.last_clock);
+            }
+            WorkerEvent::MatteModelProgress { generation, ratio } => {
+                if generation == self.matte_download_generation {
+                    self.matte_download_progress = Some(ratio);
+                }
+            }
+            WorkerEvent::MatteModelDone { generation, bytes } => {
+                if generation == self.matte_download_generation {
+                    self.matte_download_cancel = None;
+                    self.matte_download_progress = None;
+                    self.matte = MatteController::new(crate::flows::matte::resolve_matte_settings(
+                        &self.app_data.join("models"),
+                    ));
+                    self.matte_error_shown = None;
+                    self.matte_dirty = true;
+                    self.toasts.success(
+                        "Webcam model ready",
+                        Some(format!(
+                            "Background blur downloaded ({} KB); clips prepare in \
+                             the background.",
+                            bytes.div_ceil(1024)
+                        )),
+                        self.last_clock,
+                    );
+                }
+            }
+            WorkerEvent::MatteModelFailed {
+                generation,
+                message,
+            } => {
+                if generation == self.matte_download_generation {
+                    self.matte_download_cancel = None;
+                    self.matte_download_progress = None;
+                    tracing::warn!(%message, "webcam matte model download failed");
+                    self.toasts.error(
+                        "Webcam model download failed",
+                        Some(message),
+                        self.last_clock,
+                    );
+                }
             }
             WorkerEvent::AudioEngineReady { engine, error } => {
                 self.audio_starting = false;
@@ -1939,6 +2163,9 @@ impl Drop for App {
     /// process with SIGSEGV or `double free or corruption` (SIGABRT) even though
     /// the test itself already passed.
     fn drop(&mut self) {
+        if let Some(cancel) = &self.matte_download_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.export_cancel.cancel();
         for worker in self.export_workers.drain(..) {
             if worker.join().is_err() {
@@ -2038,6 +2265,74 @@ impl inspector::Host for App {
 
     fn open_captions(&mut self) {
         self.open_captions_dialog();
+    }
+
+    fn background_blur_status(&self, clip: &Clip) -> inspector::BlurStatus {
+        if let Some(progress) = self.matte_download_progress {
+            return inspector::BlurStatus::Downloading(progress);
+        }
+        match self.matte.clip_status(&clip.id) {
+            MatteClipStatus::Ready => inspector::BlurStatus::Ready,
+            MatteClipStatus::Preparing(progress) => {
+                inspector::BlurStatus::Preparing(progress.unwrap_or(0.0))
+            }
+            MatteClipStatus::MissingModel => inspector::BlurStatus::MissingModel,
+            MatteClipStatus::Failed(message) => inspector::BlurStatus::Failed(message),
+            MatteClipStatus::Idle => {
+                if crate::flows::matte::needs_matte(clip) {
+                    inspector::BlurStatus::Preparing(0.0)
+                } else {
+                    inspector::BlurStatus::Ready
+                }
+            }
+        }
+    }
+
+    fn download_matte_model(&mut self) {
+        if self.matte_download_cancel.is_some() {
+            self.toast_info(
+                "Downloading webcam model",
+                "Wait for it to finish, or cancel it in the Webcam card.",
+            );
+            return;
+        }
+        if self.matte.model_path().is_some() {
+            // Model present: this is the failed-clip Retry path.
+            self.matte_error_shown = None;
+            self.matte_dirty = true;
+            self.toast_info(
+                "Preparing background blur",
+                "Segmenting the webcam clip in the background.",
+            );
+            return;
+        }
+        self.matte_download_generation = self.matte_download_generation.wrapping_add(1);
+        let generation = self.matte_download_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.matte_download_cancel = Some(Arc::clone(&cancel));
+        self.matte_download_progress = Some(0.0);
+        let worker = work::spawn_matte_model_download(
+            self.events_tx.clone(),
+            generation,
+            self.app_data.join("models"),
+            cancel,
+        );
+        if worker.is_none() {
+            self.matte_download_cancel = None;
+            self.matte_download_progress = None;
+            tracing::warn!("webcam matte model download thread could not start");
+            self.toasts.error(
+                "Background blur",
+                Some("Could not start the webcam model download.".to_owned()),
+                self.last_clock,
+            );
+        }
+    }
+
+    fn cancel_matte_download(&mut self) {
+        if let Some(cancel) = &self.matte_download_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2268,7 +2563,11 @@ fn close_captions_language(app: &mut App) {
 }
 
 fn close_youtube(app: &mut App) {
-    if app.youtube_state.phase == dialogs::youtube::Phase::Downloading {
+    // Only a close of the visible modal cancels: closing it is how the user
+    // backed out before. With the modal already closed (background download
+    // in the floating card) this path is unreachable, and Escape in the
+    // editor must not kill a download the user is happily working past.
+    if app.youtube_state.open && app.youtube_state.phase == dialogs::youtube::Phase::Downloading {
         app.cancel_youtube_download();
     }
     app.youtube_state.open = false;
@@ -2430,12 +2729,24 @@ fn on_youtube_msg(app: &mut App, msg: dialogs::youtube::Msg) {
                     Arc::clone(&app.media_engine),
                     cancel_rx,
                 );
+                // Close the modal immediately: the download continues in the
+                // non-intrusive floating card (bottom-right) while the user
+                // keeps working in the editor.
+                app.youtube_state.open = false;
             }
         }
         Msg::Cancel => {
             app.cancel_youtube_download();
             app.youtube_state.apply(dialogs::youtube::Msg::Cancel);
             app.youtube_state.open = false;
+        }
+        Msg::Dismiss => {
+            // The floating card's dismiss only clears a finished/failed state;
+            // a running download is stopped with Cancel, never silently dropped.
+            if app.youtube_state.phase != dialogs::youtube::Phase::Downloading {
+                app.youtube_state.apply(dialogs::youtube::Msg::Dismiss);
+                app.youtube_state.open = false;
+            }
         }
         other => app.youtube_state.apply(other),
     }
@@ -2514,6 +2825,18 @@ fn spawn_permission_settings(permission: recorder::Permission, platform: recorde
         .is_err()
     {
         tracing::warn!("could not open the platform settings pane");
+    }
+}
+
+/// Maps the export engine's phase onto the dialog's progress stage.
+fn export_stage(phase: ezdit_export::ExportPhase) -> dialogs::export::Stage {
+    use dialogs::export::Stage;
+    match phase {
+        ezdit_export::ExportPhase::Preparing => Stage::Preparing,
+        ezdit_export::ExportPhase::Audio => Stage::Audio,
+        ezdit_export::ExportPhase::Video => Stage::Video,
+        ezdit_export::ExportPhase::Finalizing => Stage::Finalizing,
+        ezdit_export::ExportPhase::Done => Stage::Done,
     }
 }
 
@@ -2996,6 +3319,32 @@ fn recorder_setup_overlay(app: &App) -> Option<El> {
     )
 }
 
+/// The bottom-right stack: the YouTube floating progress card (while a
+/// download runs in the background) above any toasts, in one pinned column
+/// so the two never overlap. `None` when neither is showing.
+fn progress_stack(app: &App) -> Option<El> {
+    let floating = dialogs::youtube::floating_view(&app.youtube_state, on_youtube_msg);
+    let toasts = app.toasts.stack(dismiss_toast);
+    match (floating, toasts) {
+        (None, None) => None,
+        (floating, toasts) => Some(
+            col()
+                .key("progress-stack")
+                .pin(
+                    None,
+                    None,
+                    Some(12.0),
+                    Some(crate::theme::metrics::STATUS_H + 10.0),
+                )
+                .w(320.0)
+                .gap(8.0)
+                .items_end()
+                .children(floating)
+                .children(toasts),
+        ),
+    }
+}
+
 /// Rune's view function: a pure tree from [`App`].
 ///
 /// The body is built inside a popup layer so anchored dropdowns and menus collect into one
@@ -3028,7 +3377,7 @@ fn view_body(app: &App) -> El {
         root = root.child(menu);
     }
     root = root
-        .children(app.toasts.view(dismiss_toast))
+        .children(progress_stack(app))
         .children(command_palette::view(
             &app.palette,
             &app.commands,
@@ -3211,6 +3560,13 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 }
             }
         }
+    }
+
+    // Webcam mattes: reconcile on document change, drain segmentation
+    // results, and surface failures. Runs on the UI thread but only diffs
+    // and polls; decoding/inference stay on the matte worker.
+    if app.sync_mattes() {
+        changed = true;
     }
 
     let playing = app.transport.is_playing();
@@ -3399,7 +3755,12 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             app.export_open = false;
             app.export_state.open = false;
             app.captions_state.open = false;
-            if app.youtube_state.phase == dialogs::youtube::Phase::Downloading {
+            // Escape cancels a download only when its modal is actually up;
+            // a background download (floating card, modal closed) keeps
+            // running while the user presses Escape for the editor.
+            if app.youtube_state.open
+                && app.youtube_state.phase == dialogs::youtube::Phase::Downloading
+            {
                 app.cancel_youtube_download();
             }
             app.youtube_state.open = false;
@@ -3872,6 +4233,60 @@ mod tests {
             dialogs::export::Phase::Setup,
             "cancel returns to setup"
         );
+    }
+
+    #[test]
+    fn youtube_download_runs_in_the_floating_card_not_the_modal() {
+        let mut rt = runtime(1440.0, 900.0);
+        // Simulate the state right after a successful Import click in the
+        // real handler: try_start succeeded, the modal was closed, and the
+        // worker's first progress landed. (No subprocess is spawned here.)
+        rt.update(|s, _| {
+            s.youtube_state.url = rune::edit::TextEdit::new("https://youtu.be/dQw4w9WgXcQ");
+            assert!(s.youtube_state.try_start().is_some());
+            s.youtube_state.open = false;
+            s.youtube_state
+                .tick_progress(&dialogs::youtube::ProgressUpdate {
+                    ratio: Some(0.3),
+                    stage: dialogs::youtube::Stage::DownloadingVideo,
+                    message: dialogs::youtube::Stage::DownloadingVideo.label().to_owned(),
+                    speed_bps: Some(2_097_152.0),
+                    eta_seconds: Some(8.0),
+                    downloaded_bytes: Some(3_145_728),
+                    total_bytes: Some(10_485_760),
+                });
+        });
+        rt.frame(0.1);
+        assert!(
+            rt.find("dialog/Importing from YouTube").is_none(),
+            "the modal is closed while downloading"
+        );
+        assert!(
+            rt.find("youtube/floating").is_some(),
+            "floating card mounts"
+        );
+        assert!(rt.find("youtube/floating-progress").is_some());
+        assert!(rt.find("youtube/floating-cancel").is_some());
+        assert!(rt.find("progress-stack").is_some());
+
+        // Escape in the editor must not cancel the background download
+        // (the modal is closed, so Dismiss only affects open dialogs).
+        rt.key(KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.15);
+        assert_eq!(
+            rt.state.youtube_state.phase,
+            dialogs::youtube::Phase::Downloading,
+            "background download survives Escape"
+        );
+
+        // Cancelling from the card stops the download and hides the card.
+        tap(&mut rt, "youtube/floating-cancel");
+        rt.frame(0.2);
+        assert_eq!(rt.state.youtube_state.phase, dialogs::youtube::Phase::Setup);
+        assert!(rt.find("youtube/floating").is_none());
     }
 
     #[test]

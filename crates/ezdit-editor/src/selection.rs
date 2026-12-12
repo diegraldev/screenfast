@@ -10,6 +10,8 @@ pub enum TimelineSelection {
     Clip(String),
     /// A zoom block.
     Zoom(String),
+    /// A camera fullscreen / spotlight segment.
+    CameraFocus(String),
     /// A caption block.
     Caption(String),
     /// A keystroke chip.

@@ -8,12 +8,13 @@
 //! before it is cleared rather than rendered against the wrong neighbour.
 
 use crate::schema::{
-    BlurBlock, Caption, CaptionPosition, CaptionStyle, CaptionWord, Clip, ClipEffects,
-    ClipKeyframes, CropRect, DeviceFrame, Keyframe, KeystrokeChip, KeystrokePosition, MaskStyle,
-    Project, Shadow, TextPlacement, Track, TrackKind, Transform, ZoomSegment,
+    BlurBlock, CameraFocusSegment, Caption, CaptionPosition, CaptionPreset, CaptionStyle,
+    CaptionWord, Clip, ClipEffects, ClipKeyframes, CropRect, DeviceFrame, Keyframe, KeystrokeChip,
+    KeystrokePosition, MAX_EDGE_MARGIN, MaskStyle, Project, Shadow, TextPlacement, Track,
+    TrackKind, Transform, ZoomSegment,
 };
 use crate::time;
-use crate::{AssetId, ClipId, TrackId};
+use crate::{AssetId, CameraFocusId, ClipId, TrackId};
 use std::sync::Arc;
 
 /// Shortest clip allowed after a split or trim, in seconds.
@@ -162,9 +163,33 @@ pub struct KeystrokeStylePatch {
     pub size: Option<f64>,
     /// Plate/text opacity.
     pub opacity: Option<f64>,
+    /// Space from the canvas border in authored pixels (1080p reference),
+    /// clamped to `0.0..=200.0` on apply.
+    pub margin: Option<f64>,
 }
 
 impl KeystrokeStylePatch {
+    /// Returns `true` when the patch changes nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// Partial [`CameraFocusSegment`] update. Absent fields keep their current value.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraFocusPatch {
+    /// Segment start in seconds.
+    pub start: Option<f64>,
+    /// Segment end in seconds.
+    pub end: Option<f64>,
+    /// Ramp into fullscreen, in seconds.
+    pub transition_in: Option<f64>,
+    /// Ramp back to the picture-in-picture corner, in seconds.
+    pub transition_out: Option<f64>,
+}
+
+impl CameraFocusPatch {
     /// Returns `true` when the patch changes nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -891,6 +916,120 @@ pub fn set_project_blurs(project: &Arc<Project>, blurs: Vec<BlurBlock>) -> Arc<P
     finish(next)
 }
 
+/// Shortest camera fullscreen segment allowed, in seconds.
+pub const MIN_CAMERA_FOCUS_DURATION: f64 = 0.1;
+
+fn camera_focus_transition(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        fallback
+    }
+}
+
+fn sort_camera_focus(segments: &mut [CameraFocusSegment]) {
+    segments.sort_by(|a, b| a.start.total_cmp(&b.start));
+}
+
+/// Adds a camera fullscreen segment, keeping the lane sorted by start.
+///
+/// Returns the project unchanged (`Arc::ptr_eq`) when the segment is invalid
+/// (non-finite timing) or its id is already in use.
+#[must_use]
+pub fn add_camera_focus(project: &Arc<Project>, segment: CameraFocusSegment) -> Arc<Project> {
+    if !segment.start.is_finite() || !segment.end.is_finite() {
+        return Arc::clone(project);
+    }
+    if project
+        .camera_focus
+        .iter()
+        .any(|existing| existing.id == segment.id)
+    {
+        return Arc::clone(project);
+    }
+    let start = segment.start.max(0.0);
+    let normalized = CameraFocusSegment {
+        start,
+        end: segment.end.max(start + MIN_CAMERA_FOCUS_DURATION),
+        transition_in: camera_focus_transition(
+            segment.transition_in,
+            crate::schema::DEFAULT_CAMERA_FOCUS_TRANSITION,
+        ),
+        transition_out: camera_focus_transition(
+            segment.transition_out,
+            crate::schema::DEFAULT_CAMERA_FOCUS_TRANSITION,
+        ),
+        ..segment
+    };
+    let mut next = (**project).clone();
+    next.camera_focus.push(normalized);
+    sort_camera_focus(&mut next.camera_focus);
+    finish(next)
+}
+
+/// Patches one camera fullscreen segment.
+///
+/// Returns the project unchanged (`Arc::ptr_eq`) for empty patches, missing
+/// segments and patches that resolve to the current values.
+#[must_use]
+pub fn edit_camera_focus(
+    project: &Arc<Project>,
+    id: &CameraFocusId,
+    patch: CameraFocusPatch,
+) -> Arc<Project> {
+    if patch.is_empty() {
+        return Arc::clone(project);
+    }
+    let Some(index) = project
+        .camera_focus
+        .iter()
+        .position(|segment| &segment.id == id)
+    else {
+        return Arc::clone(project);
+    };
+    let current = &project.camera_focus[index];
+    let start = patch
+        .start
+        .filter(|value| value.is_finite())
+        .map_or(current.start, |value| value.max(0.0));
+    let end = patch
+        .end
+        .filter(|value| value.is_finite())
+        .map_or(current.end, |value| {
+            value.max(start + MIN_CAMERA_FOCUS_DURATION)
+        })
+        .max(start + MIN_CAMERA_FOCUS_DURATION);
+    let mut next_segment = current.clone();
+    next_segment.start = start;
+    next_segment.end = end;
+    if let Some(value) = patch.transition_in {
+        next_segment.transition_in = camera_focus_transition(value, current.transition_in);
+    }
+    if let Some(value) = patch.transition_out {
+        next_segment.transition_out = camera_focus_transition(value, current.transition_out);
+    }
+    if next_segment == *current {
+        return Arc::clone(project);
+    }
+    let mut next = (**project).clone();
+    next.camera_focus[index] = next_segment;
+    sort_camera_focus(&mut next.camera_focus);
+    finish(next)
+}
+
+/// Removes a camera fullscreen segment.
+///
+/// Returns the project unchanged (`Arc::ptr_eq`) when no segment carries `id`.
+#[must_use]
+pub fn remove_camera_focus(project: &Arc<Project>, id: &CameraFocusId) -> Arc<Project> {
+    if !project.camera_focus.iter().any(|segment| &segment.id == id) {
+        return Arc::clone(project);
+    }
+    let mut next = (**project).clone();
+    next.camera_focus.retain(|segment| &segment.id != id);
+    finish(next)
+}
+
 /// Replaces the editable keystroke overlay blocks, sorted by start time.
 #[must_use]
 pub fn set_project_keystrokes(
@@ -924,6 +1063,9 @@ pub fn update_keystroke_style(project: &Arc<Project>, patch: KeystrokeStylePatch
     }
     if let Some(value) = patch.opacity {
         style.opacity = value;
+    }
+    if let Some(value) = patch.margin {
+        style.margin = Some(clamp(finite(value, 0.0), 0.0, MAX_EDGE_MARGIN));
     }
     if project.keystroke_style.as_ref() == Some(&style) {
         return Arc::clone(project);
@@ -991,8 +1133,13 @@ pub fn update_caption(
 /// global pick again. Other style fields (font, size, highlight) are preserved;
 /// captions without a style gain one carrying only the new position over the defaults.
 ///
+/// The project-wide default style ([`Project::caption_style`]) is updated to
+/// the same anchor too — created from the first caption's resulting style
+/// when none exists yet — so captions added later land at the global anchor
+/// instead of silently falling back to the hard-coded default position.
+///
 /// Returns the project unchanged when every caption already sits at `position` with
-/// no placement override.
+/// no placement override and the project default already carries it.
 #[must_use]
 pub fn set_all_caption_positions(
     project: &Arc<Project>,
@@ -1009,12 +1156,133 @@ pub fn set_all_caption_positions(
         changed |= next != *caption;
         next_captions.push(next);
     }
+    // The project default follows the global pick. Without one yet, seed it
+    // from the first caption's resulting style (or the plain defaults when
+    // the project has no captions at all) so future captions inherit it.
+    let next_default = match project.caption_style() {
+        Some(mut default) => {
+            default.position = position;
+            default
+        }
+        None => next_captions
+            .first()
+            .and_then(|caption| caption.style.clone())
+            .map_or_else(
+                || CaptionStyle {
+                    position,
+                    ..CaptionStyle::default()
+                },
+                |mut style| {
+                    style.position = position;
+                    style
+                },
+            ),
+    };
+    if project.caption_style().as_ref() != Some(&next_default) {
+        changed = true;
+    }
     if !changed {
         return Arc::clone(project);
     }
     let mut next = (**project).clone();
     next.captions = next_captions;
+    next.set_caption_style(Some(next_default));
     finish(next)
+}
+
+/// Applies one caption style to **every** caption and stores it as the
+/// project-wide default, as a single edit.
+///
+/// This is the global counterpart to [`update_caption`]: the general
+/// Captions card (font, size, highlight-word, space-from-border) edits
+/// through here so no caption keeps a stale `style: Some(..)` override and
+/// captions added later inherit the picked look via
+/// [`Project::caption_style`]. Each caption keeps its own anchor position —
+/// placement is owned by [`set_all_caption_positions`], so a typography
+/// drag never moves a caption that was deliberately placed elsewhere —
+/// while every other field (including `margin`) becomes `style`.
+///
+/// Returns the project unchanged when every caption already carries the
+/// resulting style and the project default already equals `style`.
+#[must_use]
+pub fn set_all_caption_style(project: &Arc<Project>, style: CaptionStyle) -> Arc<Project> {
+    let mut next_captions: Vec<Caption> = Vec::with_capacity(project.captions.len());
+    let mut changed = project.caption_style().as_ref() != Some(&style);
+    for caption in &project.captions {
+        let mut next_style = style.clone();
+        next_style.position = caption
+            .style
+            .as_ref()
+            .map_or(CaptionPosition::Bottom, |own| own.position);
+        let mut next = caption.clone();
+        next.style = Some(next_style);
+        changed |= next != *caption;
+        next_captions.push(next);
+    }
+    if !changed {
+        return Arc::clone(project);
+    }
+    let mut next = (**project).clone();
+    next.captions = next_captions;
+    next.set_caption_style(Some(style));
+    finish(next)
+}
+
+/// Alias for [`set_all_caption_style`] (pluralised like
+/// [`set_all_caption_positions`]).
+#[must_use]
+pub fn set_all_caption_styles(project: &Arc<Project>, style: CaptionStyle) -> Arc<Project> {
+    set_all_caption_style(project, style)
+}
+
+/// Applies one [`CaptionPreset`] look to **every** caption and stores it as
+/// the project-wide default, as a single edit.
+///
+/// Each caption keeps its own anchor position and space-from-border (a
+/// preset is a look, not a placement); the project default keeps its own
+/// position/margin likewise, seeded from the first caption — or `Bottom` —
+/// when no default exists yet. Per-caption drag placements are untouched:
+/// only a global anchor pick clears those.
+#[must_use]
+pub fn apply_caption_preset_to_all(project: &Arc<Project>, preset: &CaptionPreset) -> Arc<Project> {
+    let mut next_captions: Vec<Caption> = Vec::with_capacity(project.captions.len());
+    let mut changed = false;
+    for caption in &project.captions {
+        let own = caption.style.clone().unwrap_or_default();
+        let mut next_style = preset.style(own.position);
+        next_style.margin = own.margin;
+        let mut next = caption.clone();
+        next.style = Some(next_style);
+        changed |= next != *caption;
+        next_captions.push(next);
+    }
+    let current_default = project.caption_style();
+    let mut next_default = match &current_default {
+        Some(default) => preset.style(default.position),
+        None => preset.style(
+            next_captions
+                .first()
+                .and_then(|caption| caption.style.as_ref())
+                .map_or(CaptionPosition::Bottom, |style| style.position),
+        ),
+    };
+    next_default.margin = current_default.as_ref().and_then(|default| default.margin);
+    if current_default.as_ref() != Some(&next_default) {
+        changed = true;
+    }
+    if !changed {
+        return Arc::clone(project);
+    }
+    let mut next = (**project).clone();
+    next.captions = next_captions;
+    next.set_caption_style(Some(next_default));
+    finish(next)
+}
+
+/// Alias for [`apply_caption_preset_to_all`].
+#[must_use]
+pub fn set_all_caption_preset(project: &Arc<Project>, preset: &CaptionPreset) -> Arc<Project> {
+    apply_caption_preset_to_all(project, preset)
 }
 
 /// Sets (or clears, with `None`) one caption's preview-drag placement override.
@@ -1464,6 +1732,156 @@ mod tests {
     }
 
     #[test]
+    fn global_caption_style_updates_every_caption_and_the_project_default() {
+        let mut project = create_demo_project();
+        let mut first = caption_with("cap-a", 0.0);
+        first.style = Some(CaptionStyle {
+            position: CaptionPosition::TopLeft,
+            size: 30.0,
+            ..CaptionStyle::default()
+        });
+        let mut second = caption_with("cap-b", 2.0);
+        second.style = Some(CaptionStyle {
+            position: CaptionPosition::BottomRight,
+            size: 90.0,
+            ..CaptionStyle::default()
+        });
+        // A third caption with no style at all must not be left behind.
+        project.captions = vec![first, second, caption_with("cap-c", 4.0)];
+        let project = Arc::new(project);
+
+        let global = CaptionStyle {
+            font: crate::CaptionFont::Mono,
+            size: 52.0,
+            margin: Some(120.0),
+            ..CaptionStyle::default()
+        };
+        let next = set_all_caption_style(&project, global.clone());
+        assert!(
+            !Arc::ptr_eq(&project, &next),
+            "the global edit is a real edit"
+        );
+        assert_eq!(
+            next.caption_style(),
+            Some(global.clone()),
+            "the project default follows the global pick"
+        );
+        for caption in &next.captions {
+            let style = caption.style.as_ref().expect("every caption styled");
+            assert_eq!(style.font, crate::CaptionFont::Mono);
+            assert_eq!(style.size, 52.0);
+            assert_eq!(style.margin, Some(120.0));
+        }
+        // Placement is preserved per caption: a typography drag never moves one.
+        assert_eq!(
+            next.captions[0].style.as_ref().map(|s| s.position),
+            Some(CaptionPosition::TopLeft)
+        );
+        assert_eq!(
+            next.captions[1].style.as_ref().map(|s| s.position),
+            Some(CaptionPosition::BottomRight)
+        );
+        assert_eq!(
+            next.captions[2].style.as_ref().map(|s| s.position),
+            Some(CaptionPosition::Bottom),
+            "an unstyled caption keeps its effective (default) anchor"
+        );
+        // Re-applying the same global style is a no-op (same Arc).
+        assert!(Arc::ptr_eq(&next, &set_all_caption_style(&next, global)));
+    }
+
+    #[test]
+    fn global_caption_preset_applies_to_all_preserving_placement() {
+        let mut project = create_demo_project();
+        let mut first = caption_with("cap-a", 0.0);
+        first.style = Some(CaptionStyle {
+            position: CaptionPosition::Top,
+            margin: Some(99.0),
+            ..CaptionStyle::default()
+        });
+        project.captions = vec![first, caption_with("cap-b", 2.0)];
+        let project = Arc::new(project);
+        let preset = crate::caption_preset("saas-card").expect("preset ships");
+
+        let next = apply_caption_preset_to_all(&project, preset);
+        assert!(!Arc::ptr_eq(&project, &next));
+        for caption in &next.captions {
+            let style = caption.style.as_ref().expect("styled");
+            assert_eq!(style.background_color.as_deref(), Some("#0f172a"));
+            assert_eq!(style.highlight_color.as_deref(), Some("#38bdf8"));
+        }
+        assert_eq!(
+            next.captions[0].style.as_ref().map(|s| s.position),
+            Some(CaptionPosition::Top),
+            "the preset never moves a caption"
+        );
+        assert_eq!(
+            next.captions[0].style.as_ref().and_then(|s| s.margin),
+            Some(99.0),
+            "space-from-border survives a look change"
+        );
+        let default = next.caption_style().expect("project default stored");
+        assert_eq!(default.background_color.as_deref(), Some("#0f172a"));
+        assert!(Arc::ptr_eq(
+            &next,
+            &apply_caption_preset_to_all(&next, preset)
+        ));
+    }
+
+    #[test]
+    fn global_caption_anchor_seeds_the_project_default() {
+        let mut project = create_demo_project();
+        project.captions = vec![caption_with("cap-a", 0.0)];
+        let project = Arc::new(project);
+        assert_eq!(project.caption_style(), None);
+        let next = set_all_caption_positions(&project, CaptionPosition::TopRight);
+        let default = next.caption_style().expect("default seeded");
+        assert_eq!(default.position, CaptionPosition::TopRight);
+        assert!(Arc::ptr_eq(
+            &next,
+            &set_all_caption_positions(&next, CaptionPosition::TopRight)
+        ));
+    }
+
+    #[test]
+    fn keystroke_margin_patch_clamps_and_applies() {
+        let project = Arc::new(create_demo_project());
+        let next = update_keystroke_style(
+            &project,
+            KeystrokeStylePatch {
+                margin: Some(150.0),
+                ..KeystrokeStylePatch::default()
+            },
+        );
+        assert_eq!(
+            next.keystroke_style.as_ref().and_then(|s| s.margin),
+            Some(150.0)
+        );
+        let clamped = update_keystroke_style(
+            &next,
+            KeystrokeStylePatch {
+                margin: Some(500.0),
+                ..KeystrokeStylePatch::default()
+            },
+        );
+        assert_eq!(
+            clamped.keystroke_style.as_ref().and_then(|s| s.margin),
+            Some(200.0),
+            "authored margins clamp to the 0..=200 range"
+        );
+        assert!(Arc::ptr_eq(
+            &clamped,
+            &update_keystroke_style(
+                &clamped,
+                KeystrokeStylePatch {
+                    margin: Some(200.0),
+                    ..KeystrokeStylePatch::default()
+                }
+            )
+        ));
+    }
+
+    #[test]
     fn dragging_one_caption_overrides_only_that_caption() {
         let mut project = create_demo_project();
         project.captions = vec![caption_with("cap-a", 0.0), caption_with("cap-b", 2.0)];
@@ -1553,6 +1971,96 @@ mod tests {
         );
         let back: Caption = serde_json::from_value(json).expect("deserializes");
         assert_eq!(back.placement(), caption.placement());
+    }
+
+    fn camera_focus_with(id: &str, start: f64, end: f64) -> CameraFocusSegment {
+        CameraFocusSegment {
+            id: CameraFocusId::from(id),
+            start,
+            end,
+            transition_in: 0.45,
+            transition_out: 0.45,
+            extra: crate::Extra::new(),
+        }
+    }
+
+    #[test]
+    fn camera_focus_add_edit_remove_are_real_edits_and_no_ops_keep_the_arc() {
+        let project = demo();
+        let added = add_camera_focus(&project, camera_focus_with("cf-1", 4.0, 7.0));
+        assert!(!Arc::ptr_eq(&project, &added));
+        assert_eq!(added.camera_focus.len(), 1);
+        assert_eq!(added.camera_focus[0].start, 4.0);
+
+        // Duplicate ids and non-finite timing are no-ops.
+        assert!(Arc::ptr_eq(
+            &added,
+            &add_camera_focus(&added, camera_focus_with("cf-1", 9.0, 11.0))
+        ));
+        let mut wild = camera_focus_with("cf-wild", f64::NAN, 3.0);
+        wild.end = 3.0;
+        assert!(Arc::ptr_eq(&added, &add_camera_focus(&added, wild)));
+
+        // Adding an earlier segment keeps the lane sorted by start.
+        let sorted = add_camera_focus(&added, camera_focus_with("cf-0", 1.0, 2.0));
+        assert_eq!(sorted.camera_focus[0].id.as_str(), "cf-0");
+
+        // Edit moves the window and retimes the ramps; an empty or identical
+        // patch and a missing id are no-ops.
+        let id = CameraFocusId::from("cf-1");
+        let edited = edit_camera_focus(
+            &sorted,
+            &id,
+            CameraFocusPatch {
+                start: Some(5.0),
+                end: Some(9.0),
+                transition_in: Some(0.8),
+                transition_out: Some(-1.0),
+            },
+        );
+        let segment = edited
+            .camera_focus
+            .iter()
+            .find(|segment| segment.id == id)
+            .expect("segment");
+        assert_eq!((segment.start, segment.end), (5.0, 9.0));
+        assert_eq!(segment.transition_in, 0.8);
+        assert_eq!(segment.transition_out, 0.0, "negative ramps clamp to zero");
+        assert!(Arc::ptr_eq(
+            &edited,
+            &edit_camera_focus(&edited, &id, CameraFocusPatch::default())
+        ));
+        assert!(Arc::ptr_eq(
+            &edited,
+            &edit_camera_focus(
+                &edited,
+                &id,
+                CameraFocusPatch {
+                    start: Some(5.0),
+                    ..CameraFocusPatch::default()
+                }
+            )
+        ));
+        assert!(Arc::ptr_eq(
+            &edited,
+            &edit_camera_focus(
+                &edited,
+                &CameraFocusId::from("missing"),
+                CameraFocusPatch {
+                    start: Some(0.0),
+                    ..CameraFocusPatch::default()
+                }
+            )
+        ));
+
+        // Removal drops exactly the targeted segment; removing it again is a no-op.
+        let removed = remove_camera_focus(&edited, &id);
+        assert_eq!(removed.camera_focus.len(), 1);
+        assert_eq!(removed.camera_focus[0].id.as_str(), "cf-0");
+        assert!(Arc::ptr_eq(
+            &removed,
+            &remove_camera_focus(&removed, &CameraFocusId::from("cf-1"))
+        ));
     }
 
     fn blank_clip(id: &str, start: f64, duration: f64) -> Clip {

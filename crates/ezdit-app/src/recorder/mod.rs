@@ -8,7 +8,7 @@
 //!
 //! Layout of the card:
 //!
-//! - [`pickers`] — screen/window tiles with live thumbnails, device dropdowns, toggles, the
+//! - [`pickers`] — the single automatic share-screen panel, device dropdowns, toggles, the
 //!   anchored settings popover and the setup card.
 //! - [`countdown`] — the spring pre-roll overlay and the in-header recording strip.
 //! - [`hud`] — the always-on-top HUD window (Windows/macOS capture-excluded, Linux dot) and its
@@ -34,6 +34,6 @@ pub use hud::{HudMsg, HudState};
 pub use onboarding::{Onboarding, Permission, PermissionState};
 pub use state::{
     DeviceKind, Devices, HudMode, KeysPreferences, MemoryPreferences, Msg, PhoneCameraUi, Platform,
-    PreferenceStore, Recorder, RecorderPreferences, SavedTake, SourceChoice, SourceTab,
-    SurfaceItem, SurfaceThumb, qr_modules,
+    PreferenceStore, Recorder, RecorderPreferences, SavedTake, SourceChoice, SurfaceItem,
+    SurfaceThumb, qr_modules,
 };

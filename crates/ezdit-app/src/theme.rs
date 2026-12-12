@@ -276,6 +276,13 @@ pub fn blur_color() -> (Color, Color) {
     (p.lane_blur, p.accent_blur)
 }
 
+/// The `(bed, accent)` colour pair for camera fullscreen blocks (the webcam hue).
+#[must_use]
+pub fn camera_focus_color() -> (Color, Color) {
+    let p = palette();
+    (p.lane_webcam, p.accent_webcam)
+}
+
 /// The `(bed, accent)` colour pair for caption blocks.
 #[must_use]
 pub fn caption_color() -> (Color, Color) {

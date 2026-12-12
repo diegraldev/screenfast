@@ -278,6 +278,37 @@ impl Shared {
     }
 }
 
+/// Owns the portal session for one take and closes it explicitly on drop.
+///
+/// ashpd caches one process-wide D-Bus connection and `Session`'s `Drop` does not send the
+/// portal `Close` method — dropping the proxy and runtime therefore left the previous session
+/// alive on the desktop side, tied to the still-open connection. The next take's `Start` then
+/// reattached to that live session and the system screen-sharing dialog never appeared again.
+/// Closing explicitly (while the runtime that owns the connection is still up) ends the session
+/// server-side, so every take negotiates a fresh one and the dialog shows every time.
+struct PortalSessionGuard {
+    runtime: tokio::runtime::Runtime,
+    _proxy: ashpd::desktop::screencast::Screencast,
+    session: ashpd::desktop::Session<ashpd::desktop::screencast::Screencast>,
+}
+
+impl Drop for PortalSessionGuard {
+    fn drop(&mut self) {
+        match self.runtime.block_on(tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.session.close(),
+        )) {
+            Ok(Ok(())) => info!("portal screen-cast session closed"),
+            Ok(Err(error)) => {
+                warn!(%error, "the portal screen-cast session could not be closed cleanly");
+            }
+            Err(_) => {
+                warn!("timed out waiting for the portal screen-cast session to close");
+            }
+        }
+    }
+}
+
 /// Opens the portal, then runs the PipeWire loop until a stop request arrives.
 ///
 /// The Tokio runtime lives for the whole take: `zbus` keeps the portal session's connection alive
@@ -316,9 +347,16 @@ fn run(
         size,
         fd,
         cursor_mode: _,
-        _proxy,
-        _session,
+        _proxy: proxy,
+        _session: session,
     } = portal;
+    // Declared before the PipeWire objects below so it drops last on the success path, and on
+    // every early return after this point: the guard sends the portal `Close` (see its docs).
+    let portal_guard = PortalSessionGuard {
+        runtime,
+        _proxy: proxy,
+        session,
+    };
     let frame_rate = options.frame_rate;
     let clock = Arc::clone(&options.clock);
     let cursor = options.cursor;
@@ -526,8 +564,8 @@ fn run(
         "pipewire screen capture finished"
     );
     drop(shared);
-    drop((_proxy, _session));
-    drop(runtime);
+    // Sends the portal `Close`, then drops the proxy and runtime (see PortalSessionGuard).
+    drop(portal_guard);
 }
 
 /// Applies a negotiated PipeWire format to the shared capture state.

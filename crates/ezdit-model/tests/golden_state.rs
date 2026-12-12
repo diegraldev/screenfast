@@ -109,6 +109,7 @@ fn two_clips() -> Arc<Project> {
         captions: Vec::new(),
         zooms: None,
         blurs: None,
+        camera_focus: Vec::new(),
         keystrokes: None,
         keystroke_style: None,
         assets: None,

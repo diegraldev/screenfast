@@ -17,16 +17,17 @@
 //! export pipeline's `matte_source`; the controller keeps the offline processor out of the UI
 //! thread.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
 use ezdit_core::{AssetId, ClipId};
 use ezdit_ml::{
-    MatteInputFrame, MatteOptions, MatteProcessor, MatteProgress, MatteSmoothingOptions, MlError,
-    OnnxMatteProcessor, PrepareMatteOptions, PreparedMatte, ProjectMattes, prepare_matte_cache,
+    MATTE_MODEL_ID, MatteInputFrame, MatteOptions, MatteProcessor, MatteProgress,
+    MatteSmoothingOptions, MlError, ModelManager, OnnxMatteProcessor, PrepareMatteOptions,
+    PreparedMatte, ProjectMattes, prepare_matte_cache,
 };
 use ezdit_model::{Clip, ClipKind, Project};
 use thiserror::Error;
@@ -94,6 +95,39 @@ impl Default for MatteSettings {
             max_project_bytes: 192 * 1024 * 1024,
             smoothing: MatteSmoothingOptions::default(),
         }
+    }
+}
+
+/// Resolves matte settings for an app-data models folder.
+///
+/// The model path comes from `EZDIT_MATTE_MODEL` when set (development and
+/// packaged builds that ship the file), else from the verified registry
+/// download under `models_dir` ([`MATTE_MODEL_ID`]). `None` means background
+/// blur cannot run yet; callers must surface that (panel status + download),
+/// never silently render sharp.
+#[must_use]
+pub fn resolve_matte_settings(models_dir: &Path) -> MatteSettings {
+    let env_path = std::env::var_os("EZDIT_MATTE_MODEL")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty());
+    resolve_matte_settings_from(models_dir, env_path)
+}
+
+/// [`resolve_matte_settings`] with the env override supplied explicitly
+/// (tests pin both branches without mutating process env).
+#[must_use]
+fn resolve_matte_settings_from(models_dir: &Path, env_path: Option<PathBuf>) -> MatteSettings {
+    let model_path = env_path.or_else(|| {
+        ModelManager::new(models_dir)
+            .model_path(MATTE_MODEL_ID)
+            .ok()
+    });
+    if let Some(path) = &model_path {
+        tracing::debug!(model = %path.display(), "webcam matte model resolved");
+    }
+    MatteSettings {
+        model_path,
+        ..MatteSettings::default()
     }
 }
 
@@ -243,16 +277,35 @@ impl Drop for Worker {
     }
 }
 
+/// Per-clip matte state for the inspector's background-blur row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MatteClipStatus {
+    /// A cache is prepared and the clip renders blurred now.
+    Ready,
+    /// Segmentation is running; `Some(fraction)` once the worker reports.
+    Preparing(Option<f64>),
+    /// No model is installed, so blur cannot run until one is downloaded.
+    MissingModel,
+    /// The last preparation attempt failed; carries the actionable reason.
+    Failed(String),
+    /// Nothing requested (blur off, not prewarmed, model present).
+    Idle,
+}
+
 /// Reconciled webcam mattes for the preview, plus the offline export hook.
 pub struct MatteController {
     settings: MatteSettings,
     factory: Arc<dyn MatteProcessorFactory>,
-    caches: HashMap<ClipId, PreparedMatte>,
+    caches: HashMap<ClipId, Arc<PreparedMatte>>,
     signatures: HashMap<ClipId, ClipSignature>,
     worker: Option<Worker>,
     generation: u64,
     last_error: Option<String>,
     last_progress: Option<MatteProgress>,
+    /// Clips the current worker batch is segmenting.
+    pending: HashSet<ClipId>,
+    /// Latest failure per clip (cleared on the next attempt or success).
+    failed: HashMap<ClipId, String>,
 }
 
 impl MatteController {
@@ -277,13 +330,52 @@ impl MatteController {
             generation: 0,
             last_error: None,
             last_progress: None,
+            pending: HashSet::new(),
+            failed: HashMap::new(),
         }
     }
 
     /// The current cache snapshot, cheap to clone across threads.
     #[must_use]
     pub fn source(&self) -> ProjectMattes {
-        ProjectMattes::from_map(self.caches.clone())
+        ProjectMattes::from_shared(Arc::new(self.caches.clone()))
+    }
+
+    /// The resolved ONNX model path, when one is installed.
+    #[must_use]
+    pub fn model_path(&self) -> Option<&Path> {
+        self.settings.model_path.as_deref()
+    }
+
+    /// The resolved settings (model path included), for export workers that
+    /// must prepare mattes off the UI thread with identical configuration.
+    #[must_use]
+    pub fn settings(&self) -> &MatteSettings {
+        &self.settings
+    }
+
+    /// Inspector-facing state for one clip: ready, preparing, missing model,
+    /// failed (with reason), or idle.
+    #[must_use]
+    pub fn clip_status(&self, clip_id: &ClipId) -> MatteClipStatus {
+        if self.caches.contains_key(clip_id) {
+            return MatteClipStatus::Ready;
+        }
+        if self.pending.contains(clip_id) {
+            let progress = self
+                .last_progress
+                .as_ref()
+                .filter(|progress| &progress.clip_id == clip_id)
+                .map(|progress| progress.progress);
+            return MatteClipStatus::Preparing(progress);
+        }
+        if let Some(message) = self.failed.get(clip_id) {
+            return MatteClipStatus::Failed(message.clone());
+        }
+        if self.settings.model_path.is_none() {
+            return MatteClipStatus::MissingModel;
+        }
+        MatteClipStatus::Idle
     }
 
     /// `true` while a worker is preparing a clip.
@@ -357,12 +449,24 @@ impl MatteController {
         if let Some(worker) = self.worker.take() {
             worker.stop();
         }
+        // The superseded batch no longer counts as preparing; `start_worker`
+        // repopulates `pending` for the newest snapshot.
+        self.pending.clear();
         if plan.pending.is_empty() {
             return plan;
         }
         if self.settings.model_path.is_none() {
+            // Never fail silently: the panel reads `clip_status` and the
+            // shell toasts `last_error`, both driven by this branch.
+            tracing::warn!(
+                clips = plan.pending.len(),
+                "background blur requested but no webcam matte model is installed"
+            );
             self.last_error = Some(MatteError::ModelMissing.to_string());
             return plan;
+        }
+        for clip_id in &plan.pending {
+            self.failed.remove(clip_id);
         }
 
         let jobs: Vec<MatteJob> = self
@@ -417,6 +521,7 @@ impl MatteController {
         frames: Arc<dyn MatteFrameSource>,
         thread_name: &'static str,
     ) {
+        self.pending = jobs.iter().map(|job| job.clip_id.clone()).collect();
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let (tx, rx) = mpsc::channel();
@@ -476,7 +581,11 @@ impl MatteController {
                     handle: Some(handle),
                 });
             }
-            Err(error) => self.last_error = Some(error.to_string()),
+            Err(error) => {
+                tracing::warn!(%error, "background blur worker could not start");
+                self.pending.clear();
+                self.last_error = Some(error.to_string());
+            }
         }
     }
 
@@ -497,8 +606,15 @@ impl MatteController {
                         MatteEvent::Progress(progress) => {
                             self.last_progress = Some(progress.clone());
                         }
-                        MatteEvent::Ready(matte) => self.insert((**matte).clone()),
-                        MatteEvent::Failed { message, .. } => {
+                        MatteEvent::Ready(matte) => {
+                            self.pending.remove(matte.clip_id());
+                            self.failed.remove(matte.clip_id());
+                            self.insert((**matte).clone());
+                        }
+                        MatteEvent::Failed { clip_id, message } => {
+                            tracing::warn!(clip = %clip_id, %message, "webcam matte preparation failed");
+                            self.pending.remove(clip_id);
+                            self.failed.insert(clip_id.clone(), message.clone());
                             self.last_error = Some(message.clone());
                         }
                     }
@@ -513,6 +629,9 @@ impl MatteController {
         }
         if !finished {
             self.worker = Some(worker);
+        } else {
+            // The batch ended (finished or cancelled) without new work queued.
+            self.pending.clear();
         }
         events
     }
@@ -524,6 +643,8 @@ impl MatteController {
         }
         self.caches.clear();
         self.signatures.clear();
+        self.pending.clear();
+        self.failed.clear();
         self.last_error = None;
         self.last_progress = None;
     }
@@ -543,10 +664,18 @@ impl MatteController {
         cancel: &Arc<AtomicBool>,
         mut on_progress: impl FnMut(MatteProgress),
     ) -> Result<ProjectMattes, MatteError> {
+        let jobs = self.jobs(project);
+        if jobs.is_empty() {
+            // Nothing to segment: an absent model must not fail the export.
+            return Ok(ProjectMattes::default());
+        }
         if self.settings.model_path.is_none() {
+            tracing::warn!(
+                clips = jobs.len(),
+                "export requested background blur but no webcam matte model is installed"
+            );
             return Err(MatteError::ModelMissing);
         }
-        let jobs = self.jobs(project);
         let mut caches = Vec::with_capacity(jobs.len());
         for job in jobs {
             if cancel.load(Ordering::Relaxed) {
@@ -600,13 +729,13 @@ impl MatteController {
     fn insert(&mut self, matte: PreparedMatte) {
         let clip_id = matte.clip_id().clone();
         let bytes = matte.byte_len();
-        self.caches.insert(clip_id.clone(), matte);
+        self.caches.insert(clip_id.clone(), Arc::new(matte));
         // Keep the combined cache under budget by dropping the oldest clip that is no longer
         // current. The clip being inserted is always kept when it fits on its own.
         while self
             .caches
             .values()
-            .map(PreparedMatte::byte_len)
+            .map(|cache| cache.byte_len())
             .sum::<usize>()
             > self.settings.max_project_bytes
         {
@@ -952,6 +1081,182 @@ mod tests {
             .prepare_export(&project(true, 2.0), &*frames, &cancel, |_| {})
             .unwrap_err();
         assert!(matches!(error, MatteError::Cancelled));
+    }
+
+    struct FailingFactory;
+
+    impl MatteProcessorFactory for FailingFactory {
+        fn processor(&self, _offline: bool) -> Result<Box<dyn MatteProcessor>, MlError> {
+            Err(MlError::Matte {
+                message: "model file is corrupt".to_owned(),
+            })
+        }
+    }
+
+    fn wait_idle(controller: &mut MatteController) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            controller.poll();
+            if !controller.is_preparing() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("matte worker did not finish");
+    }
+
+    #[test]
+    fn missing_model_is_reported_in_status_and_last_error_never_silently() {
+        let mut controller = MatteController::new(MatteSettings::default());
+        let frames = Arc::new(FakeFrames::new());
+        let clip_id = ClipId::from("clip-webcam");
+        let plan = controller.reconcile(&project(true, 2.0), frames);
+        assert_eq!(plan.pending, vec![clip_id.clone()]);
+        assert!(
+            !controller.is_preparing(),
+            "no worker starts without a model"
+        );
+        assert_eq!(
+            controller.clip_status(&clip_id),
+            MatteClipStatus::MissingModel
+        );
+        let error = controller.last_error().expect("missing model surfaces");
+        assert!(error.contains("Install the webcam matte model"), "{error}");
+    }
+
+    #[test]
+    fn worker_failure_lands_in_per_clip_status() {
+        let settings = MatteSettings {
+            model_path: Some(PathBuf::from("/models/selfie.onnx")),
+            fps: 4.0,
+            mask_width: 64,
+            max_clip_bytes: 1024 * 1024,
+            max_project_bytes: 4 * 1024 * 1024,
+            ..MatteSettings::default()
+        };
+        let mut controller = MatteController::with_factory(settings, Arc::new(FailingFactory));
+        let frames = Arc::new(FakeFrames::new());
+        let clip_id = ClipId::from("clip-webcam");
+        controller.reconcile(&project(true, 2.0), frames);
+        wait_idle(&mut controller);
+        match controller.clip_status(&clip_id) {
+            MatteClipStatus::Failed(message) => {
+                assert!(message.contains("model file is corrupt"), "{message}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(controller.last_error().is_some());
+        assert!(controller.source().is_empty());
+    }
+
+    #[test]
+    fn ready_cache_reports_ready_status() {
+        let (mut controller, _, frames) = controller();
+        let clip_id = ClipId::from("clip-webcam");
+        controller.reconcile(&project(true, 2.0), frames.clone());
+        assert!(
+            matches!(
+                controller.clip_status(&clip_id),
+                MatteClipStatus::Preparing(_)
+            ),
+            "queued clip reports Preparing, got {:?}",
+            controller.clip_status(&clip_id)
+        );
+        wait(&mut controller);
+        assert_eq!(controller.clip_status(&clip_id), MatteClipStatus::Ready);
+    }
+
+    #[test]
+    fn export_without_blur_needs_no_model() {
+        let controller = MatteController::new(MatteSettings::default());
+        let frames = FakeFrames::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let source = controller
+            .prepare_export(&project(false, 2.0), &frames, &cancel, |_| {})
+            .expect("blur-off export must not require the model");
+        assert!(source.is_empty());
+    }
+
+    #[test]
+    fn resolve_settings_finds_the_registered_download() {
+        use std::io::Write;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ezdit-matte-resolve-{stamp}"));
+        std::fs::create_dir_all(&dir).expect("temp models dir");
+        let settings = resolve_matte_settings_from(&dir, None);
+        assert_eq!(settings.model_path, None, "empty dir has no model");
+
+        let model = dir.join("model.onnx");
+        let mut file = std::fs::File::create(&model).expect("model file");
+        file.set_len(462_352).expect("pinned size");
+        file.flush().expect("flush");
+        drop(file);
+        let settings = resolve_matte_settings_from(&dir, None);
+        assert_eq!(settings.model_path.as_deref(), Some(model.as_path()));
+
+        // The env override wins over the registry download.
+        let custom = dir.join("custom.onnx");
+        let settings = resolve_matte_settings_from(&dir, Some(custom.clone()));
+        assert_eq!(settings.model_path.as_deref(), Some(custom.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Full-chain check with the real ONNX model and real FFmpeg decode:
+    /// bundled ocean footage in, prepared alpha cache out. Ignored by
+    /// default (the model is not checked in); run with
+    /// `EZDIT_MATTE_MODEL=/path/to/model.onnx cargo test -p ezdit-app --lib real_onnx -- --ignored`.
+    #[test]
+    #[ignore = "needs a real ONNX matte model in EZDIT_MATTE_MODEL"]
+    fn real_onnx_prepares_a_cache_for_a_bundled_clip() {
+        let Ok(model_path) = std::env::var("EZDIT_MATTE_MODEL") else {
+            return;
+        };
+        let engine = Arc::new(ezdit_media::MediaEngine::new(Default::default()));
+        let base = std::env::temp_dir().join(format!(
+            "ezdit-matte-e2e-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        crate::engines::ensure_bundled_backgrounds_registered(&engine, &base)
+            .expect("bundled clip registered");
+
+        let settings = MatteSettings {
+            model_path: Some(PathBuf::from(model_path)),
+            fps: 4.0,
+            mask_width: 64,
+            max_clip_bytes: 1024 * 1024,
+            max_project_bytes: 4 * 1024 * 1024,
+            ..MatteSettings::default()
+        };
+        let mut controller = MatteController::new(settings);
+        let frames: Arc<dyn MatteFrameSource> =
+            Arc::new(crate::engines::EngineMatteFrames::new(Arc::clone(&engine)));
+        let mut project = project(true, 2.0);
+        for track in &mut project.tracks {
+            for clip in &mut track.clips {
+                clip.media_id = Some(AssetId::from("bg-vid-aurora-flow"));
+            }
+        }
+        controller.reconcile(&project, frames);
+        wait(&mut controller);
+
+        let clip_id = ClipId::from("clip-webcam");
+        assert_eq!(controller.clip_status(&clip_id), MatteClipStatus::Ready);
+        let source = controller.source();
+        let cache = source.get(&clip_id).expect("prepared cache");
+        assert!(!cache.is_empty());
+        let frame = cache.frame_at(0.0).expect("first matte frame");
+        assert_eq!(
+            frame.alpha.len(),
+            frame.width as usize * frame.height as usize,
+            "alpha buffer matches its dimensions"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

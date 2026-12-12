@@ -141,6 +141,24 @@ pub fn write_camera(
     target.velocity_x = 0.0;
     target.velocity_y = 0.0;
     target.velocity_scale = 0.0;
+    // Keyframed cameras are flat: clear any zoom-effect channels a reused
+    // camera struct may still hold from a previous frame.
+    target.tilt_x = 0.0;
+    target.tilt_y = 0.0;
+    target.tilt_z = 0.0;
+    target.perspective = 0.0;
+    target.window_offset_x = 0.0;
+    target.window_offset_y = 0.0;
+    target.window_lift = 0.0;
+    target.shadow_offset_x = 0.0;
+    target.shadow_offset_y = 0.0;
+    target.shadow_lift = 0.0;
+    target.bg_offset_x = 0.0;
+    target.bg_offset_y = 0.0;
+    target.bg_scale = 1.0;
+    target.bg_blur_boost = 0.0;
+    target.lens_distortion = 0.0;
+    target.lens_vignette = 0.0;
 
     if let Some(previous_time) = previous_time
         && previous_time < time

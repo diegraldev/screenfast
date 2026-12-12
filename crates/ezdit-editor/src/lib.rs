@@ -26,12 +26,13 @@ pub use commit::{commit_placement, commit_timeline_project};
 pub use media::{FilmstripData, FilmstripFrame, MEDIA_ASSET_DRAG_TYPE, WaveformData};
 pub use media_counts::{MediaAsset, MediaCounts, MediaFilter, filter_media_assets, media_counts};
 pub use pending_ops::{
-    ClipMove, ResolvedTrackExtras, TrackExtras, ZoomPatch, add_caption, add_zoom, create_caption,
-    create_zoom_segment, default_zoom_spotlight, merge_caption, move_caption, move_clips,
-    move_track, move_zoom, read_track_extras, read_zooms, remove_caption, remove_clips,
-    remove_track, remove_zoom, ripple_delete_many, set_track_extras, split_caption,
-    split_clips_at_time, splittable_clips_at_time, trim_caption, trim_zoom, update_caption_text,
-    update_zoom,
+    ClipMove, ResolvedTrackExtras, TrackExtras, ZoomPatch, add_camera_focus, add_caption, add_zoom,
+    create_camera_focus_segment, create_caption, create_zoom_segment, default_zoom_spotlight,
+    merge_caption, move_camera_focus, move_caption, move_clips, move_track, move_zoom,
+    read_camera_focus, read_track_extras, read_zooms, remove_camera_focus, remove_caption,
+    remove_clips, remove_track, remove_zoom, ripple_delete_many, set_track_extras, split_caption,
+    split_clips_at_time, splittable_clips_at_time, trim_camera_focus, trim_caption, trim_zoom,
+    update_camera_focus, update_caption_text, update_zoom,
 };
 pub use placement::{
     AUDIO_CLIP_DURATION, IMAGE_CLIP_DURATION, MultiPlacementResult, PlacedClip, PlacementAsset,

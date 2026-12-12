@@ -12,11 +12,12 @@ use serde_json::{Value, json};
 
 use super::parse;
 use super::parse::{Args, CliError, usage};
-use super::{
-    Ctx, Globals, Outcome, enum_str, error, extra_object, obj_bool, obj_string, put_extra_object,
-};
+use super::{Ctx, Globals, Outcome, enum_str, error, extra_object, obj_bool, obj_string};
 
-const CAPTION_STYLE_KEY: &str = "cliCaptionStyle";
+/// Legacy key the CLI stored the caption default under before
+/// `ezdit_model::CAPTION_STYLE_KEY` existed; read as a fallback in
+/// `caption_style` and migrated on the next write.
+const CAPTION_STYLE_KEY: &str = ezdit_model::LEGACY_CAPTION_STYLE_KEY;
 
 // ---------------------------------------------------------------------------
 // Captions
@@ -165,7 +166,9 @@ fn caption_add(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
         end,
         text: text.clone(),
         words: spread_words(&text, start, end),
-        style: None,
+        // New captions inherit the project-wide default style, if one was
+        // picked globally (`captions style` with no captions yet).
+        style: ctx.project.caption_style(),
         extra: Default::default(),
     };
     let mut captions = ctx.project.captions.clone();
@@ -256,26 +259,31 @@ fn caption_remove(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
 fn caption_style(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
     let mut ctx = Ctx::load(globals)?;
 
-    // Current effective style: first caption's resolved style, else the stored
-    // CLI default, else the panel defaults.
-    let mut style = ctx.project.captions.first().map_or_else(
-        CaptionStyle::default,
-        crate::inspector::pure::resolve_caption_style,
-    );
-    if ctx.project.captions.is_empty()
-        && let Some(map) = extra_object(&ctx.project, CAPTION_STYLE_KEY)
-    {
-        if let Some(font) = obj_string(&map, "font") {
-            style.font = caption_font(&font).unwrap_or(style.font);
+    // Current effective style: the project-wide default, else the legacy CLI
+    // stored default, else the first caption's resolved style, else the
+    // panel defaults.
+    let mut style = ctx.project.caption_style().unwrap_or_else(|| {
+        let mut style = ctx.project.captions.first().map_or_else(
+            CaptionStyle::default,
+            crate::inspector::pure::resolve_caption_style,
+        );
+        if let Some(map) = extra_object(&ctx.project, CAPTION_STYLE_KEY) {
+            if let Some(font) = obj_string(&map, "font") {
+                style.font = caption_font(&font).unwrap_or(style.font);
+            }
+            if let Some(size) = map.get("size").and_then(Value::as_f64) {
+                style.size = size;
+            }
+            if let Some(position) = obj_string(&map, "position") {
+                style.position = caption_position(&position).unwrap_or(style.position);
+            }
+            if let Some(margin) = map.get("margin").and_then(Value::as_f64) {
+                style.margin = Some(margin);
+            }
+            style.highlight_word = obj_bool(&map, "highlightWord").unwrap_or(style.highlight_word);
         }
-        if let Some(size) = map.get("size").and_then(Value::as_f64) {
-            style.size = size;
-        }
-        if let Some(position) = obj_string(&map, "position") {
-            style.position = caption_position(&position).unwrap_or(style.position);
-        }
-        style.highlight_word = obj_bool(&map, "highlightWord").unwrap_or(style.highlight_word);
-    }
+        style
+    });
 
     let mut changed = false;
     if let Some(raw) = args.get("font") {
@@ -302,18 +310,24 @@ fn caption_style(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
         style.highlight_word = highlight;
         changed = true;
     }
+    let margin = parse::opt_f64(args, "margin")?;
+    if let Some(margin) = margin {
+        if !(0.0..=ezdit_model::MAX_EDGE_MARGIN).contains(&margin) {
+            return Err(usage("--margin must be between 0 and 200"));
+        }
+        style.margin = Some(margin);
+        changed = true;
+    }
 
     if changed {
         let mut project = ctx.project.clone();
-        if project.captions.is_empty() {
-            put_extra_object(
-                &mut project,
-                CAPTION_STYLE_KEY,
-                serde_json::to_value(&style).unwrap_or(Value::Null),
-            );
-        } else {
+        // Whatever was picked becomes the project-wide default, so captions
+        // added later inherit it (this also migrates the legacy CLI key).
+        project.set_caption_style(Some(style.clone()));
+        if !project.captions.is_empty() {
             // Position applies globally and clears drag overrides (GUI semantics);
-            // typography applies to every caption too.
+            // typography/margin apply to every caption too, each keeping its
+            // own anchor unless --position was given.
             if let Some(position) = position {
                 let arc = Arc::new(project.clone());
                 project = (*ezdit_model::ops::set_all_caption_positions(&arc, position)).clone();
@@ -323,6 +337,9 @@ fn caption_style(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
                 next_style.font = style.font;
                 next_style.size = style.size;
                 next_style.highlight_word = style.highlight_word;
+                if let Some(margin) = margin {
+                    next_style.margin = Some(margin);
+                }
                 if position.is_none() {
                     // Typography-only change keeps each caption's own position.
                     next_style.position =
@@ -332,6 +349,9 @@ fn caption_style(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
                 }
                 caption.style = Some(next_style);
             }
+            // set_all_caption_positions above re-seeds the default from the
+            // first caption; restore the full picked style (with margin).
+            project.set_caption_style(Some(style.clone()));
         }
         project.updated_at = ezdit_model::now_iso8601();
         ctx.save(project)?;
@@ -339,11 +359,12 @@ fn caption_style(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
 
     Ok(Outcome::new(
         format!(
-            "captions style: font={} size={} position={} highlightWord={}",
+            "captions style: font={} size={} position={} highlightWord={} margin={}",
             enum_str(&style.font),
             style.size,
             enum_str(&style.position),
-            style.highlight_word
+            style.highlight_word,
+            style.margin_value()
         ),
         json!({"style": serde_json::to_value(&style).unwrap_or(Value::Null)}),
     ))
@@ -664,6 +685,14 @@ fn key_style(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
         style.opacity = opacity;
         changed = true;
     }
+    if let Some(margin) = parse::opt_f64(args, "margin")? {
+        if !(0.0..=ezdit_model::MAX_EDGE_MARGIN).contains(&margin) {
+            return Err(usage("--margin must be between 0 and 200"));
+        }
+        patch.margin = Some(margin);
+        style.margin = Some(margin);
+        changed = true;
+    }
     let position = match args.get("position") {
         Some(raw) => {
             changed = true;
@@ -686,11 +715,12 @@ fn key_style(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
     }
     Ok(Outcome::new(
         format!(
-            "keys style: enabled={} position={} size={} opacity={}",
+            "keys style: enabled={} position={} size={} opacity={} margin={}",
             style.enabled,
             enum_str(&style.position),
             style.size,
-            style.opacity
+            style.opacity,
+            style.margin_value()
         ),
         json!({"style": serde_json::to_value(&style).unwrap_or(Value::Null)}),
     ))

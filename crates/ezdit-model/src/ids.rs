@@ -4,5 +4,6 @@
 //! one import path for the whole document model.
 
 pub use ezdit_core::{
-    AssetId, BlurBlockId, CaptionId, ClipId, KeystrokeId, MediaAssetId, ProjectId, TrackId, ZoomId,
+    AssetId, BlurBlockId, CameraFocusId, CaptionId, ClipId, KeystrokeId, MediaAssetId, ProjectId,
+    TrackId, ZoomId,
 };

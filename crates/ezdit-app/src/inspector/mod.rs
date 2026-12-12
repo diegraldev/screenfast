@@ -14,8 +14,9 @@
 use std::sync::Arc;
 
 use ezdit_model::{
-    BlurBlockId, Caption, CaptionId, CaptionPatch, Clip, ClipId, ClipKind, ClipPatch, KeystrokeId,
-    KeystrokeStylePatch, Project, TransformPatch, ZoomId, ZoomSegment,
+    BlurBlockId, CameraFocusId, CameraFocusPatch, CameraFocusSegment, Caption, CaptionId,
+    CaptionPatch, Clip, ClipId, ClipKind, ClipPatch, KeystrokeId, KeystrokeStylePatch, Project,
+    TransformPatch, ZoomId, ZoomSegment,
 };
 use rune::edit::TextEdit;
 use rune::tok::TextStyle;
@@ -142,6 +143,8 @@ pub enum ContextPanel {
     Zoom(ZoomId),
     /// A selected blur block.
     Blur(BlurBlockId),
+    /// A selected camera fullscreen segment.
+    CameraFocus(CameraFocusId),
     /// A selected caption.
     Caption(CaptionId),
     /// A selected keystroke chip.
@@ -156,6 +159,7 @@ impl ContextPanel {
             Self::Clip(id) => format!("clip-{}", id.as_str()),
             Self::Zoom(id) => format!("zoom-{}", id.as_str()),
             Self::Blur(id) => format!("blur-{}", id.as_str()),
+            Self::CameraFocus(id) => format!("camera-focus-{}", id.as_str()),
             Self::Caption(id) => format!("caption-{}", id.as_str()),
             Self::Keystroke(id) => format!("keystroke-{}", id.as_str()),
         }
@@ -168,6 +172,7 @@ impl ContextPanel {
             Self::Clip(_) => "CLIP",
             Self::Zoom(_) => "ZOOM",
             Self::Blur(_) => "BLUR",
+            Self::CameraFocus(_) => "CAMERA",
             Self::Caption(_) => "CAPTION",
             Self::Keystroke(_) => "KEYSTROKE",
         }
@@ -189,6 +194,8 @@ pub enum Section {
     Zoom,
     /// Selected zoom segment.
     ZoomSegment,
+    /// Selected camera fullscreen segment.
+    CameraFocusSegment,
     /// Captions.
     Captions,
     /// Keystroke overlay.
@@ -205,13 +212,14 @@ pub enum Section {
 
 impl Section {
     /// Every card, in display order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Transform,
         Self::Appearance,
         Self::Webcam,
         Self::Cursor,
         Self::Zoom,
         Self::ZoomSegment,
+        Self::CameraFocusSegment,
         Self::Captions,
         Self::Keys,
         Self::Blur,
@@ -230,6 +238,7 @@ impl Section {
             Self::Cursor => "cursor",
             Self::Zoom => "zoom",
             Self::ZoomSegment => "zoom-segment",
+            Self::CameraFocusSegment => "camera-focus-segment",
             Self::Captions => "captions",
             Self::Keys => "keys",
             Self::Blur => "blur",
@@ -249,6 +258,7 @@ impl Section {
             Self::Cursor => "CURSOR",
             Self::Zoom => "ZOOM",
             Self::ZoomSegment => "ZOOM SEGMENT",
+            Self::CameraFocusSegment => "CAMERA FULLSCREEN",
             Self::Captions => "CAPTIONS",
             Self::Keys => "KEYS",
             Self::Blur => "BLUR / REDACTION",
@@ -267,6 +277,7 @@ impl Section {
             Self::Webcam => &icons::Video,
             Self::Cursor => &icons::Pointer,
             Self::Zoom | Self::ZoomSegment => &icons::ZoomIn,
+            Self::CameraFocusSegment => &icons::Maximize,
             Self::Captions => &icons::Captions,
             Self::Keys => &icons::Keyboard,
             Self::Blur => &icons::Eye,
@@ -300,6 +311,8 @@ pub struct InspectorUi {
     pub selected_caption: Option<CaptionId>,
     /// Selected blur block.
     pub selected_blur: Option<BlurBlockId>,
+    /// Selected camera fullscreen segment.
+    pub selected_camera_focus: Option<CameraFocusId>,
     /// Selected keystroke chip.
     pub selected_keystroke: Option<KeystrokeId>,
     /// Transient text buffer for the selected caption.
@@ -345,6 +358,7 @@ impl InspectorUi {
             selected_zoom: None,
             selected_caption: None,
             selected_blur: None,
+            selected_camera_focus: None,
             selected_keystroke: None,
             caption_edit: TextEdit::new(""),
             caption_edit_id: None,
@@ -382,6 +396,24 @@ impl InspectorUi {
     pub fn close_context(&mut self) {
         self.context = None;
     }
+}
+
+/// What the webcam card shows under the Background blur controls.
+///
+/// The shell computes this from its matte controller and model download
+/// state; scratch/test hosts report [`BlurStatus::Ready`] by default.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BlurStatus {
+    /// Matte ready (or nothing to prepare): render nothing extra.
+    Ready,
+    /// Segmentation running; fraction `0..=1` when known.
+    Preparing(f64),
+    /// No matte model installed: offer the one-click download.
+    MissingModel,
+    /// Model download running; fraction `0..=1`.
+    Downloading(f64),
+    /// Preparation failed; carries the actionable reason.
+    Failed(String),
 }
 
 /// Everything the inspector needs from the application.
@@ -468,6 +500,32 @@ pub trait Host: 'static {
         self.commit(label, next);
     }
 
+    /// Adds a camera fullscreen segment.
+    fn add_camera_focus(&mut self, label: &'static str, segment: CameraFocusSegment) {
+        let project = self.project_arc();
+        let next = ezdit_model::add_camera_focus(&project, segment);
+        self.commit(label, next);
+    }
+
+    /// Patches one camera fullscreen segment.
+    fn edit_camera_focus(
+        &mut self,
+        label: &'static str,
+        id: &CameraFocusId,
+        patch: CameraFocusPatch,
+    ) {
+        let project = self.project_arc();
+        let next = ezdit_model::edit_camera_focus(&project, id, patch);
+        self.commit(label, next);
+    }
+
+    /// Removes a camera fullscreen segment.
+    fn remove_camera_focus(&mut self, label: &'static str, id: &CameraFocusId) {
+        let project = self.project_arc();
+        let next = ezdit_model::remove_camera_focus(&project, id);
+        self.commit(label, next);
+    }
+
     /// Replaces the keystroke lane.
     fn set_keystrokes(&mut self, label: &'static str, chips: Vec<ezdit_model::KeystrokeChip>) {
         let project = self.project_arc();
@@ -488,6 +546,22 @@ pub trait Host: 'static {
         let project = self.project_arc();
         let next = ezdit_model::set_all_caption_positions(&project, position);
         self.commit("Caption position", next);
+    }
+
+    /// Applies one caption style to **every** caption and stores it as the
+    /// project-wide default (the general Captions card). One undo entry.
+    fn set_all_caption_style(&mut self, style: ezdit_model::CaptionStyle) {
+        let project = self.project_arc();
+        let next = ezdit_model::set_all_caption_style(&project, style);
+        self.commit("Caption style", next);
+    }
+
+    /// Applies one caption preset look to **every** caption and stores it as
+    /// the project-wide default (the general Captions card). One undo entry.
+    fn set_all_caption_preset(&mut self, preset: &'static ezdit_model::CaptionPreset) {
+        let project = self.project_arc();
+        let next = ezdit_model::apply_caption_preset_to_all(&project, preset);
+        self.commit("Caption preset", next);
     }
 
     /// Moves every keystroke chip to a global 9-point anchor, clearing per-chip drag
@@ -513,6 +587,19 @@ pub trait Host: 'static {
     /// Opens the captions dialog (the shell owns Whisper and the worker).
     /// No-op by default.
     fn open_captions(&mut self) {}
+
+    /// Background-blur readiness for the webcam card. The shell overrides
+    /// this with its matte controller + download state; default is ready.
+    fn background_blur_status(&self, _clip: &Clip) -> BlurStatus {
+        BlurStatus::Ready
+    }
+
+    /// Downloads the webcam matte model when missing, or retries matte
+    /// preparation when a clip failed. No-op by default.
+    fn download_matte_model(&mut self) {}
+
+    /// Cancels an in-flight matte model download. No-op by default.
+    fn cancel_matte_download(&mut self) {}
 }
 
 fn first_screen_clip(project: &Project) -> Option<&Clip> {
@@ -540,6 +627,9 @@ pub(crate) fn context_is_live<S: Host>(state: &S, context: &ContextPanel) -> boo
             .unwrap_or_default()
             .iter()
             .any(|block| &block.id == id),
+        ContextPanel::CameraFocus(id) => {
+            project.camera_focus.iter().any(|segment| &segment.id == id)
+        }
         ContextPanel::Caption(id) => project.captions.iter().any(|caption| &caption.id == id),
         ContextPanel::Keystroke(id) => project
             .keystrokes
@@ -660,6 +750,16 @@ fn context_options<S: Host>(state: &S, context: &ContextPanel) -> El {
                 .cloned()
             {
                 body = body.child(sections::blur::item(state, &block));
+            }
+        }
+        ContextPanel::CameraFocus(id) => {
+            if let Some(segment) = project
+                .camera_focus
+                .iter()
+                .find(|segment| &segment.id == id)
+                .cloned()
+            {
+                body = body.child(sections::camera_focus_segment::view(state, &segment));
             }
         }
         ContextPanel::Caption(id) => {
@@ -841,6 +941,7 @@ mod tests {
         store: Store,
         ui: InspectorUi,
         playhead: f64,
+        blur_status: BlurStatus,
     }
 
     impl TestApp {
@@ -849,6 +950,7 @@ mod tests {
                 store: Store::new(project),
                 ui: InspectorUi::new(),
                 playhead: 4.0,
+                blur_status: BlurStatus::Ready,
             }
         }
     }
@@ -897,6 +999,10 @@ mod tests {
 
         fn end_gesture(&mut self) {
             self.store.commit_transaction();
+        }
+
+        fn background_blur_status(&self, _clip: &Clip) -> BlurStatus {
+            self.blur_status.clone()
         }
     }
 
@@ -1052,6 +1158,39 @@ mod tests {
             Some(ezdit_model::MaskShape::Square)
         );
         assert_eq!(rt.state.store.history_len(), 1);
+    }
+
+    #[test]
+    fn webcam_card_offers_model_download_when_blur_model_is_missing() {
+        let mut rt = runtime(screen());
+        select_clip(&mut rt, "clip-webcam", ClipGroup::Look);
+        // Ready: no status row, no download affordance.
+        assert!(rt.find("webcam/blur/download").is_none());
+
+        rt.update(|app, _| {
+            app.blur_status = BlurStatus::MissingModel;
+        });
+        rt.frame(0.04);
+        assert!(
+            rt.find("webcam/blur/download").is_some(),
+            "missing matte model must offer a one-click download in the panel"
+        );
+
+        rt.update(|app, _| {
+            app.blur_status = BlurStatus::Downloading(0.5);
+        });
+        rt.frame(0.06);
+        assert!(rt.find("webcam/blur/download-cancel").is_some());
+        assert!(rt.find("webcam/blur/download").is_none());
+
+        rt.update(|app, _| {
+            app.blur_status = BlurStatus::Failed("model file is corrupt".to_owned());
+        });
+        rt.frame(0.08);
+        assert!(
+            rt.find("webcam/blur/retry").is_some(),
+            "a failed matte must surface its reason with a retry"
+        );
     }
 
     #[test]
@@ -1306,6 +1445,94 @@ mod tests {
     }
 
     #[test]
+    fn webcam_card_has_no_border_or_shape_transitions_and_adds_camera_fullscreen() {
+        let mut rt = runtime(screen());
+        select_clip(&mut rt, "clip-webcam", ClipGroup::Look);
+        for gone in ["webcam/border", "webcam/border-color", "webcam/transition"] {
+            assert!(
+                rt.find(gone).is_none(),
+                "{gone} must be gone from the webcam card"
+            );
+        }
+        assert!(
+            rt.find("action/Camera Fullscreen").is_some(),
+            "the prominent Camera Fullscreen action renders"
+        );
+        assert!(
+            rt.find("webcam/shadow").is_some(),
+            "the shadow slider stays"
+        );
+        assert!(
+            rt.find("webcam/blur-strength").is_some(),
+            "background blur controls stay"
+        );
+
+        tap(&mut rt, "action/Camera Fullscreen");
+        let segments = rt.state.store.project().camera_focus.clone();
+        assert_eq!(segments.len(), 1, "one segment added at the playhead");
+        assert!(
+            (segments[0].start - 4.0).abs() < 1e-9,
+            "starts at the playhead"
+        );
+        assert!(
+            (segments[0].end - segments[0].start - 3.0).abs() < 1e-9,
+            "3.0s long"
+        );
+        assert_eq!(segments[0].transition_in, 0.45);
+        assert_eq!(segments[0].transition_out, 0.45);
+        assert_eq!(rt.state.store.history_len(), 1, "one undo entry");
+        assert!(
+            rt.find("section/camera-focus-segment").is_some(),
+            "adding selects the segment and opens its contextual card"
+        );
+        assert!(rt.find("camera-focus/start").is_some());
+        assert!(rt.find("camera-focus/end").is_some());
+        assert!(rt.find("camera-focus/transition").is_some());
+    }
+
+    #[test]
+    fn webcam_camera_focus_list_row_opens_the_segment_card() {
+        let mut project = create_demo_project();
+        let segment = pure::create_camera_focus_segment(2.0);
+        let id = segment.id.clone();
+        project.camera_focus = vec![segment];
+        let mut rt = runtime(TestApp::new(project));
+        select_clip(&mut rt, "clip-webcam", ClipGroup::Look);
+        tap(&mut rt, &format!("webcam/camera-focus/{id}"));
+        assert_eq!(rt.state.ui.selected_camera_focus.as_ref(), Some(&id));
+        assert!(rt.find("section/camera-focus-segment").is_some());
+    }
+
+    #[test]
+    fn camera_focus_transition_edit_and_delete_are_undoable() {
+        let mut project = create_demo_project();
+        let segment = pure::create_camera_focus_segment(2.0);
+        let id = segment.id.clone();
+        project.camera_focus = vec![segment];
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.selected_camera_focus = Some(id.clone());
+            app.ui.open_context(ContextPanel::CameraFocus(id));
+        });
+        rt.frame(0.02);
+        assert!(rt.find("camera-focus/transition").is_some());
+
+        drag(&mut rt, "camera-focus/transition", -60.0);
+        let segments = rt.state.store.project().camera_focus.clone();
+        assert!(
+            segments[0].transition_in < 0.45,
+            "transition shortened: {}",
+            segments[0].transition_in
+        );
+        assert_eq!(segments[0].transition_out, segments[0].transition_in);
+        assert_eq!(rt.state.store.history_len(), 1, "one gesture, one entry");
+
+        tap(&mut rt, "action/Delete camera fullscreen");
+        assert!(rt.state.store.project().camera_focus.is_empty());
+        assert_eq!(rt.state.store.history_len(), 2);
+    }
+
+    #[test]
     fn zoom_segment_edit_and_delete_are_undoable() {
         let mut project = create_demo_project();
         let segment = pure::create_zoom_segment(4.0, 2.0, 1.25);
@@ -1436,6 +1663,101 @@ mod tests {
             Some(ezdit_model::CaptionFont::Serif)
         );
         assert_eq!(rt.state.store.history_len(), 1);
+    }
+
+    #[test]
+    fn caption_general_style_applies_to_all_captions_and_the_default() {
+        let mut project = create_demo_project();
+        project.captions = vec![pure::create_caption(1.0), pure::create_caption(3.0)];
+        // The second caption carries a stale per-caption override: a global
+        // edit must overwrite it, not leave it behind.
+        project.captions[1].style = Some(CaptionStyle {
+            size: 99.0,
+            ..CaptionStyle::default()
+        });
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.left_tab = LeftTab::Text;
+            app.ui.close_context();
+        });
+        rt.frame(0.02);
+        assert!(
+            rt.find("captions/margin").is_some(),
+            "the general card exposes space-from-border"
+        );
+
+        tap(&mut rt, "captions/font/1");
+        let project = rt.state.store.project();
+        assert!(
+            project
+                .captions
+                .iter()
+                .all(|caption| caption.style.as_ref().map(|s| s.font)
+                    == Some(ezdit_model::CaptionFont::Serif)),
+            "every caption took the global font"
+        );
+        assert_eq!(
+            project.caption_style().map(|style| style.font),
+            Some(ezdit_model::CaptionFont::Serif),
+            "the project default follows"
+        );
+        assert_eq!(rt.state.store.history_len(), 1, "one undo entry");
+
+        tap(&mut rt, "captions/preset/saas-card");
+        let project = rt.state.store.project();
+        assert!(
+            project.captions.iter().all(|caption| caption
+                .style
+                .as_ref()
+                .and_then(|style| style.background_color.as_deref())
+                == Some("#0f172a")),
+            "every caption took the global preset"
+        );
+        assert_eq!(rt.state.store.history_len(), 2);
+
+        // A caption added now inherits the global default look.
+        tap(&mut rt, "action/Add caption");
+        let project = rt.state.store.project();
+        let added = project.captions.last().expect("caption added");
+        assert_eq!(
+            added
+                .style
+                .as_ref()
+                .and_then(|s| s.background_color.as_deref()),
+            Some("#0f172a"),
+            "new captions inherit the project default"
+        );
+    }
+
+    #[test]
+    fn keystroke_margin_slider_updates_overlay_style() {
+        let mut project = create_demo_project();
+        let chip = pure::create_keystroke(2.0);
+        project.keystrokes = Some(vec![chip]);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.left_tab = LeftTab::Text;
+            app.ui.close_context();
+        });
+        rt.frame(0.02);
+        assert!(
+            rt.find("keys/margin").is_some(),
+            "keys margin slider renders"
+        );
+        drag(&mut rt, "keys/margin", 40.0);
+        let style = rt
+            .state
+            .store
+            .project()
+            .keystroke_style
+            .clone()
+            .expect("overlay style stored");
+        let margin = style.margin.expect("margin written");
+        assert!(
+            margin > 32.0 && margin <= 200.0,
+            "drag raised the margin from its 32px default, got {margin}"
+        );
+        assert_eq!(rt.state.store.history_len(), 1, "one gesture, one entry");
     }
 
     #[test]
@@ -1618,33 +1940,59 @@ mod tests {
     }
 
     #[test]
-    fn background_preset_is_one_entry() {
-        let mut rt = runtime(screen());
+    fn background_rgb_sliders_edit_hex_and_clear_legacy_preset() {
+        let mut project = create_demo_project();
+        project.background.from = "#102030".to_owned();
+        project.background.to = "#405060".to_owned();
+        project.background.preset = Some(ezdit_model::GradientPreset::Aurora);
+        let mut rt = runtime(TestApp::new(project));
         show_project_group(&mut rt, ProjectGroup::Look);
-        tap(&mut rt, "background/preset/Sage");
+
+        // Gradient presets, the motion picker and the swatch row are gone;
+        // start/end colours are RGB sliders (0-255 per channel) instead.
+        for gone in [
+            "background/preset/Sage",
+            "background/motion",
+            "background/from/#151513",
+            "background/to/#f2efe9",
+        ] {
+            assert!(rt.find(gone).is_none(), "{gone} must be gone");
+        }
+        for present in [
+            "background/from/r",
+            "background/from/g",
+            "background/from/b",
+            "background/to/r",
+            "background/to/g",
+            "background/to/b",
+        ] {
+            assert!(rt.find(present).is_some(), "{present} slider is present");
+        }
+
+        // Scrubbing Start R by +40pt adds 10 (dx/4, step 1): #10 -> #1a.
+        drag(&mut rt, "background/from/r", 40.0);
         let background = &rt.state.store.project().background;
-        assert_eq!(background.from.to_lowercase(), "#0e2a24");
-        assert_eq!(background.to.to_lowercase(), "#070b12");
-        assert_eq!(rt.state.store.history_len(), 1);
+        assert_eq!(background.from.to_lowercase(), "#1a2030");
+        assert_eq!(
+            background.preset, None,
+            "editing an RGB channel clears the legacy preset"
+        );
+        assert_eq!(rt.state.store.history_len(), 1, "one drag, one entry");
     }
 
     #[test]
-    fn gradient_swatches_fit_and_never_overlap() {
+    fn background_rgb_sliders_fit_inside_the_card() {
         let mut rt = runtime(screen());
         show_project_group(&mut rt, ProjectGroup::Look);
-        let first = rect(&rt, "background/from/#151513").expect("Graphite swatch");
-        let last = rect(&rt, "background/from/#f2efe9").expect("Bone swatch");
+        let first = rect(&rt, "background/from/r").expect("start R slider");
+        let last = rect(&rt, "background/to/b").expect("end B slider");
         assert!(
             first[0] >= 0.0 && last[0] + last[2] <= DEFAULT_WIDTH,
-            "swatches stay inside the card ({first:?} … {last:?})"
+            "RGB sliders stay inside the card ({first:?} … {last:?})"
         );
         assert!(
-            last[0] >= first[0] + first[2] - 0.5,
-            "swatches never overlap ({first:?} and {last:?})"
-        );
-        assert!(
-            (first[2] - 22.0).abs() < 0.6 && (first[3] - 22.0).abs() < 0.6,
-            "each swatch keeps its 22 pt ring-and-fill box, got {first:?}"
+            last[1] >= first[1] + first[3] - 0.5,
+            "the end-colour sliders sit below the start-colour ones"
         );
     }
 

@@ -2,8 +2,10 @@
 
 use crate::{RenderError, RenderTarget};
 
-/// Number of dual-Kawase blur levels, matching the web compositor.
-pub(crate) const BLUR_LEVELS: usize = 3;
+/// Blur-pyramid targets for the background blur chain: half, quarter, eighth and
+/// sixteenth resolution levels plus a second half-resolution target that holds the
+/// shallower of the two results blended for fractional blur depths.
+pub(crate) const BLUR_LEVELS: usize = 5;
 
 /// An owned offscreen colour target.
 pub struct OffscreenTarget {
@@ -207,7 +209,7 @@ pub(crate) struct TargetSet {
     pub scene: OffscreenTarget,
     /// The scene after post-processing plus burned-in overlays, before the final present.
     pub overlay: OffscreenTarget,
-    /// Half, quarter and eighth resolution blur levels.
+    /// Half, quarter, eighth, sixteenth and a second half-resolution blur-pyramid target.
     pub blur: Vec<OffscreenTarget>,
 }
 
@@ -216,17 +218,13 @@ impl TargetSet {
         let scene = OffscreenTarget::new(device, width, height, wgpu::TextureFormat::Rgba8Unorm)?;
         let overlay = OffscreenTarget::new(device, width, height, wgpu::TextureFormat::Rgba8Unorm)?;
         let mut blur = Vec::with_capacity(BLUR_LEVELS);
-        let mut level_width = (width / 2).max(1);
-        let mut level_height = (height / 2).max(1);
-        for _ in 0..BLUR_LEVELS {
+        for divisor in [2, 4, 8, 16, 2] {
             blur.push(OffscreenTarget::new(
                 device,
-                level_width,
-                level_height,
+                (width / divisor).max(1),
+                (height / divisor).max(1),
                 wgpu::TextureFormat::Rgba8Unorm,
             )?);
-            level_width = (level_width / 2).max(1);
-            level_height = (level_height / 2).max(1);
         }
         Ok(Self {
             scene,
@@ -269,6 +267,9 @@ mod tests {
         assert_eq!(targets.blur.len(), BLUR_LEVELS);
         assert_eq!(targets.blur[0].width, 32);
         assert_eq!(targets.blur[2].width, 8);
+        assert_eq!(targets.blur[3].width, 4);
+        // The fifth target is the second half-resolution slot used by the blend.
+        assert_eq!(targets.blur[4].width, 32);
     }
 
     #[test]

@@ -72,7 +72,8 @@
           "position": "bottom",
           "highlightWord": false,
           "fontFamily": "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif",
-          "fontWeight": 600
+          "fontWeight": 600,
+          "margin": 48
         },
         {
           "font": "sans",
@@ -80,7 +81,8 @@
           "position": "bottom",
           "highlightWord": false,
           "fontFamily": "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif",
-          "fontWeight": 600
+          "fontWeight": 600,
+          "margin": 24
         },
         {
           "font": "sans",
@@ -88,7 +90,8 @@
           "position": "bottom",
           "highlightWord": false,
           "fontFamily": "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif",
-          "fontWeight": 600
+          "fontWeight": 600,
+          "margin": 32
         }
       ],
       "defaults": {
@@ -97,7 +100,8 @@
         "position": "bottom",
         "highlightWord": true,
         "fontFamily": "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif",
-        "fontWeight": 600
+        "fontWeight": 600,
+        "margin": 48
       }
     }
   },
@@ -178,7 +182,7 @@
               "width": 105
             },
             {
-              "text": "\u2026",
+              "text": "…",
               "start": 2.2,
               "end": 2.2,
               "wordIndex": -1,
@@ -231,7 +235,8 @@
             "position": "bottom",
             "highlightWord": true,
             "fontFamily": "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif",
-            "fontWeight": 600
+            "fontWeight": 600,
+            "margin": 48
           },
           "lines": [
             {
@@ -265,7 +270,7 @@
             }
           ],
           "x": 758.4,
-          "y": 730.8,
+          "y": 769.2,
           "width": 403.2,
           "height": 78.96000000000001,
           "paddingX": 23.1,
@@ -303,7 +308,8 @@
             "position": "bottom",
             "highlightWord": true,
             "fontFamily": "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif",
-            "fontWeight": 600
+            "fontWeight": 600,
+            "margin": 48
           },
           "lines": [
             {
@@ -337,7 +343,7 @@
             }
           ],
           "x": 758.4,
-          "y": 822.72,
+          "y": 861.12,
           "width": 403.2,
           "height": 78.96000000000001,
           "paddingX": 23.1,
@@ -375,7 +381,8 @@
             "position": "bottom",
             "highlightWord": true,
             "fontFamily": "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif",
-            "fontWeight": 600
+            "fontWeight": 600,
+            "margin": 48
           },
           "lines": [
             {
@@ -409,7 +416,7 @@
             }
           ],
           "x": 758.4,
-          "y": 914.6400000000001,
+          "y": 953.04,
           "width": 403.2,
           "height": 78.96000000000001,
           "paddingX": 23.1,

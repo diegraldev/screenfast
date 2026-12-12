@@ -7,11 +7,12 @@
 //! spawns it on a worker thread from [`Msg::Import`] and drives [`YoutubeState::tick`],
 //! [`YoutubeState::complete`] and [`YoutubeState::fail`] from the worker events.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use rune::edit::TextEdit;
 use rune::tok::TextStyle;
-use rune::{El, col, el, row, text};
+use rune::{El, Transition, col, el, row, text};
 
 use crate::theme::palette;
 use crate::ui::{self, Size, Variant};
@@ -57,6 +58,103 @@ impl Mode {
     }
 }
 
+/// The `yt-dlp` stage a progress update belongs to, shown as the floating
+/// card's title line so a long download reads as steps, not a frozen bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stage {
+    /// Resolving the page and picking formats (`[youtube]`/`[info]` lines).
+    #[default]
+    FetchingInfo,
+    /// A video stream is downloading.
+    DownloadingVideo,
+    /// An audio stream is downloading (or the whole audio-only download).
+    DownloadingAudio,
+    /// A stream of unknown kind is downloading.
+    Downloading,
+    /// Video and audio are being merged (`[Merger]`).
+    Merging,
+    /// Audio is being extracted to M4A (`[ExtractAudio]`).
+    ExtractingAudio,
+    /// The file landed and is being probed/registered with the media engine.
+    Importing,
+}
+
+impl Stage {
+    /// Human label ending in an ellipsis, ready for the card.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FetchingInfo => "Fetching info…",
+            Self::DownloadingVideo => "Downloading video…",
+            Self::DownloadingAudio => "Downloading audio…",
+            Self::Downloading => "Downloading…",
+            Self::Merging => "Merging video and audio…",
+            Self::ExtractingAudio => "Extracting audio…",
+            Self::Importing => "Importing…",
+        }
+    }
+}
+
+/// One coalesced progress snapshot from the download worker: the *overall*
+/// ratio (segment-aware, monotonic) plus the live stage/speed/ETA/sizes of
+/// the stream currently downloading. Produced by [`YoutubeProgressTracker`]
+/// in the worker and rendered by both the dialog body and the floating card.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProgressUpdate {
+    /// Overall completed fraction (`0..=1`); downloads span `0..0.9` so the
+    /// merging/importing tail stays visible instead of pinning at 100%.
+    pub ratio: Option<f64>,
+    /// Current stage.
+    pub stage: Stage,
+    /// Stage label (kept in sync with `stage.label()` by the tracker).
+    pub message: String,
+    /// Download speed in bytes per second, when `yt-dlp` reports one.
+    pub speed_bps: Option<f64>,
+    /// Estimated seconds for the whole download to finish.
+    pub eta_seconds: Option<f64>,
+    /// Bytes downloaded across the streams seen so far.
+    pub downloaded_bytes: Option<u64>,
+    /// Bytes expected across the streams seen so far.
+    pub total_bytes: Option<u64>,
+}
+
+impl ProgressUpdate {
+    fn new(stage: Stage) -> Self {
+        Self {
+            ratio: None,
+            stage,
+            message: stage.label().to_owned(),
+            speed_bps: None,
+            eta_seconds: None,
+            downloaded_bytes: None,
+            total_bytes: None,
+        }
+    }
+}
+
+/// Whether `next` is worth sending to the UI after `prev` was sent
+/// `secs_since` seconds ago: immediately on a stage change or a half-percent
+/// step, otherwise at most four times a second. This is the coalescing that
+/// keeps the floating card silky without rebuilding the shell per line of
+/// `yt-dlp` output (which can arrive many times a second on fast links).
+#[must_use]
+pub fn should_emit_progress(prev: &ProgressUpdate, next: &ProgressUpdate, secs_since: f64) -> bool {
+    if prev.stage != next.stage || prev.message != next.message {
+        return true;
+    }
+    let stepped = match (prev.ratio, next.ratio) {
+        (None, Some(_)) => true,
+        (Some(a), Some(b)) => (b - a).abs() >= 0.005,
+        _ => false,
+    };
+    if stepped {
+        // Still cap the rebuild rate at ~25 Hz for very fast downloads.
+        return secs_since >= 0.04
+            || (next.ratio.unwrap_or(0.0) - prev.ratio.unwrap_or(0.0)).abs() >= 0.02;
+    }
+    secs_since >= 0.25 && prev != next
+}
+
 /// Which stage the card is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Phase {
@@ -87,6 +185,16 @@ pub struct YoutubeState {
     pub progress: Option<f64>,
     /// Current worker status line.
     pub message: String,
+    /// Current `yt-dlp` stage (fetching, downloading, merging, …).
+    pub stage: Stage,
+    /// Live download speed in bytes per second.
+    pub speed_bps: Option<f64>,
+    /// Estimated seconds remaining for the whole download.
+    pub eta_seconds: Option<f64>,
+    /// Bytes downloaded across the streams seen so far.
+    pub downloaded_bytes: Option<u64>,
+    /// Bytes expected across the streams seen so far.
+    pub total_bytes: Option<u64>,
 }
 
 impl Default for YoutubeState {
@@ -107,6 +215,11 @@ impl YoutubeState {
             error: None,
             progress: None,
             message: String::from("Downloading…"),
+            stage: Stage::FetchingInfo,
+            speed_bps: None,
+            eta_seconds: None,
+            downloaded_bytes: None,
+            total_bytes: None,
         }
     }
 
@@ -124,6 +237,43 @@ impl YoutubeState {
         self.error = None;
         self.progress = None;
         self.message = String::from("Downloading…");
+        self.stage = Stage::FetchingInfo;
+        self.speed_bps = None;
+        self.eta_seconds = None;
+        self.downloaded_bytes = None;
+        self.total_bytes = None;
+    }
+
+    /// Whether the non-modal floating card should be on screen: while a
+    /// download runs in the background, and after a failure (so the retry
+    /// stays reachable after the error toast fades). A finished download
+    /// hides the card; the import toast confirms it instead.
+    #[must_use]
+    pub fn floating_visible(&self) -> bool {
+        // Only while the modal is closed: with it open, the card would sit
+        // unreachable behind the dialog scrim duplicating its body.
+        !self.open && matches!(self.phase, Phase::Downloading | Phase::Error)
+    }
+
+    /// One-line live detail for the progress cards: speed, sizes and ETA,
+    /// whichever pieces the last worker update carried.
+    #[must_use]
+    pub fn detail_line(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let (Some(downloaded), Some(total)) = (self.downloaded_bytes, self.total_bytes) {
+            parts.push(format!(
+                "{} / {}",
+                super::common::bytes(downloaded),
+                super::common::bytes(total)
+            ));
+        }
+        if let Some(speed) = self.speed_bps.filter(|speed| *speed > 0.0) {
+            parts.push(format_speed(speed));
+        }
+        if self.phase == Phase::Downloading {
+            parts.push(super::common::eta(self.eta_seconds));
+        }
+        parts.join(" · ")
     }
 
     /// Validates the URL field and, when it is a YouTube link, enters the downloading
@@ -135,7 +285,12 @@ impl YoutubeState {
                 self.phase = Phase::Downloading;
                 self.error = None;
                 self.progress = None;
-                self.message = String::from("Downloading…");
+                self.stage = Stage::FetchingInfo;
+                self.message = Stage::FetchingInfo.label().to_owned();
+                self.speed_bps = None;
+                self.eta_seconds = None;
+                self.downloaded_bytes = None;
+                self.total_bytes = None;
                 Some((url, self.mode))
             }
             Err(reason) => {
@@ -157,17 +312,57 @@ impl YoutubeState {
         }
     }
 
+    /// Records one structured worker update. The ratio never moves backwards
+    /// within a download, so a second stream starting at 0% (video mode
+    /// downloads video and audio as separate files) cannot make the bar jump
+    /// back even if an update arrives out of order.
+    pub fn tick_progress(&mut self, update: &ProgressUpdate) {
+        if self.phase != Phase::Downloading {
+            return;
+        }
+        self.stage = update.stage;
+        if !update.message.is_empty() {
+            self.message.clone_from(&update.message);
+        }
+        if let Some(ratio) = update.ratio {
+            let ratio = ratio.clamp(0.0, 1.0);
+            self.progress = Some(match self.progress {
+                Some(previous) => previous.max(ratio),
+                None => ratio,
+            });
+        }
+        if update.speed_bps.is_some() {
+            self.speed_bps = update.speed_bps;
+        }
+        if update.eta_seconds.is_some() {
+            self.eta_seconds = update.eta_seconds;
+        }
+        if update.downloaded_bytes.is_some() {
+            self.downloaded_bytes = update.downloaded_bytes;
+        }
+        if update.total_bytes.is_some() {
+            self.total_bytes = update.total_bytes;
+        }
+    }
+
     /// Marks the download finished (the app closes the card right after).
     pub fn complete(&mut self) {
         self.phase = Phase::Done;
         self.progress = Some(1.0);
+        self.stage = Stage::Importing;
+        self.speed_bps = None;
+        self.eta_seconds = None;
         self.error = None;
     }
 
-    /// Fails the download with a user-readable reason.
+    /// Fails the download with a user-readable reason. The URL and mode are
+    /// kept so the floating card's retry (and the dialog's) can restart the
+    /// same download without re-pasting.
     pub fn fail(&mut self, message: impl Into<String>) {
         self.error = Some(message.into());
         self.phase = Phase::Error;
+        self.speed_bps = None;
+        self.eta_seconds = None;
     }
 
     /// Applies local UI messages. The app handles [`Msg::Import`] itself (it spawns the
@@ -183,7 +378,7 @@ impl YoutubeState {
             Msg::Import => {
                 let _ = self.try_start();
             }
-            Msg::Cancel => self.reset(),
+            Msg::Cancel | Msg::Dismiss => self.reset(),
         }
     }
 
@@ -204,6 +399,8 @@ pub enum Msg {
     Import,
     /// Close the card (or cancel the running download).
     Cancel,
+    /// Dismiss the floating card after a failure, back to a clean setup.
+    Dismiss,
     /// Pick the video or audio mode tile.
     SelectMode(Mode),
 }
@@ -326,6 +523,18 @@ pub fn output_template(output_dir: &Path) -> String {
         .into_owned()
 }
 
+/// `--progress-template` value for download progress (see [`build_yt_dlp_args`]).
+///
+/// Every update is one `EZYT|…` line terminated by `--newline`, so a plain
+/// line reader on the piped stdout sees real percentage/speed/ETA values at
+/// `yt-dlp`'s own cadence instead of `\r`-overwritten console redraws. The
+/// filename is the *last* field so titles containing `|` cannot shift the
+/// numeric columns (the parser splits with `splitn`).
+pub const PROGRESS_TEMPLATE: &str = "download:EZYT|%(progress.status)s|\
+%(progress.downloaded_bytes)s|%(progress.total_bytes)s|\
+%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|\
+%(progress.filename)s";
+
 /// The exact `yt-dlp` arguments (program excluded) for `mode`, downloading into
 /// `output_dir` and printing the final filepath for the caller to pick up.
 #[must_use]
@@ -352,6 +561,9 @@ pub fn build_yt_dlp_args(url: &str, output_dir: &Path, mode: Mode) -> Vec<String
         [
             "--no-playlist",
             "--no-part",
+            "--newline",
+            "--progress-template",
+            PROGRESS_TEMPLATE,
             "-o",
             &template,
             "--print",
@@ -367,33 +579,454 @@ pub fn build_yt_dlp_args(url: &str, output_dir: &Path, mode: Mode) -> Vec<String
 /// The download percentage in a `yt-dlp` progress line, as a `0..=1` ratio.
 #[must_use]
 pub fn parse_download_percent(line: &str) -> Option<f64> {
-    for token in line.split_whitespace() {
-        if let Some(number) = token.strip_suffix('%')
-            && let Ok(percent) = number.parse::<f64>()
-        {
-            return Some((percent / 100.0).clamp(0.0, 1.0));
-        }
-    }
-    None
+    parse_progress_line(line).ratio
 }
 
 /// A short human status for one `yt-dlp` output line.
 #[must_use]
 pub fn progress_message(line: &str) -> String {
     let trimmed = line.trim();
-    if trimmed.contains("[Merger]") || trimmed.contains("Merging formats") {
-        return "Merging video and audio…".to_owned();
-    }
-    if trimmed.contains("[ExtractAudio]") {
-        return "Extracting audio…".to_owned();
+    if let Some(stage) = stage_hint(trimmed) {
+        return stage.label().to_owned();
     }
     if trimmed.contains("[download]") {
-        return "Downloading…".to_owned();
+        return Stage::Downloading.label().to_owned();
     }
     if trimmed.chars().count() > 90 {
         trimmed.chars().take(89).collect::<String>() + "…"
     } else {
         trimmed.to_owned()
+    }
+}
+
+/// Formats a download speed for humans: `850 KiB/s`, `1.2 MiB/s`.
+#[must_use]
+pub fn format_speed(bytes_per_sec: f64) -> String {
+    let value = bytes_per_sec.max(0.0);
+    const KIB: f64 = 1024.0;
+    if value < KIB {
+        format!("{value:.0} B/s")
+    } else if value < KIB * KIB {
+        format!("{:.0} KiB/s", value / KIB)
+    } else if value < KIB * KIB * KIB {
+        format!("{:.1} MiB/s", value / (KIB * KIB))
+    } else {
+        format!("{:.2} GiB/s", value / (KIB * KIB * KIB))
+    }
+}
+
+/// What one raw `yt-dlp` output line tells us, before segment aggregation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RawProgressLine {
+    /// This stream's completed fraction, when the line carries one.
+    pub ratio: Option<f64>,
+    /// Stream filename for `--progress-template` lines and
+    /// `[download] Destination:` lines; identifies segment boundaries.
+    pub filename: Option<String>,
+    /// `true` for a `[download] Destination:` line starting a new stream.
+    pub is_destination: bool,
+    /// `true` when the stream finished (template `finished` status, or a
+    /// `100%` line).
+    pub finished: bool,
+    /// Download speed in bytes per second.
+    pub speed_bps: Option<f64>,
+    /// `yt-dlp`'s own ETA for *this* stream, in seconds.
+    pub eta_seconds: Option<f64>,
+    /// Bytes downloaded in this stream.
+    pub downloaded_bytes: Option<u64>,
+    /// Total bytes of this stream (exact or estimated).
+    pub total_bytes: Option<u64>,
+    /// Stage hint from `[Merger]`/`[ExtractAudio]`/`[youtube]`-style lines.
+    pub stage: Option<Stage>,
+}
+
+fn stage_hint(line: &str) -> Option<Stage> {
+    if line.contains("[Merger]") || line.contains("Merging formats") {
+        Some(Stage::Merging)
+    } else if line.contains("[ExtractAudio]") {
+        Some(Stage::ExtractingAudio)
+    } else if line.contains("[youtube]")
+        || line.contains("[info]")
+        || line.contains("Downloading webpage")
+        || line.contains("Downloading video info")
+        || line.contains("Fetching video info")
+    {
+        Some(Stage::FetchingInfo)
+    } else {
+        None
+    }
+}
+
+fn parse_number_or_none(field: &str) -> Option<f64> {
+    let field = field.trim();
+    if field.is_empty() || field == "NA" || field == "None" {
+        return None;
+    }
+    field.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
+fn parse_bytes_or_none(field: &str) -> Option<u64> {
+    parse_number_or_none(field).map(|value| value.max(0.0) as u64)
+}
+
+/// Parses a `yt-dlp` size token (`10.00MiB`, `512KiB`, `1.5GiB`, `123B`).
+fn parse_size_bytes(token: &str) -> Option<u64> {
+    let token = token.trim().trim_end_matches(',');
+    // Longest suffixes first so `KiB` wins over `B`.
+    for (suffix, scale) in [
+        ("TiB", 1024_f64.powi(4)),
+        ("GiB", 1024_f64.powi(3)),
+        ("MiB", 1024_f64.powi(2)),
+        ("KiB", 1024.0),
+        ("TB", 1000_f64.powi(4)),
+        ("GB", 1000_f64.powi(3)),
+        ("MB", 1000_f64.powi(2)),
+        ("KB", 1000.0),
+        ("B", 1.0),
+    ] {
+        if let Some(number) = token.strip_suffix(suffix) {
+            return number
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .map(|value| (value * scale).max(0.0) as u64);
+        }
+    }
+    token
+        .parse::<u64>()
+        .ok()
+        .or_else(|| token.parse::<f64>().ok().map(|value| value.max(0.0) as u64))
+}
+
+/// Parses a `yt-dlp` clock (`00:01:23`, `01:23`, `45`) into seconds.
+fn parse_clock_seconds(token: &str) -> Option<f64> {
+    let token = token.trim().trim_end_matches(',');
+    if token.is_empty() {
+        return None;
+    }
+    let mut total = 0.0_f64;
+    for part in token.split(':') {
+        let value: f64 = part.parse().ok()?;
+        total = total * 60.0 + value;
+    }
+    Some(total).filter(|value| value.is_finite())
+}
+
+/// Parses one `yt-dlp` output line: a `--progress-template` update, a default
+/// `[download] 45.2% of ~ 10.00MiB at 1.00MiB/s ETA 00:05` line, a
+/// `[download] Destination:` line, or a post-processing marker. Lines with no
+/// progress payload return an all-`None` value with at most a stage hint.
+#[must_use]
+pub fn parse_progress_line(line: &str) -> RawProgressLine {
+    let trimmed = line.trim();
+    let mut raw = RawProgressLine {
+        stage: stage_hint(trimmed),
+        ..RawProgressLine::default()
+    };
+    // Accept both the bare template output and the `download:`-prefixed
+    // form, so parsing does not depend on how yt-dlp renders the type prefix.
+    let template_rest = trimmed
+        .strip_prefix("download:EZYT|")
+        .or_else(|| trimmed.strip_prefix("EZYT|"));
+    if let Some(rest) = template_rest {
+        // status|downloaded|total|total_estimate|speed|eta|filename
+        let mut fields = rest.splitn(7, '|');
+        let status = fields.next().unwrap_or("").trim();
+        raw.downloaded_bytes = fields.next().and_then(parse_bytes_or_none);
+        let total = fields.next().and_then(parse_bytes_or_none);
+        let estimate = fields.next().and_then(parse_bytes_or_none);
+        raw.total_bytes = total.or(estimate);
+        raw.speed_bps = fields.next().and_then(parse_number_or_none);
+        raw.eta_seconds = fields.next().and_then(parse_number_or_none);
+        let filename = fields.next().unwrap_or("").trim();
+        raw.filename = (!filename.is_empty() && filename != "NA").then(|| filename.to_owned());
+        raw.finished = status.eq_ignore_ascii_case("finished");
+        raw.ratio = match (raw.downloaded_bytes, raw.total_bytes) {
+            (Some(downloaded), Some(total)) if total > 0 => {
+                Some((downloaded as f64 / total as f64).clamp(0.0, 1.0))
+            }
+            _ if raw.finished => Some(1.0),
+            _ => None,
+        };
+        return raw;
+    }
+    if let Some(destination) = trimmed
+        .strip_prefix("[download] Destination:")
+        .map(str::trim)
+    {
+        raw.is_destination = true;
+        raw.filename = (!destination.is_empty()).then(|| destination.to_owned());
+        return raw;
+    }
+    // Default console progress: `[download]  45.2% of ~ 10.00MiB at 1.00MiB/s ETA 00:05`.
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        if let Some(number) = token.strip_suffix('%')
+            && let Ok(percent) = number.parse::<f64>()
+        {
+            raw.ratio = Some((percent / 100.0).clamp(0.0, 1.0));
+            raw.finished = raw.ratio.is_some_and(|ratio| ratio >= 0.999);
+        }
+        if *token == "of" || *token == "~" {
+            if let Some(size) = tokens.get(index + 1) {
+                raw.total_bytes = parse_size_bytes(size);
+            } else if *token == "of"
+                && let Some(size) = tokens.get(index + 2)
+            {
+                raw.total_bytes = parse_size_bytes(size);
+            }
+        }
+        if *token == "at"
+            && let Some(speed) = tokens.get(index + 1)
+        {
+            raw.speed_bps = speed
+                .strip_suffix("/s")
+                .and_then(parse_size_bytes)
+                .map(|bytes| bytes as f64)
+                .or_else(|| speed.parse::<f64>().ok());
+        }
+        if *token == "ETA"
+            && let Some(eta) = tokens.get(index + 1)
+        {
+            raw.eta_seconds = parse_clock_seconds(eta);
+        }
+    }
+    if let (Some(ratio), Some(total)) = (raw.ratio, raw.total_bytes) {
+        raw.downloaded_bytes = Some((ratio * total as f64).round() as u64);
+    }
+    raw
+}
+
+/// Aggregates raw `yt-dlp` lines into one monotonic overall update.
+///
+/// Video mode downloads a video stream and an audio stream as two files, so
+/// the per-stream percentage resets once; this tracker maps the streams onto
+/// the first `0..0.9` of the bar (segment *i* of the expected count) and the
+/// merging/importing tail onto `0.9..1.0`, so the bar and its ETA never run
+/// backwards. Pure and clock-free, so the headless tests drive it directly.
+#[derive(Debug)]
+pub struct YoutubeProgressTracker {
+    mode: Mode,
+    current_file: Option<String>,
+    /// Distinct streams finished so far (filenames, or `#index` fallbacks).
+    finished: Vec<String>,
+    /// Last overall ratio emitted, for the monotonic guarantee.
+    last_ratio: f64,
+    /// Per-stream `(downloaded, total)` for the byte totals and ETA estimate.
+    streams: HashMap<String, (u64, Option<u64>)>,
+}
+
+impl YoutubeProgressTracker {
+    /// A tracker for one download in `mode`.
+    #[must_use]
+    pub fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            current_file: None,
+            finished: Vec::new(),
+            last_ratio: 0.0,
+            streams: HashMap::new(),
+        }
+    }
+
+    fn expected_segments(&self) -> f64 {
+        match self.mode {
+            Mode::Video => 2.0,
+            Mode::Audio => 1.0,
+        }
+    }
+
+    fn segment_key(&self, raw: &RawProgressLine) -> String {
+        if let Some(filename) = &raw.filename {
+            return filename.clone();
+        }
+        // Default-console lines carry no filename; attribute them to the
+        // stream the Destination line (or the segment count) points at.
+        self.current_file
+            .clone()
+            .unwrap_or_else(|| format!("#{}", self.finished.len()))
+    }
+
+    fn downloading_stage(&self) -> Stage {
+        match self.mode {
+            Mode::Audio => Stage::DownloadingAudio,
+            Mode::Video => match self.finished.len() {
+                0 => Stage::DownloadingVideo,
+                1 => Stage::DownloadingAudio,
+                _ => Stage::Downloading,
+            },
+        }
+    }
+
+    /// Folds one output line into the current overall update.
+    pub fn observe(&mut self, line: &str) -> ProgressUpdate {
+        let raw = parse_progress_line(line);
+        let mut update = ProgressUpdate::new(Stage::FetchingInfo);
+
+        match raw.stage {
+            Some(Stage::Merging | Stage::ExtractingAudio) => {
+                // Post-processing: no stream is downloading any more, so
+                // return here instead of falling through to the download
+                // accounting below (which would relabel this as
+                // "Downloading…" and lose the stage).
+                if let Some(current) = self.current_file.clone()
+                    && !self.finished.contains(&current)
+                {
+                    self.finished.push(current);
+                }
+                update.stage = raw.stage.unwrap_or(Stage::Merging);
+                update.message = update.stage.label().to_owned();
+                update.ratio = Some(self.last_ratio.max(0.9));
+                self.last_ratio = self.last_ratio.max(0.9);
+                self.fill_byte_totals(&mut update);
+                return update;
+            }
+            Some(Stage::FetchingInfo) if self.current_file.is_none() => {
+                update.stage = Stage::FetchingInfo;
+                update.ratio = Some(self.last_ratio).filter(|ratio| *ratio > 0.0);
+                return update;
+            }
+            _ => {}
+        }
+
+        if raw.is_destination {
+            let key = self.segment_key(&raw);
+            if self.current_file.as_deref() != Some(key.as_str()) {
+                if let Some(previous) = self.current_file.clone()
+                    && previous != key
+                    && !self.finished.contains(&previous)
+                {
+                    self.finished.push(previous);
+                }
+                self.current_file = Some(key);
+            }
+            update.stage = self.downloading_stage();
+            update.message = update.stage.label().to_owned();
+            update.ratio = Some(self.last_ratio).filter(|ratio| *ratio > 0.0);
+            self.fill_byte_totals(&mut update);
+            return update;
+        }
+
+        if raw.ratio.is_none() && raw.downloaded_bytes.is_none() && raw.stage.is_none() {
+            // Unrecognised chatter: keep the last known overall state.
+            update.stage = if self.current_file.is_some() {
+                self.downloading_stage()
+            } else {
+                Stage::FetchingInfo
+            };
+            update.message = update.stage.label().to_owned();
+            update.ratio = Some(self.last_ratio).filter(|ratio| *ratio > 0.0);
+            self.fill_byte_totals(&mut update);
+            return update;
+        }
+
+        // A progress-bearing line for some stream (possibly a new one the
+        // template named before any Destination line was printed).
+        let key = self.segment_key(&raw);
+        if self.current_file.as_deref() != Some(key.as_str()) {
+            if let Some(previous) = self.current_file.clone()
+                && previous != key
+                && !self.finished.contains(&previous)
+            {
+                self.finished.push(previous);
+            }
+            self.current_file = Some(key.clone());
+        }
+        let entry = self.streams.entry(key.clone()).or_insert((0, None));
+        if let Some(downloaded) = raw.downloaded_bytes {
+            entry.0 = downloaded;
+        } else if let (Some(ratio), Some(total)) = (raw.ratio, entry.1.or(raw.total_bytes)) {
+            entry.0 = (ratio * total as f64).round() as u64;
+        }
+        if let Some(total) = raw.total_bytes {
+            entry.1 = Some(total);
+        }
+        let current_finished = raw.finished || raw.ratio.is_some_and(|ratio| ratio >= 0.999);
+        let already_finished = self.finished.contains(&key);
+        if current_finished && !already_finished {
+            self.finished.push(key.clone());
+        }
+
+        // Overall ratio: completed streams plus this stream's fraction over
+        // the expected stream count, scaled into 0..0.9, never backwards.
+        let completed_before = self
+            .finished
+            .iter()
+            .filter(|name| name.as_str() != key.as_str())
+            .count() as f64;
+        let segment = raw.ratio.unwrap_or(0.0);
+        let effective = if already_finished || current_finished {
+            completed_before + 1.0
+        } else {
+            completed_before + segment
+        };
+        let mut overall = (effective / self.expected_segments() * 0.9).clamp(0.0, 0.9);
+        if self.finished.len() as f64 >= self.expected_segments()
+            && (already_finished || current_finished)
+        {
+            overall = overall.max(0.9);
+        }
+        overall = overall.max(self.last_ratio);
+        if overall > self.last_ratio {
+            self.last_ratio = overall;
+        }
+        update.stage = self.downloading_stage();
+        update.message = update.stage.label().to_owned();
+        update.ratio = Some(overall);
+        update.speed_bps = raw.speed_bps;
+        update.eta_seconds = self.overall_eta(&raw, completed_before, segment);
+        self.fill_byte_totals(&mut update);
+        update
+    }
+
+    fn fill_byte_totals(&self, update: &mut ProgressUpdate) {
+        if self.streams.is_empty() {
+            return;
+        }
+        let downloaded: u64 = self.streams.values().map(|(done, _)| *done).sum();
+        update.downloaded_bytes = Some(downloaded);
+        if self.streams.values().all(|(_, total)| total.is_some()) {
+            update.total_bytes = self
+                .streams
+                .values()
+                .filter_map(|(_, total)| *total)
+                .reduce(|acc, total| acc + total);
+        }
+    }
+
+    /// Whole-download ETA: this stream's remaining bytes (plus later streams
+    /// at the average stream size seen) divided by the live speed. Falls back
+    /// to `yt-dlp`'s per-stream ETA scaled by the segments still to come.
+    fn overall_eta(
+        &self,
+        raw: &RawProgressLine,
+        completed_before: f64,
+        segment_ratio: f64,
+    ) -> Option<f64> {
+        let segments_after = (self.expected_segments() - completed_before - 1.0).max(0.0);
+        if let (Some(speed), Some(total)) = (raw.speed_bps.filter(|s| *s > 0.0), raw.total_bytes) {
+            let downloaded = raw
+                .downloaded_bytes
+                .unwrap_or((segment_ratio * total as f64) as u64);
+            let remaining_now = total.saturating_sub(downloaded) as f64;
+            let known_totals: Vec<f64> = self
+                .streams
+                .values()
+                .filter_map(|(_, total)| *total)
+                .map(|total| total as f64)
+                .collect();
+            let average = if known_totals.is_empty() {
+                total as f64
+            } else {
+                known_totals.iter().sum::<f64>() / known_totals.len() as f64
+            };
+            let remaining = remaining_now + average * segments_after;
+            return Some((remaining / speed).max(0.0));
+        }
+        raw.eta_seconds.map(|eta| {
+            let remaining_fraction = (1.0 - segment_ratio).clamp(0.05, 1.0);
+            eta * (1.0 + segments_after / remaining_fraction)
+        })
     }
 }
 
@@ -520,6 +1153,15 @@ fn downloading_body(state: &YoutubeState) -> El {
             "YouTube download progress",
             ratio,
         ));
+        let detail = state.detail_line();
+        if !detail.is_empty() {
+            body = body.child(
+                text(detail)
+                    .font(TextStyle::new(10.5, 430.0).mono())
+                    .color(p.faint)
+                    .truncate(),
+            );
+        }
     } else {
         body = body.child(common::note(
             "yt-dlp is downloading at the best available quality. Long videos can take a while.",
@@ -528,6 +1170,135 @@ fn downloading_body(state: &YoutubeState) -> El {
     body.child(common::note(
         "Keep the app open. Cancelling stops the download and removes the partial file.",
     ))
+}
+
+/// The non-modal progress card shown while a download runs (and after a
+/// failure, so its retry stays reachable). Unpinned: the shell stacks it at
+/// the bottom-right above the timeline, under the toasts. `None` when no
+/// download is active.
+///
+/// Shown as soon as the user submits the URL — the modal closes at that
+/// moment (see the app's `Msg::Import` handler) so editing can continue
+/// while `yt-dlp` works in the background.
+pub fn floating_view<S: 'static>(
+    state: &YoutubeState,
+    on: impl Fn(&mut S, Msg) + Clone + 'static,
+) -> Option<El> {
+    if !state.floating_visible() {
+        return None;
+    }
+    let p = palette();
+    let failures = state.phase == Phase::Error;
+    let tone = if failures { p.danger } else { p.steel };
+    let cancel = on.clone();
+    let retry = on.clone();
+    let dismiss = on.clone();
+
+    let mut card = col()
+        .key("youtube/floating")
+        .role("status")
+        .label(if failures {
+            "YouTube import failed"
+        } else {
+            "Importing from YouTube"
+        })
+        .w(320.0)
+        .padding(12.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(p.overlay)
+        .border(1.0, tone.alpha(0.35))
+        .shadow(8.0, 24.0, p.scrim)
+        .motion(crate::theme::motion::OVERLAY)
+        .transition(Transition::scale(0.97))
+        .transition_motion(
+            rune::Curve::tween(0.24, rune::Easing::EASE_OUT),
+            rune::Curve::tween(0.14, rune::Easing::EASE_IN),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(7.0)
+                .items_center()
+                .child(rune::icon(&crate::icons::Youtube, 14.0).color(tone))
+                .child(
+                    text(if failures {
+                        "YouTube import failed".to_owned()
+                    } else {
+                        state.message.clone()
+                    })
+                    .font(TextStyle::new(11.5, 560.0))
+                    .color(p.ink)
+                    .truncate(),
+                ),
+        );
+
+    if failures {
+        card = card.child(
+            text(
+                state
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| String::from("The download could not be finished.")),
+            )
+            .font(TextStyle::new(10.5, 430.0))
+            .color(p.muted)
+            .wrap(),
+        );
+    } else if let Some(ratio) = state.progress {
+        card = card.child(common::progress_bar(
+            "youtube/floating-progress",
+            "YouTube download progress",
+            ratio,
+        ));
+        let detail = state.detail_line();
+        if !detail.is_empty() {
+            card = card.child(
+                text(detail)
+                    .font(TextStyle::new(10.5, 430.0).mono())
+                    .color(p.faint)
+                    .truncate(),
+            );
+        }
+    } else {
+        card = card.child(
+            text("Starting yt-dlp…")
+                .font(TextStyle::new(10.5, 430.0))
+                .color(p.faint),
+        );
+    }
+
+    let actions = if failures {
+        row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(keyed(
+                "youtube/floating-dismiss",
+                ui::button("Dismiss", Variant::Ghost, Size::Sm, move |s| {
+                    dismiss(s, Msg::Dismiss)
+                }),
+            ))
+            .child(el().grow(1.0))
+            .child(keyed(
+                "youtube/floating-retry",
+                ui::button_with_icon(
+                    &crate::icons::Download,
+                    "Try again",
+                    Variant::Primary,
+                    Size::Sm,
+                    move |s| retry(s, Msg::Import),
+                ),
+            ))
+    } else {
+        row().w_full().items_center().gap(8.0).child(keyed(
+            "youtube/floating-cancel",
+            ui::button("Cancel download", Variant::Danger, Size::Sm, move |s| {
+                cancel(s, Msg::Cancel)
+            }),
+        ))
+    };
+    Some(card.child(actions))
 }
 
 fn footer<S: 'static>(
@@ -619,6 +1390,14 @@ mod tests {
             other => s.youtube.apply(other),
         }) {
             root = root.child(dialog);
+        }
+        if let Some(card) = super::floating_view(&state.youtube, |s: &mut Harness, msg| match msg {
+            Msg::Import => {
+                let _ = s.youtube.try_start();
+            }
+            other => s.youtube.apply(other),
+        }) {
+            root = root.child(card);
         }
         root
     }
@@ -726,6 +1505,9 @@ mod tests {
                 "mp4",
                 "--no-playlist",
                 "--no-part",
+                "--newline",
+                "--progress-template",
+                PROGRESS_TEMPLATE,
                 "-o",
                 template.as_str(),
                 "--print",
@@ -745,6 +1527,9 @@ mod tests {
                 "0",
                 "--no-playlist",
                 "--no-part",
+                "--newline",
+                "--progress-template",
+                PROGRESS_TEMPLATE,
                 "-o",
                 template.as_str(),
                 "--print",
@@ -771,6 +1556,105 @@ mod tests {
             progress_message("[ExtractAudio] Destination: x.m4a"),
             "Extracting audio…"
         );
+
+        // Default console line: ratio, total, speed and ETA all parse.
+        let raw = parse_progress_line("[download]  45.2% of ~ 10.00MiB at 1.00MiB/s ETA 00:05");
+        assert_eq!(raw.ratio, Some(0.452));
+        assert_eq!(raw.total_bytes, Some(10_485_760));
+        assert_eq!(raw.downloaded_bytes, Some(4_739_564));
+        assert_eq!(raw.speed_bps, Some(1_048_576.0));
+        assert_eq!(raw.eta_seconds, Some(5.0));
+
+        // --progress-template line (filename last, may itself contain `|`).
+        let raw = parse_progress_line(
+            "EZYT|downloading|5242880|10485760|NA|1048576.0|5|/tmp/My | Video.f248.mp4",
+        );
+        assert_eq!(raw.ratio, Some(0.5));
+        assert_eq!(raw.downloaded_bytes, Some(5_242_880));
+        assert_eq!(raw.total_bytes, Some(10_485_760));
+        assert_eq!(raw.speed_bps, Some(1_048_576.0));
+        assert_eq!(raw.eta_seconds, Some(5.0));
+        assert_eq!(raw.filename.as_deref(), Some("/tmp/My | Video.f248.mp4"));
+        assert!(!raw.finished);
+
+        let raw = parse_progress_line("EZYT|finished|10485760|10485760|NA|NA|NA|/tmp/x.mp4");
+        assert!(raw.finished);
+        assert_eq!(raw.ratio, Some(1.0));
+
+        // Destination and stage lines.
+        let raw = parse_progress_line("[download] Destination: /tmp/x.f248.mp4");
+        assert!(raw.is_destination);
+        assert_eq!(raw.filename.as_deref(), Some("/tmp/x.f248.mp4"));
+        assert_eq!(
+            progress_message("[youtube] abc: Downloading webpage"),
+            "Fetching info…"
+        );
+        assert_eq!(format_speed(512.0), "512 B/s");
+        assert_eq!(format_speed(1_048_576.0), "1.0 MiB/s");
+    }
+
+    #[test]
+    fn tracker_aggregates_segments_monotonically() {
+        let mut tracker = YoutubeProgressTracker::new(Mode::Video);
+        let info = tracker.observe("[youtube] abc: Downloading webpage");
+        assert_eq!(info.stage, Stage::FetchingInfo);
+        assert_eq!(info.ratio, None);
+
+        tracker.observe("[download] Destination: /tmp/x.f248.mp4");
+        let half_video =
+            tracker.observe("EZYT|downloading|5242880|10485760|NA|1048576.0|5|/tmp/x.f248.mp4");
+        assert_eq!(half_video.stage, Stage::DownloadingVideo);
+        // First of two expected streams at 50% -> 22.5% overall (of 0..0.9).
+        assert_eq!(half_video.ratio, Some(0.225));
+        assert_eq!(half_video.downloaded_bytes, Some(5_242_880));
+        assert_eq!(half_video.total_bytes, Some(10_485_760));
+        // ETA covers this stream plus the next at the same average size/speed:
+        // 5 MiB left now + 10 MiB later at 1 MiB/s = 15 s.
+        assert_eq!(half_video.eta_seconds, Some(15.0));
+
+        tracker.observe("EZYT|finished|10485760|10485760|NA|NA|NA|/tmp/x.f248.mp4");
+        tracker.observe("[download] Destination: /tmp/x.f251.m4a");
+        let half_audio =
+            tracker.observe("EZYT|downloading|1048576|2097152|NA|1048576.0|1|/tmp/x.f251.m4a");
+        assert_eq!(half_audio.stage, Stage::DownloadingAudio);
+        // Second stream at 50%: (1 + 0.5) / 2 * 0.9 = 67.5%, never backwards.
+        assert_eq!(half_audio.ratio, Some(0.675));
+
+        let merging = tracker.observe("[Merger] Merging formats into \"/tmp/x.mp4\"");
+        assert_eq!(merging.stage, Stage::Merging);
+        assert_eq!(merging.ratio, Some(0.9));
+
+        // Audio mode is a single segment spanning the whole 0..0.9 range.
+        let mut audio = YoutubeProgressTracker::new(Mode::Audio);
+        let update = audio.observe("EZYT|downloading|5242880|10485760|NA|1048576.0|5|/tmp/x.m4a");
+        assert_eq!(update.stage, Stage::DownloadingAudio);
+        assert_eq!(update.ratio, Some(0.45));
+        assert_eq!(update.eta_seconds, Some(5.0));
+        let extracting = audio.observe("[ExtractAudio] Destination: /tmp/x.m4a");
+        assert_eq!(extracting.stage, Stage::ExtractingAudio);
+        assert_eq!(extracting.ratio, Some(0.9));
+    }
+
+    #[test]
+    fn emit_decisions_coalesce_small_steps() {
+        let mut base = ProgressUpdate::new(Stage::DownloadingVideo);
+        base.ratio = Some(0.5);
+        let mut stepped = base.clone();
+        stepped.ratio = Some(0.504);
+        // 0.4% step just after the last send: held back.
+        assert!(!should_emit_progress(&base, &stepped, 0.01));
+        // Same step after 250 ms: goes out as a heartbeat.
+        assert!(should_emit_progress(&base, &stepped, 0.3));
+        // Half-percent step: immediate.
+        stepped.ratio = Some(0.506);
+        assert!(should_emit_progress(&base, &stepped, 0.1));
+        // Stage change: immediate regardless of timing.
+        let mut merging = base.clone();
+        merging.stage = Stage::Merging;
+        merging.message = Stage::Merging.label().to_owned();
+        assert!(should_emit_progress(&base, &merging, 0.0));
+        // Identical update: never.
+        assert!(!should_emit_progress(&base, &base.clone(), 10.0));
     }
 
     #[test]
@@ -822,6 +1706,189 @@ mod tests {
             Mode::Video,
             "reset restores defaults"
         );
+    }
+
+    #[test]
+    fn floating_card_shows_progress_and_dismisses_errors() {
+        let mut rt = runtime();
+        // While downloading (the app closes the modal at this point), the
+        // floating card carries the bar, detail line and cancel.
+        rt.update(|s, _| {
+            s.youtube.url = TextEdit::new("https://youtu.be/dQw4w9WgXcQ");
+            let _ = s.youtube.try_start();
+            // The app closes the modal on submit; the card floats behind it.
+            s.youtube.open = false;
+            s.youtube.tick_progress(&ProgressUpdate {
+                ratio: Some(0.45),
+                stage: Stage::DownloadingAudio,
+                message: Stage::DownloadingAudio.label().to_owned(),
+                speed_bps: Some(1_048_576.0),
+                eta_seconds: Some(5.0),
+                downloaded_bytes: Some(5_242_880),
+                total_bytes: Some(10_485_760),
+            });
+        });
+        rt.frame(0.1);
+        assert!(
+            rt.find("youtube/floating").is_some(),
+            "floating card mounts"
+        );
+        assert!(rt.find("youtube/floating-progress").is_some());
+        assert!(rt.find("youtube/floating-cancel").is_some());
+        assert_eq!(
+            rt.state.youtube.detail_line(),
+            "5.0 MB / 10.0 MB · 1.0 MiB/s · 5s left"
+        );
+
+        // A later, smaller ratio never moves the bar backwards.
+        rt.update(|s, _| {
+            s.youtube.tick_progress(&ProgressUpdate {
+                ratio: Some(0.1),
+                stage: Stage::DownloadingAudio,
+                message: Stage::DownloadingAudio.label().to_owned(),
+                speed_bps: None,
+                eta_seconds: None,
+                downloaded_bytes: None,
+                total_bytes: None,
+            });
+        });
+        assert_eq!(rt.state.youtube.progress, Some(0.45));
+
+        // Failure keeps the card (and its retry) after the toast would fade;
+        // dismissing returns to a clean setup with no card.
+        rt.update(|s, _| s.youtube.fail("yt-dlp is not installed."));
+        rt.frame(0.1);
+        assert!(rt.find("youtube/floating-retry").is_some());
+        assert!(rt.find("youtube/floating-dismiss").is_some());
+        tap(&mut rt, "youtube/floating-dismiss");
+        assert_eq!(rt.state.youtube.phase, Phase::Setup);
+        assert!(rt.find("youtube/floating").is_none(), "card is gone");
+    }
+
+    #[test]
+    fn tracker_maps_two_streams_onto_monotonic_overall_progress() {
+        let mut tracker = YoutubeProgressTracker::new(Mode::Video);
+
+        let fetching = tracker.observe("[youtube] Downloading webpage");
+        assert_eq!(fetching.stage, Stage::FetchingInfo);
+        assert_eq!(fetching.message, Stage::FetchingInfo.label());
+
+        // First (video) stream at 50%: half of one of two segments, in 0..0.9.
+        let video_half = tracker.observe("EZYT|downloading|500|1000|1000|1000|5|/tmp/v.f137.mp4");
+        assert_eq!(video_half.stage, Stage::DownloadingVideo);
+        assert_eq!(video_half.message, Stage::DownloadingVideo.label());
+        assert_eq!(video_half.ratio, Some(0.225));
+        assert_eq!(video_half.speed_bps, Some(1000.0));
+        // Remaining: 500 B of this stream + one more stream at the average
+        // size (1000 B), at 1000 B/s.
+        assert_eq!(video_half.eta_seconds, Some(1.5));
+
+        let video_done = tracker.observe("EZYT|finished|1000|1000|1000|NA|NA|/tmp/v.f137.mp4");
+        assert_eq!(video_done.ratio, Some(0.45));
+
+        // Second (audio) stream at 50%, via the `download:`-prefixed form.
+        let audio_half =
+            tracker.observe("download:EZYT|downloading|250|500|500|2000|2|/tmp/v.f251.m4a");
+        assert_eq!(audio_half.stage, Stage::DownloadingAudio);
+        assert_eq!(audio_half.message, Stage::DownloadingAudio.label());
+        assert_eq!(audio_half.ratio, Some(0.675));
+        assert_eq!(audio_half.downloaded_bytes, Some(1250));
+        assert_eq!(audio_half.total_bytes, Some(1500));
+
+        let merging = tracker.observe("[Merger] Merging formats into \"/tmp/v.mp4\"");
+        assert_eq!(merging.stage, Stage::Merging);
+        assert_eq!(merging.message, Stage::Merging.label());
+        assert_eq!(merging.ratio, Some(0.9));
+    }
+
+    #[test]
+    fn tracker_reports_extracting_audio_and_default_console_lines() {
+        let mut tracker = YoutubeProgressTracker::new(Mode::Audio);
+        let line = tracker.observe("[download]  45.2% of ~ 10.00MiB at 1.00MiB/s ETA 00:05");
+        assert_eq!(line.stage, Stage::DownloadingAudio);
+        assert_eq!(line.message, Stage::DownloadingAudio.label());
+        assert_eq!(line.speed_bps, Some(1024.0 * 1024.0));
+        assert!(
+            (line.ratio.unwrap_or(0.0) - 0.4068).abs() < 1e-9,
+            "ratio {:?}",
+            line.ratio
+        );
+
+        let extracting = tracker.observe("[ExtractAudio] Destination: /tmp/x.m4a");
+        assert_eq!(extracting.stage, Stage::ExtractingAudio);
+        assert_eq!(extracting.message, Stage::ExtractingAudio.label());
+        assert_eq!(extracting.ratio, Some(0.9));
+    }
+
+    fn floating_view_fn(state: &Harness, _cx: &mut Cx<Harness>) -> El {
+        let mut root = el().w_full().h_full().fill(palette().canvas);
+        if let Some(card) = super::floating_view(&state.youtube, |s: &mut Harness, msg: Msg| {
+            s.youtube.apply(msg);
+        }) {
+            root = root.child(card);
+        }
+        root
+    }
+
+    fn floating_runtime() -> Runtime<Harness> {
+        let mut youtube = YoutubeState::new();
+        youtube.url = TextEdit::new("https://youtu.be/dQw4w9WgXcQ");
+        assert!(youtube.try_start().is_some());
+        // As in the app: submitting closes the modal, the card floats on.
+        youtube.open = false;
+        let mut rt = Runtime::new(
+            Harness { youtube },
+            floating_view_fn,
+            (900.0, 640.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn floating_card_shows_progress_and_cancels() {
+        let mut rt = floating_runtime();
+        assert!(rt.find("youtube/floating").is_some(), "card is laid out");
+        assert!(
+            rt.find("youtube/floating-cancel").is_some(),
+            "cancel is laid out"
+        );
+
+        rt.update(|s, _| {
+            s.youtube.tick_progress(&ProgressUpdate {
+                ratio: Some(0.45),
+                stage: Stage::DownloadingVideo,
+                message: Stage::DownloadingVideo.label().to_owned(),
+                speed_bps: Some(2.0 * 1024.0 * 1024.0),
+                eta_seconds: Some(9.0),
+                downloaded_bytes: Some(450),
+                total_bytes: Some(1000),
+            });
+        });
+        rt.frame(0.1);
+        assert!(
+            rt.find("youtube/floating-progress").is_some(),
+            "progress bar is laid out"
+        );
+        assert_eq!(rt.state.youtube.progress, Some(0.45));
+
+        tap(&mut rt, "youtube/floating-cancel");
+        assert_eq!(rt.state.youtube.phase, Phase::Setup);
+        assert!(rt.find("youtube/floating").is_none(), "card is gone");
+    }
+
+    #[test]
+    fn floating_card_shows_failure_retry_and_dismiss() {
+        let mut rt = floating_runtime();
+        rt.update(|s, _| s.youtube.fail("yt-dlp is not installed."));
+        rt.frame(0.1);
+        assert!(rt.find("youtube/floating-retry").is_some());
+        assert!(rt.find("youtube/floating-dismiss").is_some());
+
+        tap(&mut rt, "youtube/floating-dismiss");
+        assert_eq!(rt.state.youtube.phase, Phase::Setup);
+        assert!(rt.find("youtube/floating").is_none(), "card is gone");
     }
 
     #[test]

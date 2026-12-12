@@ -11,6 +11,8 @@ struct BackgroundUniform {
     uv_rect: vec4<f32>,
     // x = 1 when the media texture is NV12 (bindings 3/4) instead of RGBA.
     yuv: vec4<f32>,
+    // Zoom counter-parallax: xy = UV offset, z = plane scale (1 identity), w = blur boost.
+    parallax: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: BackgroundUniform;
@@ -163,7 +165,13 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let kind = i32(u.from_color.a);
     let end = u.to_color.rgb;
 
-    let media_uv = u.uv_rect.xy + clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * u.uv_rect.zw;
+    // Zoom counter-parallax: the background plane pans opposite the window and
+    // magnifies slightly, on its own depth. Identity (offset 0, scale 1) leaves
+    // `puv` bit-exact, so flat zooms pay nothing. The screen vignette below
+    // stays on the untransformed `uv` so it never swims with the plane.
+    let puv = vec2<f32>(0.5) + (uv - vec2<f32>(0.5)) / max(u.parallax.z, 0.05) + u.parallax.xy;
+
+    let media_uv = u.uv_rect.xy + clamp(puv, vec2<f32>(0.0), vec2<f32>(1.0)) * u.uv_rect.zw;
     var media = textureSample(u_texture, u_sampler, media_uv);
     if (u.yuv.x > 0.5) {
         media = nv12_sample(media_uv);
@@ -182,16 +190,16 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     if (kind == 0) {
         color = start;
     } else if (preset >= 0) {
-        color = preset_color(preset, uv, start, end, time);
+        color = preset_color(preset, puv, start, end, time);
     } else {
         var t: f32;
         if (radial) {
-            let d = length((uv - vec2<f32>(0.5)) * vec2<f32>(1.35, 1.0));
+            let d = length((puv - vec2<f32>(0.5)) * vec2<f32>(1.35, 1.0));
             t = clamp(d * 1.5, 0.0, 1.0);
         } else {
             // CSS angles: 0deg points up, 90deg right. uv has a top-left origin.
             let dir = vec2<f32>(sin(angle), -cos(angle));
-            t = clamp(dot(uv - vec2<f32>(0.5), dir) + 0.5, 0.0, 1.0);
+            t = clamp(dot(puv - vec2<f32>(0.5), dir) + 0.5, 0.0, 1.0);
         }
         color = mix(start, end, smoothstep(0.0, 1.0, t));
     }

@@ -321,14 +321,45 @@ pub struct OnnxMatteProcessor {
     last_processed_ms: f64,
 }
 
+/// The fixed square input size declared by a session's first input, when it
+/// has one. Hosted selfie segmenters are fixed-size (256×256) while callers
+/// configure a nominal size (512), so feeding the configured size fails every
+/// inference with a shape error; adopting the model's own size is the fix.
+#[must_use]
+pub fn session_input_size(shape: &[i64]) -> Option<u32> {
+    // NCHW: [batch, 3, H, W]. Dynamic batch (-1) is fine; H/W must be fixed
+    // and square, which is every selfie segmenter we support.
+    match shape {
+        [_, 3, height, width] if *height > 0 && *width > 0 && height == width => {
+            u32::try_from(*width).ok()
+        }
+        _ => None,
+    }
+}
+
 impl OnnxMatteProcessor {
     /// Loads the model and prepares the smoothing state.
     ///
     /// # Errors
     ///
     /// Returns an actionable [`MlError`] when the model is missing or the runtime cannot start.
-    pub fn new(config: MatteConfig) -> Result<Self, MlError> {
+    pub fn new(mut config: MatteConfig) -> Result<Self, MlError> {
         let session = load_session(&config)?;
+        if let Some(native) = session
+            .inputs()
+            .first()
+            .and_then(|input| input.dtype().tensor_shape())
+            .and_then(|shape| session_input_size(shape))
+            && native != config.input_size
+        {
+            tracing::info!(
+                model = %config.model_path.display(),
+                requested = config.input_size,
+                native,
+                "webcam matte model has a fixed input size; adopting it"
+            );
+            config.input_size = native;
+        }
         Ok(Self {
             session: Some(session),
             smoother: MaskSmoother::new(config.smoothing),
@@ -455,6 +486,16 @@ mod tests {
         assert_eq!(config.input_size, 1024);
         assert_eq!(config.max_fps, 60.0);
         assert_eq!(config.smoothing, DEFAULT_MASK_SMOOTHING);
+    }
+
+    #[test]
+    fn session_input_size_reads_fixed_nchw_shapes() {
+        assert_eq!(session_input_size(&[1, 3, 256, 256]), Some(256));
+        assert_eq!(session_input_size(&[-1, 3, 512, 512]), Some(512));
+        assert_eq!(session_input_size(&[1, 3, -1, -1]), None);
+        assert_eq!(session_input_size(&[1, 3, 256, 128]), None);
+        assert_eq!(session_input_size(&[1, 256, 256, 3]), None);
+        assert_eq!(session_input_size(&[]), None);
     }
 
     #[test]

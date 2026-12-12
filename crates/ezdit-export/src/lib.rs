@@ -363,6 +363,12 @@ pub enum ExportPhase {
 }
 
 /// Progress for the export dialog.
+///
+/// `percent` is the *whole-export* fraction (see [`overall_percent`]), so the
+/// bar moves a little during audio preparation and finalising instead of
+/// sitting at 0% and then jumping. `fps`/`eta_seconds` describe the video
+/// stage rate measured from that stage's own start (probe/audio time does
+/// not drag the rate down anymore).
 #[allow(missing_docs)]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -763,6 +769,7 @@ pub fn export_project(
         ExportPhase::Preparing,
         0,
         started,
+        started,
         0,
         0,
         0,
@@ -993,6 +1000,17 @@ pub fn export_project(
     if let Some(on_phase) = callbacks.on_phase {
         on_phase(ExportPhase::Finalizing);
     }
+    emit_progress(
+        &plan,
+        ExportPhase::Finalizing,
+        plan.frames,
+        started,
+        started,
+        audio_frames,
+        audio_total_frames,
+        0,
+        callbacks,
+    );
     let finalize_started = Instant::now();
     if let Err(error) = sink::atomic_replace(&part, &final_path) {
         sink::remove_quiet(&part);
@@ -1051,6 +1069,7 @@ pub fn export_project(
         &plan,
         ExportPhase::Done,
         plan.frames,
+        started,
         started,
         audio_frames,
         audio_total_frames,
@@ -1132,6 +1151,9 @@ fn render_video_inner(
     let mut pending: VecDeque<(usize, u64)> = VecDeque::new();
     let mut frames_written = 0_u64;
     let mut last_progress = 0_u64;
+    let mut last_percent = 0.0_f64;
+    // fps/ETA are measured from the video stage's own start (see emit_progress).
+    let video_started = Instant::now();
     let lookahead = options.settings.prefetch_frames.unwrap_or(4).clamp(1, 8);
     let mut scheduler = PrefetchScheduler::new(lookahead);
 
@@ -1159,6 +1181,19 @@ fn render_video_inner(
             tilt_x: camera_state.tilt_x,
             tilt_y: camera_state.tilt_y,
             perspective: camera_state.perspective,
+            tilt_z: camera_state.tilt_z,
+            window_offset_x: camera_state.window_offset_x,
+            window_offset_y: camera_state.window_offset_y,
+            window_lift: camera_state.window_lift,
+            shadow_offset_x: camera_state.shadow_offset_x,
+            shadow_offset_y: camera_state.shadow_offset_y,
+            shadow_lift: camera_state.shadow_lift,
+            bg_offset_x: camera_state.bg_offset_x,
+            bg_offset_y: camera_state.bg_offset_y,
+            bg_scale: camera_state.bg_scale,
+            bg_blur_boost: camera_state.bg_blur_boost,
+            lens_distortion: camera_state.lens_distortion,
+            lens_vignette: camera_state.lens_vignette,
         });
         let spotlight =
             (camera_state.spotlight.intensity > 0.0).then_some(ezdit_scene::ZoomSpotlightSample {
@@ -1313,14 +1348,23 @@ fn render_video_inner(
             .saturating_add(millis(encode_started));
 
         let elapsed = millis(started);
-        if index + 1 == plan.frames || elapsed.saturating_sub(last_progress) >= 100 {
+        let percent = overall_percent(ExportPhase::Video, index + 1, plan.frames, 0, 0);
+        let force = index + 1 == plan.frames || index == 0;
+        if progress_due(
+            force,
+            elapsed.saturating_sub(last_progress),
+            last_percent,
+            percent,
+        ) {
             last_progress = elapsed;
+            last_percent = percent;
             let bytes = std::fs::metadata(part_path).map_or(0, |metadata| metadata.len());
             emit_progress(
                 plan,
                 ExportPhase::Video,
                 index + 1,
                 started,
+                video_started,
                 0,
                 0,
                 bytes,
@@ -1420,6 +1464,11 @@ fn render_audio_file(
     let mut writer = std::io::BufWriter::with_capacity(1024 * 1024, file);
     let mut write_error: Option<String> = None;
     let mut frames_written = 0_u64;
+    // Audio progress follows the same cadence as video (see progress_due)
+    // instead of one channel send per mixdown chunk.
+    let audio_started = Instant::now();
+    let mut last_audio_progress_ms = 0_u64;
+    let mut last_audio_percent = 0.0_f64;
     let cancel = options.cancel.cloned();
     let channels = usize::from(plan.audio_channels.max(1));
 
@@ -1473,16 +1522,35 @@ fn render_audio_file(
             return;
         }
         frames_written = frames_written.saturating_add(chunk.frames);
-        emit_progress(
-            plan,
+        let audio_total = audio_frame_count(plan.duration, f64::from(plan.audio_sample_rate));
+        let percent = overall_percent(
             ExportPhase::Audio,
             0,
-            started,
+            plan.frames,
             frames_written,
-            audio_frame_count(plan.duration, f64::from(plan.audio_sample_rate)),
-            0,
-            callbacks,
+            audio_total,
         );
+        let elapsed = millis(started);
+        if progress_due(
+            false,
+            elapsed.saturating_sub(last_audio_progress_ms),
+            last_audio_percent,
+            percent,
+        ) {
+            last_audio_progress_ms = elapsed;
+            last_audio_percent = percent;
+            emit_progress(
+                plan,
+                ExportPhase::Audio,
+                0,
+                started,
+                audio_started,
+                frames_written,
+                audio_total,
+                0,
+                callbacks,
+            );
+        }
     };
 
     let result = render_mixdown_chunks(project, &mix_settings, &mut load, &mut emit);
@@ -1532,12 +1600,73 @@ fn to_planar(buffer: AudioBuffer) -> DecodedAudio {
     }
 }
 
+/// Whole-export fraction for a progress snapshot.
+///
+/// Audio preparation is a small early slice (2–5%), video frames the bulk
+/// (5–95%), finalising 97% and done 100%, so the bar moves continuously
+/// through every stage instead of holding at 0% through the mixdown and
+/// hitting 100% before the file is even moved into place.
+#[must_use]
+pub(crate) fn overall_percent(
+    phase: ExportPhase,
+    frame: u64,
+    frames: u64,
+    audio_frames: u64,
+    audio_total_frames: u64,
+) -> f64 {
+    match phase {
+        ExportPhase::Preparing => 0.0,
+        ExportPhase::Audio => {
+            let fraction = if audio_total_frames > 0 {
+                (audio_frames as f64 / audio_total_frames as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            // Snap the endpoints so the stage boundaries are exact
+            // (`0.02 + 0.03` is not bit-identical to `0.05`).
+            if fraction >= 1.0 {
+                0.05
+            } else {
+                0.02 + 0.03 * fraction
+            }
+        }
+        ExportPhase::Video => {
+            let fraction = if frames > 0 {
+                (frame as f64 / frames as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if fraction >= 1.0 {
+                0.95
+            } else if fraction <= 0.0 {
+                0.05
+            } else {
+                0.05 + 0.90 * fraction
+            }
+        }
+        ExportPhase::Finalizing => 0.97,
+        ExportPhase::Done => 1.0,
+    }
+}
+
+/// Whether a progress snapshot is due: at most every 50 ms normally (20 Hz),
+/// or after 33 ms when the fraction moved by at least half a percent, or when
+/// `force`d (first/last frame). This is the cadence that makes the bar feel
+/// continuous without a channel send + filesystem stat per rendered frame.
+#[must_use]
+pub(crate) fn progress_due(force: bool, since_last_ms: u64, previous: f64, now: f64) -> bool {
+    force
+        || (since_last_ms >= 50 && now > previous)
+        || (since_last_ms >= 33 && now - previous >= 0.005)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_progress(
     plan: &ExportPlan,
     phase: ExportPhase,
     frame: u64,
     started: Instant,
+    phase_started: Instant,
     audio_frames: u64,
     audio_total_frames: u64,
     encoded_bytes: u64,
@@ -1547,13 +1676,11 @@ fn emit_progress(
         return;
     };
     let elapsed_ms = millis(started);
-    let rate = if frame > 0 && elapsed_ms > 0 {
-        frame as f64 / (elapsed_ms as f64 / 1000.0)
-    } else {
-        0.0
-    };
-    let percent = if plan.frames > 0 {
-        (frame as f64 / plan.frames as f64).min(1.0)
+    // Rate from this stage's own start: probe + audio time used to drag the
+    // first video seconds' fps (and ETA) far below the real encode rate.
+    let phase_elapsed_ms = millis(phase_started);
+    let rate = if phase == ExportPhase::Video && frame > 0 && phase_elapsed_ms >= 250 {
+        frame as f64 / (phase_elapsed_ms as f64 / 1000.0)
     } else {
         0.0
     };
@@ -1561,7 +1688,7 @@ fn emit_progress(
         phase: Some(phase),
         frame,
         frames: plan.frames,
-        percent,
+        percent: overall_percent(phase, frame, plan.frames, audio_frames, audio_total_frames),
         elapsed_ms,
         fps: rate,
         eta_seconds: (rate > 0.0)

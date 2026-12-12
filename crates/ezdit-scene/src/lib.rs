@@ -39,11 +39,12 @@ pub use keystrokes::{
     layout_keystroke_chips, resolve_keystroke_style,
 };
 pub use layout::{
-    CameraResolution, CrossfadeWindow, MaskResolution, UvRect, ZoomSpotlightSample,
-    background_preset_index, clip_alpha_at, clip_blackout_at, crossfade_duration, crossfade_window,
+    CAMERA_FOCUS_SCREEN_SCALE, CameraResolution, CrossfadeWindow, MaskResolution, UvRect,
+    ZoomSpotlightSample, apply_camera_focus, background_preset_index, camera_focus_weight,
+    camera_focus_weight_at, clip_alpha_at, clip_blackout_at, crossfade_duration, crossfade_window,
     device_frame_index, fit_cover_uv, frame_pad_for, mask_kind_index, padding_scale,
-    project_tilt_point, select_camera_clip, write_cover_uv, write_mask_resolution,
-    write_scene_layer_placement, write_spotlight,
+    project_tilt_point, project_tilt_point_with_roll, select_camera_clip, write_cover_uv,
+    write_lens, write_mask_resolution, write_scene_layer_placement, write_spotlight,
 };
 
 /// Screen-space camera driven by timeline keyframes or auto-edit zoom blocks.
@@ -67,10 +68,54 @@ pub struct Camera {
     /// Perspective distance as a multiple of the layer's long side; `0` = no division.
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub perspective: f64,
+    /// Z-roll in radians, applied in-plane before pitch/yaw; `0` = flat.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub tilt_z: f64,
+    /// Window shift toward the focus as a fraction of the canvas size.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub window_offset_x: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub window_offset_y: f64,
+    /// Window depth lift in `0..=1`.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub window_lift: f64,
+    /// Drop-shadow shift opposite the tilt, as a fraction of the layer's short side.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub shadow_offset_x: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub shadow_offset_y: f64,
+    /// Shadow depth boost in `0..=1`.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub shadow_lift: f64,
+    /// Background counter-parallax offset in UV units.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub bg_offset_x: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub bg_offset_y: f64,
+    /// Background plane scale; `1` = identity.
+    #[serde(default = "default_bg_scale", skip_serializing_if = "is_one_f64")]
+    pub bg_scale: f64,
+    /// Depth-of-field blur boost in `0..=1` for the background plane.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub bg_blur_boost: f64,
+    /// Optical barrel distortion coefficient; `0` = straight (Lens effect only).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub lens_distortion: f64,
+    /// Soft focus vignette strength in `0..=1` (Lens effect only).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub lens_vignette: f64,
 }
 
 fn is_zero_f64(value: &f64) -> bool {
     *value == 0.0
+}
+
+fn is_one_f64(value: &f64) -> bool {
+    *value == 1.0
+}
+
+const fn default_bg_scale() -> f64 {
+    1.0
 }
 
 impl Default for Camera {
@@ -93,6 +138,19 @@ impl Camera {
             tilt_x: 0.0,
             tilt_y: 0.0,
             perspective: 0.0,
+            tilt_z: 0.0,
+            window_offset_x: 0.0,
+            window_offset_y: 0.0,
+            window_lift: 0.0,
+            shadow_offset_x: 0.0,
+            shadow_offset_y: 0.0,
+            shadow_lift: 0.0,
+            bg_offset_x: 0.0,
+            bg_offset_y: 0.0,
+            bg_scale: 1.0,
+            bg_blur_boost: 0.0,
+            lens_distortion: 0.0,
+            lens_vignette: 0.0,
         }
     }
 
@@ -170,6 +228,16 @@ pub struct SceneLayer {
     /// Perspective distance in layer pixels for the homography division; `0` = none.
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub perspective: f64,
+    /// Z-roll in radians about the layer centre; `0` = flat.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub tilt_z: f64,
+    /// Horizontal drop-shadow shift in layer (project) pixels, opposite the tilt.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub shadow_offset_x: f64,
+    /// Window depth-lift shadow boost in `0..=1` (tilt + explicit lift combined
+    /// by the renderer into opacity/blur growth).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub shadow_lift: f64,
 }
 
 impl Default for SceneLayer {
@@ -211,6 +279,9 @@ impl Default for SceneLayer {
             tilt_x: 0.0,
             tilt_y: 0.0,
             perspective: 0.0,
+            tilt_z: 0.0,
+            shadow_offset_x: 0.0,
+            shadow_lift: 0.0,
         }
     }
 }
@@ -230,6 +301,19 @@ pub struct SceneBackground {
     pub asset_id: Option<AssetId>,
     pub source_time: f64,
     pub blur: f64,
+    /// Zoom counter-parallax offset in UV units; `0` = the background plane is static.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub parallax_x: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub parallax_y: f64,
+    /// Background plane scale; `1` = identity. Magnifying the far plane is what
+    /// sells the depth separation behind the lifted window.
+    #[serde(default = "default_bg_scale", skip_serializing_if = "is_one_f64")]
+    pub parallax_scale: f64,
+    /// Depth-of-field blur boost in `0..=1` added on top of the authored `blur`
+    /// (already folded into [`SceneBackground::blur`] for the blur chain).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub blur_boost: f64,
 }
 
 impl Default for SceneBackground {
@@ -244,8 +328,39 @@ impl Default for SceneBackground {
             asset_id: None,
             source_time: 0.0,
             blur: 0.0,
+            parallax_x: 0.0,
+            parallax_y: 0.0,
+            parallax_scale: 1.0,
+            blur_boost: 0.0,
         }
     }
+}
+
+/// Optical lens treatment for one frame (Lens zoom effect only).
+///
+/// `center_x`/`center_y` are canvas pixels near the zoom focus; the post pass
+/// warps sampling radially around that centre and darkens the rim. Inactive
+/// (both strengths `0`) lenses are omitted from JSON and cost nothing.
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneLens {
+    pub distortion: f64,
+    pub vignette: f64,
+    pub center_x: f64,
+    pub center_y: f64,
+}
+
+impl SceneLens {
+    /// `true` when the lens leaves the frame untouched.
+    #[must_use]
+    pub fn is_inactive(self) -> bool {
+        self.distortion == 0.0 && self.vignette == 0.0
+    }
+}
+
+fn is_inactive_lens(value: &SceneLens) -> bool {
+    value.is_inactive()
 }
 
 /// Dimmed surround while a zoom is active.
@@ -278,6 +393,9 @@ pub struct Scene {
     pub cursor_enabled: bool,
     pub camera: Camera,
     pub spotlight: SceneSpotlight,
+    /// Optical lens warp for the post pass; omitted from JSON while inactive.
+    #[serde(default, skip_serializing_if = "is_inactive_lens")]
+    pub lens: SceneLens,
 }
 
 impl Scene {
@@ -405,6 +523,7 @@ impl SceneBuilder {
                 cursor_enabled: false,
                 camera: Camera::identity(),
                 spotlight: SceneSpotlight::default(),
+                lens: SceneLens::default(),
             },
             mask_scratch: MaskResolution::default(),
         }
@@ -433,8 +552,7 @@ impl SceneBuilder {
         scene.blackout = 0.0;
         scene.motion_blur = 0.0;
         scene.cursor_enabled = false;
-
-        layout::write_background(scene, project, time);
+        scene.lens = SceneLens::default();
 
         let source = if options.camera.is_none() && options.use_keyframe_camera {
             layout::select_camera_clip(project, time)
@@ -450,6 +568,17 @@ impl SceneBuilder {
             canvas_width,
             canvas_height,
         );
+        // The background (parallax + depth-of-field boost) and the lens warp both
+        // ride the resolved camera, so they resolve after it.
+        layout::write_background(scene, project, time);
+        layout::write_lens(
+            &mut scene.lens,
+            &scene.camera,
+            canvas_width,
+            canvas_height,
+            resolution.focus_x,
+            resolution.focus_y,
+        );
         layout::write_spotlight(
             &mut scene.spotlight,
             options.spotlight.as_ref(),
@@ -459,6 +588,27 @@ impl SceneBuilder {
             resolution.focus_x,
             resolution.focus_y,
         );
+
+        // Camera fullscreen envelope: only bites while a webcam layer is
+        // actually on screen, and is exactly `0` outside every segment, so
+        // scenes without the effect build byte-identically to before.
+        let has_webcam = project.tracks.iter().any(|track| {
+            track.kind == ezdit_model::TrackKind::Video
+                && !track.muted
+                && track
+                    .clips
+                    .iter()
+                    .filter(|clip| clip.kind == ezdit_model::ClipKind::Webcam)
+                    .any(|clip| {
+                        clip.transform.opacity > 0.0
+                            && layout::clip_alpha_at(track, clip, time) > 0.0
+                    })
+        });
+        let focus_weight = if has_webcam {
+            layout::camera_focus_weight_at(&project.camera_focus, time)
+        } else {
+            0.0
+        };
 
         let padding = project.background.padding;
         let mut count = 0usize;
@@ -477,10 +627,14 @@ impl SceneBuilder {
                 }
                 let use_keyframes = source.is_none_or(|source| source.id != clip.id);
                 let layer = layer_slot(&mut scene.layers, count);
+                // At the exact end of the last clip on the track, sample just inside the
+                // clip so the held final frame resolves to a real source frame instead of
+                // a source time at/past the end of the media.
+                let layer_time = layout::held_end_sample_time(track, clip, time).unwrap_or(time);
                 layout::write_layer(
                     layer,
                     clip,
-                    time,
+                    layer_time,
                     use_keyframes,
                     padding,
                     &scene.camera,
@@ -492,6 +646,15 @@ impl SceneBuilder {
                     clip.kind != ezdit_model::ClipKind::Webcam,
                 );
                 layer.opacity = math::clamp(layer.opacity * alpha, 0.0, 1.0);
+                if focus_weight > 0.0 {
+                    layout::apply_camera_focus(
+                        layer,
+                        clip.kind == ezdit_model::ClipKind::Webcam,
+                        focus_weight,
+                        canvas_width,
+                        canvas_height,
+                    );
+                }
                 if layer.opacity <= 0.0 {
                     continue;
                 }
@@ -582,18 +745,21 @@ pub fn cursor_scene_point(scene: &Scene, x: f64, y: f64, clip_id: Option<&ClipId
         };
         let dx = (u - 0.5) * layer.width;
         let dy = (v - 0.5) * layer.height;
+        // Clip rotation only here; the Z-roll is applied inside the tilt projection,
+        // in the same order the shader adds it before the pitch/yaw homography.
         let (sin, cos) = layer.rotation.sin_cos();
         let rotated_x = dx * cos - dy * sin;
         let rotated_y = dx * sin + dy * cos;
         // Same rotation-then-tilt order as the clip shader, so the tip stays on its pixel
         // even while the plane is perspective-tilted by a 3D zoom effect.
-        return layout::project_tilt_point(
+        return layout::project_tilt_point_with_roll(
             layer.x + layer.width * 0.5,
             layer.y + layer.height * 0.5,
             rotated_x,
             rotated_y,
             layer.tilt_x,
             layer.tilt_y,
+            layer.tilt_z,
             layer.perspective,
         );
     }
@@ -603,13 +769,14 @@ pub fn cursor_scene_point(scene: &Scene, x: f64, y: f64, clip_id: Option<&ClipId
     let flat_y = f64::from(scene.height) * 0.5
         + (y * f64::from(scene.height) - camera.center_y) * camera.scale;
     let long_side = f64::from(scene.width).max(f64::from(scene.height));
-    layout::project_tilt_point(
+    layout::project_tilt_point_with_roll(
         f64::from(scene.width) * 0.5,
         f64::from(scene.height) * 0.5,
         flat_x - f64::from(scene.width) * 0.5,
         flat_y - f64::from(scene.height) * 0.5,
         camera.tilt_x,
         camera.tilt_y,
+        camera.tilt_z,
         if camera.perspective > 0.0 {
             camera.perspective * long_side
         } else {
@@ -714,6 +881,7 @@ mod tests {
             captions: Vec::new(),
             zooms: None,
             blurs: None,
+            camera_focus: Vec::new(),
             keystrokes: None,
             keystroke_style: None,
             assets: None,
@@ -745,6 +913,25 @@ mod tests {
             use_keyframe_camera: false,
             spotlight: None,
         }
+    }
+
+    #[test]
+    fn background_blur_propagates_from_project_to_scene() {
+        let mut project = screen_project(full_transform());
+        project.background.kind = ezdit_model::BackgroundType::Image;
+        project.background.asset_id = Some(AssetId::from("background-image"));
+        project.background.blur = 42.0;
+        let scene = build_scene(&project, 0.0, &BuildSceneOptions::default());
+        assert_eq!(scene.background.kind, ezdit_model::BackgroundType::Image);
+        assert_eq!(scene.background.blur, 42.0);
+        assert_eq!(
+            scene.background.asset_id.as_ref().map(|id| id.as_str()),
+            Some("background-image")
+        );
+
+        project.background.blur = 250.0;
+        let scene = build_scene(&project, 0.0, &BuildSceneOptions::default());
+        assert_eq!(scene.background.blur, 100.0);
     }
 
     #[test]
@@ -825,6 +1012,7 @@ mod tests {
             cursor_enabled: true,
             camera: Camera::identity(),
             spotlight: SceneSpotlight::default(),
+            lens: SceneLens::default(),
         };
         let id = ClipId::from("clip-screen");
         // Source point at the crop's left edge: fraction 0 across the placed layer, i.e.
@@ -901,6 +1089,84 @@ mod tests {
     }
 
     #[test]
+    fn first_frame_is_visible_at_zero() {
+        // Regression: a freshly imported clip at t=0 must resolve to a layer sampling the
+        // first source frame, not blank canvas.
+        let project = screen_project(full_transform());
+        let scene = build_scene(&project, 0.0, &BuildSceneOptions::default());
+        let layer = find_scene_layer(&scene, &ClipId::from("clip-screen"))
+            .expect("the clip is visible at t=0");
+        assert_eq!(layer.source_time, 0.0);
+        let track = &project.tracks[0];
+        assert_eq!(layout::clip_alpha_at(track, &track.clips[0], 0.0), 1.0);
+    }
+
+    #[test]
+    fn last_frame_is_held_at_the_exact_end_of_the_last_clip() {
+        // Regression: playback parks the playhead at exactly the project duration, which is
+        // the last clip's end; the half-open range used to drop the clip there and flash
+        // blank canvas instead of holding the final frame.
+        let project = screen_project(full_transform());
+        let track = &project.tracks[0];
+        let clip = &track.clips[0];
+        assert_eq!(layout::clip_alpha_at(track, clip, 10.0), 1.0);
+        assert_eq!(
+            layout::clip_alpha_at(track, clip, 11.0),
+            0.0,
+            "the hold is one instant at the end, not a freeze past it"
+        );
+
+        let scene = build_scene(&project, 10.0, &BuildSceneOptions::default());
+        let layer = find_scene_layer(&scene, &ClipId::from("clip-screen"))
+            .expect("the last clip holds its final frame at t=duration");
+        assert!(
+            layer.source_time < 10.0 && layer.source_time > 9.999,
+            "the held frame samples just inside the clip, got {}",
+            layer.source_time
+        );
+        assert!(
+            (layer.source_time - 9.9999).abs() < 1e-9,
+            "held source time is end - epsilon, got {}",
+            layer.source_time
+        );
+
+        let past = build_scene(&project, 11.0, &BuildSceneOptions::default());
+        assert!(
+            find_scene_layer(&past, &ClipId::from("clip-screen")).is_none(),
+            "past the parked end the clip is gone (a real gap)"
+        );
+    }
+
+    #[test]
+    fn interior_cut_does_not_hold_the_previous_clip() {
+        // At a cut (t == previous.end == next.start) the successor owns the instant; only
+        // the final clip of the timeline holds at its end.
+        let mut project = screen_project(full_transform());
+        project.tracks[0].clips[0].duration = 5.0;
+        let mut second = project.tracks[0].clips[0].clone();
+        second.id = ClipId::from("clip-second");
+        second.start = 5.0;
+        project.tracks[0].clips.push(second);
+
+        let cut = build_scene(&project, 5.0, &BuildSceneOptions::default());
+        let ids: Vec<&str> = cut
+            .active_layers()
+            .iter()
+            .map(|layer| layer.id.as_str())
+            .collect();
+        assert_eq!(ids, ["clip-second"], "the successor owns the cut instant");
+
+        let end = build_scene(&project, 10.0, &BuildSceneOptions::default());
+        let layer = find_scene_layer(&end, &ClipId::from("clip-second"))
+            .expect("the final clip holds at the timeline end");
+        assert!(
+            (layer.source_time - 4.9999).abs() < 1e-9,
+            "held source time is source_in + duration - epsilon, got {}",
+            layer.source_time
+        );
+    }
+
+    #[test]
     fn webcam_layer_never_tilts() {
         use ezdit_model::ClipKind;
         let mut project = screen_project(full_transform());
@@ -925,8 +1191,374 @@ mod tests {
         let scene = build_scene(&project, 5.0, &options);
         let layer = find_scene_layer(&scene, &ClipId::from("clip-screen")).expect("webcam layer");
         assert_eq!(
-            (layer.tilt_x, layer.tilt_y, layer.perspective),
-            (0.0, 0.0, 0.0)
+            (layer.tilt_x, layer.tilt_y, layer.tilt_z, layer.perspective),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        assert_eq!(layer.shadow_lift, 0.0);
+        assert_eq!(layer.shadow_offset_x, 0.0);
+    }
+
+    #[test]
+    fn zoom_dynamics_propagate_distinctly_into_scene() {
+        use ezdit_model::ZoomEffect;
+        let project = screen_project(full_transform());
+        let camera_for = |effect: ZoomEffect| {
+            let tilt = effect.tilt(1.0, 1.0, 0.5, 0.0);
+            Camera {
+                scale: 2.0,
+                center_x: 960.0,
+                center_y: 540.0,
+                tilt_x: tilt.pitch,
+                tilt_y: tilt.yaw,
+                tilt_z: tilt.roll,
+                perspective: tilt.perspective,
+                window_offset_x: tilt.window_offset_x,
+                window_offset_y: tilt.window_offset_y,
+                window_lift: tilt.window_lift,
+                shadow_offset_x: tilt.shadow_offset_x,
+                shadow_offset_y: tilt.shadow_offset_y,
+                shadow_lift: tilt.shadow_lift,
+                bg_offset_x: tilt.bg_offset_x,
+                bg_offset_y: tilt.bg_offset_y,
+                bg_scale: tilt.bg_scale,
+                bg_blur_boost: tilt.bg_blur_boost,
+                lens_distortion: tilt.lens_distortion,
+                lens_vignette: tilt.lens_vignette,
+                ..Camera::identity()
+            }
+        };
+        let build = |effect: ZoomEffect| {
+            build_scene(
+                &project,
+                5.0,
+                &BuildSceneOptions {
+                    camera: Some(camera_for(effect)),
+                    use_keyframe_camera: false,
+                    spotlight: None,
+                },
+            )
+        };
+
+        // Classic: camera scales, but no parallax, lift, roll or lens anywhere.
+        let classic = build(ZoomEffect::Classic);
+        let classic_layer =
+            find_scene_layer(&classic, &ClipId::from("clip-screen")).expect("screen layer");
+        assert_eq!(classic.background.parallax_x, 0.0);
+        assert_eq!(classic.background.parallax_scale, 1.0);
+        assert!(classic.lens.is_inactive());
+        assert_eq!(classic_layer.tilt_z, 0.0);
+        assert_eq!(classic_layer.shadow_lift, 0.0);
+
+        // Parallax Depth: background counter-pans + scales + blurs; window shifts
+        // the other way and lifts its shadow opposite the lean.
+        let parallax = build(ZoomEffect::Dynamic3d);
+        let parallax_layer =
+            find_scene_layer(&parallax, &ClipId::from("clip-screen")).expect("screen layer");
+        assert!(parallax.background.parallax_x < -0.06);
+        assert!((parallax.background.parallax_scale - 1.08).abs() < 1e-9);
+        assert!(parallax.background.blur_boost > 0.5);
+        assert!(parallax.background.blur > classic.background.blur);
+        assert!(parallax_layer.tilt_z.abs() > 0.05);
+        assert!(parallax_layer.shadow_lift > 0.9);
+        assert!(parallax_layer.shadow_offset_x < 0.0);
+        assert!(parallax.lens.is_inactive());
+        // Window shift moves the placed layer right while the background pans left.
+        assert!(parallax_layer.x > classic_layer.x);
+
+        // 3D Stage: strong pitch + perspective + lift, mild background motion.
+        let stage = build(ZoomEffect::Tilt3d);
+        let stage_layer =
+            find_scene_layer(&stage, &ClipId::from("clip-screen")).expect("screen layer");
+        assert!(stage_layer.tilt_x.abs() > 0.2);
+        assert!(stage_layer.perspective > 0.0);
+        assert!(stage_layer.shadow_lift > 0.5);
+        assert!(stage.background.parallax_x.abs() < parallax.background.parallax_x.abs());
+
+        // Dolly: roll + upward window drift, background trailing the other way.
+        let dolly = build(ZoomEffect::Dolly);
+        let dolly_layer =
+            find_scene_layer(&dolly, &ClipId::from("clip-screen")).expect("screen layer");
+        assert!(dolly_layer.tilt_z.abs() > 0.04);
+        assert!(dolly.background.parallax_y > 0.0);
+        assert!(dolly_layer.y < classic_layer.y);
+
+        // Lens Focus: only effect with an active lens warp in the scene.
+        let lens = build(ZoomEffect::Lens);
+        assert!(!lens.lens.is_inactive());
+        assert!(lens.lens.distortion > 0.15 && lens.lens.vignette > 0.4);
+        assert!(
+            (lens.lens.center_x - 960.0).abs() < 1e-9 && (lens.lens.center_y - 540.0).abs() < 1e-9,
+            "lens centres on the zoom focus: {:?}",
+            lens.lens
+        );
+        assert!(stage.lens.is_inactive() && dolly.lens.is_inactive());
+
+        // Roll in the tilt projection moves corner points (cursor contract).
+        let rolled =
+            layout::project_tilt_point_with_roll(960.0, 540.0, 400.0, 0.0, 0.0, 0.0, 0.1, 3000.0);
+        assert!((rolled.0 - 1260.0).abs() > 1.0 || (rolled.1 - 540.0).abs() > 1.0);
+        assert_eq!(
+            layout::project_tilt_point_with_roll(
+                960.0, 540.0, 400.0, -120.0, 0.0, 0.0, 0.0, 3000.0
+            ),
+            (1360.0, 420.0)
+        );
+    }
+
+    fn camera_focus_project(with_segment: bool) -> Project {
+        use ezdit_model::{
+            CameraFocusId, CameraFocusSegment, Easing, MaskKeyframe, MaskStyle, Shadow, Track,
+            TrackKind,
+        };
+        let mut project = screen_project(full_transform());
+        let mut webcam = project.tracks[0].clips[0].clone();
+        webcam.id = ClipId::from("clip-webcam");
+        webcam.kind = ezdit_model::ClipKind::Webcam;
+        webcam.transform = ezdit_model::Transform {
+            x: 1512.0,
+            y: 672.0,
+            width: 360.0,
+            height: 360.0,
+            scale: 1.0,
+            rotation: 0.0,
+            opacity: 1.0,
+            radius: 18.0,
+        };
+        webcam.effects = ezdit_model::ClipEffects::default();
+        webcam.mask = Some(MaskStyle {
+            shape: ezdit_model::MaskShape::Circle,
+            radius: None,
+            feather: Some(2.0),
+            // Legacy border/shape-transition data: must never reach the scene.
+            border_width: Some(8.0),
+            border_color: Some("#ffffff".to_owned()),
+            keyframes: Some(vec![MaskKeyframe {
+                time: 0.0,
+                shape: ezdit_model::MaskShape::Square,
+                duration: Some(10.0),
+                easing: Some(Easing::EaseInOut),
+            }]),
+        });
+        webcam.shadow = Some(Shadow {
+            opacity: Some(0.4),
+            blur: Some(40.0),
+            offset_y: None,
+        });
+        webcam.frame = None;
+        project.tracks.insert(
+            0,
+            Track {
+                id: "track-webcam".into(),
+                kind: TrackKind::Video,
+                name: "Webcam".into(),
+                muted: false,
+                locked: false,
+                clips: vec![webcam],
+                extra: serde_json::Map::new(),
+            },
+        );
+        if with_segment {
+            project.camera_focus = vec![CameraFocusSegment {
+                id: CameraFocusId::from("cf-1"),
+                start: 2.0,
+                end: 6.0,
+                transition_in: 1.0,
+                transition_out: 1.0,
+                extra: serde_json::Map::new(),
+            }];
+        }
+        project
+    }
+
+    #[test]
+    fn camera_focus_envelope_ramps_holds_returns_and_clamps() {
+        use ezdit_model::{CameraFocusId, CameraFocusSegment};
+        let segment = CameraFocusSegment {
+            id: CameraFocusId::from("cf"),
+            start: 2.0,
+            end: 6.0,
+            transition_in: 1.0,
+            transition_out: 1.0,
+            extra: serde_json::Map::new(),
+        };
+        let weight = |time| layout::camera_focus_weight(&segment, time);
+        assert_eq!(weight(1.0), 0.0, "before the segment");
+        assert_eq!(weight(2.0), 0.0, "at the start the camera is still in PiP");
+        assert!(
+            (weight(2.5) - 0.5).abs() < 1e-9,
+            "halfway in: {}",
+            weight(2.5)
+        );
+        assert_eq!(weight(4.0), 1.0, "holds at fullscreen");
+        assert!(
+            (weight(5.5) - 0.5).abs() < 1e-9,
+            "halfway back: {}",
+            weight(5.5)
+        );
+        assert_eq!(weight(6.0), 0.0, "at the end the camera is home again");
+        assert_eq!(layout::camera_focus_weight_at(&[], 3.0), 0.0);
+
+        // Ramps longer than the segment clamp proportionally and meet in the middle.
+        let short = CameraFocusSegment {
+            transition_in: 1.0,
+            transition_out: 1.0,
+            start: 0.0,
+            end: 0.6,
+            ..segment
+        };
+        assert!((layout::camera_focus_weight(&short, 0.15) - 0.5).abs() < 1e-9);
+        assert_eq!(layout::camera_focus_weight(&short, 0.3), 1.0);
+    }
+
+    #[test]
+    fn camera_fullscreen_expands_returns_and_ignores_legacy_mask_data() {
+        let project = camera_focus_project(true);
+        let plain = camera_focus_project(false);
+        let layer_at = |scene: &Scene, id: &str| {
+            find_scene_layer(scene, &ClipId::from(id))
+                .unwrap_or_else(|| panic!("{id} layer"))
+                .clone()
+        };
+
+        // p = 0 at the segment start: byte-identical to a project with no segment,
+        // the legacy border is forced off and the shape keyframes never evaluate
+        // (Circle stays Circle, no morph).
+        let at_start = build_scene(&project, 2.0, &BuildSceneOptions::default());
+        let plain_start = build_scene(&plain, 2.0, &BuildSceneOptions::default());
+        assert_eq!(
+            serde_json::to_value(&at_start).expect("scene serialises"),
+            serde_json::to_value(&plain_start).expect("scene serialises"),
+            "p=0 must be identical to having no camera focus segment"
+        );
+        let webcam = layer_at(&at_start, "clip-webcam");
+        assert_eq!(
+            (webcam.x, webcam.y, webcam.width, webcam.height),
+            (1512.0, 672.0, 360.0, 360.0)
+        );
+        assert_eq!(webcam.border_width, 0.0, "webcam borders never render");
+        assert_eq!(
+            webcam.mask_kind,
+            layout::mask_kind_index(ezdit_model::MaskShape::Circle)
+        );
+        assert_eq!(
+            webcam.mask_morph, 0.0,
+            "shape transitions are not evaluated"
+        );
+
+        // p = 0.5 halfway in: the camera is halfway to fullscreen (rect, radius,
+        // mask morph and shadow all halfway) and the screen has shrunk toward
+        // the canvas centre and faded to half opacity.
+        let halfway = build_scene(&project, 2.5, &BuildSceneOptions::default());
+        let webcam = layer_at(&halfway, "clip-webcam");
+        assert!((webcam.x - 756.0).abs() < 1e-9, "x {}", webcam.x);
+        assert!((webcam.y - 336.0).abs() < 1e-9, "y {}", webcam.y);
+        assert!((webcam.width - 1140.0).abs() < 1e-9, "w {}", webcam.width);
+        assert!((webcam.height - 720.0).abs() < 1e-9, "h {}", webcam.height);
+        assert!(
+            (webcam.radius - 9.0).abs() < 1e-9,
+            "radius {}",
+            webcam.radius
+        );
+        assert!((webcam.mask_radius - 9.0).abs() < 1e-9);
+        assert!((webcam.mask_morph - 0.5).abs() < 1e-9);
+        assert_eq!(
+            webcam.mask_next_kind,
+            layout::mask_kind_index(ezdit_model::MaskShape::Full)
+        );
+        assert!((webcam.shadow_opacity - 0.2).abs() < 1e-9);
+        assert_eq!(webcam.border_width, 0.0);
+        let screen = layer_at(&halfway, "clip-screen");
+        assert!(
+            (screen.opacity - 0.5).abs() < 1e-9,
+            "screen {}",
+            screen.opacity
+        );
+        assert!((screen.width - 1920.0 * 0.96).abs() < 1e-9);
+        assert!((screen.height - 1080.0 * 0.96).abs() < 1e-9);
+        assert!(
+            (screen.x - 38.4).abs() < 1e-9,
+            "scaled about centre: x {}",
+            screen.x
+        );
+        assert!(
+            (screen.y - 21.6).abs() < 1e-9,
+            "scaled about centre: y {}",
+            screen.y
+        );
+
+        // p = 1: the camera fills the frame squarely and the screen is gone.
+        let full = build_scene(&project, 4.0, &BuildSceneOptions::default());
+        let webcam = layer_at(&full, "clip-webcam");
+        assert_eq!(
+            (webcam.x, webcam.y, webcam.width, webcam.height),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+        assert_eq!(webcam.radius, 0.0);
+        assert_eq!(webcam.mask_radius, 0.0);
+        assert_eq!(webcam.mask_morph, 1.0);
+        assert_eq!(webcam.shadow_opacity, 0.0);
+        assert!(
+            find_scene_layer(&full, &ClipId::from("clip-screen")).is_none(),
+            "the screen fades fully away at p=1"
+        );
+
+        // Halfway back out (t=5.5) mirrors halfway in, and at the segment end
+        // (t=6) everything is exactly home: the original PiP corner, the full
+        // screen at full opacity.
+        let returning = build_scene(&project, 5.5, &BuildSceneOptions::default());
+        let webcam = layer_at(&returning, "clip-webcam");
+        assert!((webcam.x - 756.0).abs() < 1e-9 && (webcam.width - 1140.0).abs() < 1e-9);
+        assert!((layer_at(&returning, "clip-screen").opacity - 0.5).abs() < 1e-9);
+
+        let home = build_scene(&project, 6.0, &BuildSceneOptions::default());
+        let webcam = layer_at(&home, "clip-webcam");
+        assert_eq!(
+            (
+                webcam.x,
+                webcam.y,
+                webcam.width,
+                webcam.height,
+                webcam.radius
+            ),
+            (1512.0, 672.0, 360.0, 360.0, 18.0),
+            "the camera glides back to its exact original PiP rect"
+        );
+        let screen = layer_at(&home, "clip-screen");
+        assert_eq!(screen.opacity, 1.0);
+        assert_eq!(
+            (screen.x, screen.y, screen.width, screen.height),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+
+        // And the legacy border/shape data is ignored at every time, segment or not.
+        let plain_late = build_scene(&plain, 3.0, &BuildSceneOptions::default());
+        let webcam = layer_at(&plain_late, "clip-webcam");
+        assert_eq!(webcam.border_width, 0.0);
+        assert_eq!(
+            webcam.mask_kind,
+            layout::mask_kind_index(ezdit_model::MaskShape::Circle)
+        );
+        assert_eq!(webcam.mask_morph, 0.0);
+    }
+
+    #[test]
+    fn camera_focus_without_a_webcam_layer_leaves_the_screen_alone() {
+        use ezdit_model::{CameraFocusId, CameraFocusSegment};
+        let mut project = screen_project(full_transform());
+        let plain = build_scene(&project, 4.0, &BuildSceneOptions::default());
+        project.camera_focus = vec![CameraFocusSegment {
+            id: CameraFocusId::from("cf-1"),
+            start: 2.0,
+            end: 6.0,
+            transition_in: 1.0,
+            transition_out: 1.0,
+            extra: serde_json::Map::new(),
+        }];
+        let focused = build_scene(&project, 4.0, &BuildSceneOptions::default());
+        assert_eq!(
+            serde_json::to_value(&focused).expect("scene serialises"),
+            serde_json::to_value(&plain).expect("scene serialises"),
+            "no webcam on screen means no fullscreen spotlight"
         );
     }
 }

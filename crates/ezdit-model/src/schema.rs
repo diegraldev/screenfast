@@ -6,7 +6,8 @@
 //! optional and migrations fill defaults (see `ezdit-model`'s migration module).
 
 use ezdit_core::{
-    AssetId, BlurBlockId, CaptionId, ClipId, KeyModifiers, KeystrokeId, ProjectId, TrackId, ZoomId,
+    AssetId, BlurBlockId, CameraFocusId, CaptionId, ClipId, KeyModifiers, KeystrokeId, ProjectId,
+    TrackId, ZoomId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -370,7 +371,11 @@ pub enum ZoomEase {
     Spring,
 }
 
-/// Visual treatment of a zoom: flat, or a perspective tilt of the screen plane.
+/// Visual treatment of a zoom. The six effects are deliberately distinct channels,
+/// not six strengths of one tilt: flat, an orbiting 3D stage, a counter-panning
+/// parallax depth, a vertical crane push, a living handheld sway, and an optical
+/// lens pop. Every channel is driven by the same eased zoom envelope and is exactly
+/// the identity at `weight == 0`, so zoom-out never snaps.
 ///
 /// Stored per segment ([`ZoomSegment::effect`], `None` inherits the project default from
 /// [`Project::zoom_effect`]) and as the project-wide default for new/inheriting segments.
@@ -380,26 +385,34 @@ pub enum ZoomEffect {
     /// Clean flat 2D spring zoom (the original behaviour, no tilt).
     #[default]
     Classic,
-    /// Smooth 3D perspective tilt angled toward the zoom focus point.
+    /// Unmistakable 3D perspective orbit angled toward the zoom focus point, with an
+    /// elevated shadow opposite the tilt so the window floats in 3D space.
     #[serde(rename = "tilt-3d")]
     Tilt3d,
-    /// Stronger cinematic orbit that leans with the focus offset.
+    /// Dramatic multi-plane depth: the window shifts and leans toward the focus while
+    /// the background counter-pans and scales on a separate, softly blurred plane.
     #[serde(rename = "dynamic-3d")]
     Dynamic3d,
-    /// Subtle push-in with a gentle upward pitch (dolly/crane depth feel).
+    /// Cinematic forward/vertical crane push-in: gentle upward pitch, a subtle
+    /// Z-roll toward the focus and a slower background drift.
     Dolly,
-    /// Organic micro-drift with a soft perspective tilt while zoomed in.
+    /// Living handheld camera while zoomed: continuous multi-frequency
+    /// pitch/yaw/roll sway with a gentle window/background differential drift.
     Float,
+    /// Optical macro lens pop: subtle barrel distortion and a soft focus vignette
+    /// centred near the zoom focus, plus a small forward bow.
+    Lens,
 }
 
 impl ZoomEffect {
     /// Every effect, in picker order.
-    pub const ALL: [ZoomEffect; 5] = [
+    pub const ALL: [ZoomEffect; 6] = [
         ZoomEffect::Classic,
         ZoomEffect::Tilt3d,
         ZoomEffect::Dynamic3d,
         ZoomEffect::Dolly,
         ZoomEffect::Float,
+        ZoomEffect::Lens,
     ];
 
     /// Short picker label.
@@ -407,10 +420,11 @@ impl ZoomEffect {
     pub const fn label(self) -> &'static str {
         match self {
             ZoomEffect::Classic => "Classic",
-            ZoomEffect::Tilt3d => "Tilt 3D",
-            ZoomEffect::Dynamic3d => "Dynamic 3D",
+            ZoomEffect::Tilt3d => "3D Stage",
+            ZoomEffect::Dynamic3d => "Parallax",
             ZoomEffect::Dolly => "Dolly",
             ZoomEffect::Float => "Float",
+            ZoomEffect::Lens => "Lens Focus",
         }
     }
 
@@ -423,14 +437,17 @@ impl ZoomEffect {
             ZoomEffect::Dynamic3d => "dynamic-3d",
             ZoomEffect::Dolly => "dolly",
             ZoomEffect::Float => "float",
+            ZoomEffect::Lens => "lens",
         }
     }
 
-    /// Eased perspective tilt for one frame.
+    /// Eased zoom dynamics for one frame: tilt/roll, window shift and lift, shadow
+    /// shift, background parallax (offset + scale + depth-of-field blur boost) and
+    /// optical lens distortion/vignette.
     ///
     /// `weight` is the zoom envelope (`0` at 1×, `1` fully zoomed); `focus_x`/`focus_y` are the
     /// normalized zoom focus (`0.5` = canvas centre); `time` drives only the [`Self::Float`]
-    /// micro-drift. Pitch/yaw are radians about the layer centre and `perspective` is a distance
+    /// sway. Pitch/yaw/roll are radians about the layer centre and `perspective` is a distance
     /// factor relative to the layer's long side (`0.0` = orthographic, never divide by it).
     /// At `weight <= 0` every effect is exactly the identity, so zoom-out can never snap.
     #[must_use]
@@ -453,28 +470,138 @@ impl ZoomEffect {
         let ox = offset(focus_x);
         let oy = offset(focus_y);
         let t = if time.is_finite() { time } else { 0.0 };
-        let (pitch, yaw, perspective) = match self {
-            ZoomEffect::Classic => (0.0, 0.0, 0.0),
-            ZoomEffect::Tilt3d => (-oy * 0.07 + 0.045, ox * 0.10, 3.4),
-            ZoomEffect::Dynamic3d => (-oy * 0.15 + 0.07, ox * 0.20, 2.7),
-            ZoomEffect::Dolly => (0.075 - oy * 0.02, ox * 0.03, 4.2),
-            ZoomEffect::Float => (
-                0.03 - oy * 0.04 + (t * 0.47).cos() * 0.014,
-                ox * 0.05 + (t * 0.6).sin() * 0.018,
-                3.8,
-            ),
+        // Full-strength channels per effect (before the envelope). Each effect owns a
+        // different combination so the six looks are unmistakable side by side:
+        // Tilt3d orbits, Dynamic3d counter-pans the background, Dolly cranes up,
+        // Float sways with time, Lens distorts optically.
+        let full = match self {
+            ZoomEffect::Classic => ZoomTilt::IDENTITY,
+            ZoomEffect::Tilt3d => ZoomTilt {
+                pitch: -oy * 0.18 + 0.24,
+                yaw: ox * 0.28,
+                roll: -ox * 0.03,
+                perspective: 2.1,
+                window_offset_x: ox * 0.012,
+                window_offset_y: oy * 0.008 - 0.004,
+                window_lift: 0.7,
+                shadow_offset_x: -ox * 0.03,
+                shadow_offset_y: 0.035,
+                shadow_lift: 0.7,
+                bg_offset_x: -ox * 0.02,
+                bg_offset_y: -oy * 0.015,
+                bg_scale: 1.02,
+                bg_blur_boost: 0.15,
+                lens_distortion: 0.0,
+                lens_vignette: 0.0,
+            },
+            ZoomEffect::Dynamic3d => ZoomTilt {
+                pitch: -oy * 0.30 + 0.12,
+                yaw: ox * 0.38,
+                roll: -ox * 0.07,
+                perspective: 1.9,
+                window_offset_x: ox * 0.035,
+                window_offset_y: oy * 0.025 - 0.006,
+                window_lift: 1.0,
+                shadow_offset_x: -ox * 0.045,
+                shadow_offset_y: 0.05,
+                shadow_lift: 1.0,
+                bg_offset_x: -ox * 0.08,
+                bg_offset_y: -oy * 0.06,
+                bg_scale: 1.08,
+                bg_blur_boost: 0.55,
+                lens_distortion: 0.0,
+                lens_vignette: 0.0,
+            },
+            ZoomEffect::Dolly => ZoomTilt {
+                pitch: 0.14 - oy * 0.05,
+                yaw: ox * 0.06,
+                roll: ox * 0.05,
+                perspective: 3.2,
+                window_offset_x: ox * 0.006,
+                window_offset_y: -0.018 + oy * 0.008,
+                window_lift: 0.35,
+                shadow_offset_x: -ox * 0.01,
+                shadow_offset_y: 0.02,
+                shadow_lift: 0.35,
+                bg_offset_x: -ox * 0.008,
+                bg_offset_y: 0.012,
+                bg_scale: 1.03,
+                bg_blur_boost: 0.25,
+                lens_distortion: 0.0,
+                lens_vignette: 0.0,
+            },
+            ZoomEffect::Float => {
+                let sway_x = (t * 0.43).sin() * 0.012 + (t * 1.07).sin() * 0.005;
+                let sway_y = (t * 0.51).cos() * 0.010 + (t * 1.31).sin() * 0.004;
+                ZoomTilt {
+                    pitch: 0.04 - oy * 0.06
+                        + (t * 0.47).cos() * 0.035
+                        + (t * 1.13 + 1.3).cos() * 0.018,
+                    yaw: ox * 0.08 + (t * 0.6).sin() * 0.04 + (t * 1.31).sin() * 0.02,
+                    roll: (t * 0.53 + 0.7).sin() * 0.045 + (t * 1.7).sin() * 0.015,
+                    perspective: 2.8,
+                    window_offset_x: sway_x + ox * 0.006,
+                    window_offset_y: sway_y + oy * 0.005 - 0.004,
+                    window_lift: 0.3,
+                    shadow_offset_x: -sway_x * 0.8,
+                    shadow_offset_y: 0.015,
+                    shadow_lift: 0.3,
+                    // The background trails the window (differential drift), so the
+                    // frame feels like a physical handheld camera, not a flat pan.
+                    bg_offset_x: -sway_x * 0.6 - ox * 0.01,
+                    bg_offset_y: -sway_y * 0.6 - oy * 0.008,
+                    bg_scale: 1.02,
+                    bg_blur_boost: 0.1,
+                    lens_distortion: 0.0,
+                    lens_vignette: 0.0,
+                }
+            }
+            ZoomEffect::Lens => ZoomTilt {
+                pitch: -oy * 0.08 + 0.03,
+                yaw: ox * 0.10,
+                roll: -ox * 0.02,
+                perspective: 2.6,
+                window_offset_x: ox * 0.008,
+                window_offset_y: oy * 0.006,
+                window_lift: 0.45,
+                shadow_offset_x: -ox * 0.015,
+                shadow_offset_y: 0.022,
+                shadow_lift: 0.45,
+                bg_offset_x: -ox * 0.02,
+                bg_offset_y: -oy * 0.015,
+                bg_scale: 1.015,
+                bg_blur_boost: 0.2,
+                lens_distortion: 0.22,
+                lens_vignette: 0.55,
+            },
         };
         ZoomTilt {
-            pitch: pitch * w,
-            yaw: yaw * w,
-            perspective,
+            pitch: full.pitch * w,
+            yaw: full.yaw * w,
+            roll: full.roll * w,
+            perspective: full.perspective,
+            window_offset_x: full.window_offset_x * w,
+            window_offset_y: full.window_offset_y * w,
+            window_lift: full.window_lift * w,
+            shadow_offset_x: full.shadow_offset_x * w,
+            shadow_offset_y: full.shadow_offset_y * w,
+            shadow_lift: full.shadow_lift * w,
+            bg_offset_x: full.bg_offset_x * w,
+            bg_offset_y: full.bg_offset_y * w,
+            bg_scale: 1.0 + (full.bg_scale - 1.0) * w,
+            bg_blur_boost: full.bg_blur_boost * w,
+            lens_distortion: full.lens_distortion * w,
+            lens_vignette: full.lens_vignette * w,
         }
     }
 }
 
-/// One frame of perspective tilt derived from a [`ZoomEffect`].
+/// One frame of zoom dynamics derived from a [`ZoomEffect`]: the perspective tilt
+/// plus every other channel (window shift/lift, shadow shift, background parallax
+/// and optical lens distortion) an effect may move. All fields are additive with
+/// identity defaults, so payloads written before a channel existed parse unchanged.
 #[allow(missing_docs)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ZoomTilt {
     /// Rotation about the horizontal axis, radians.
@@ -483,23 +610,97 @@ pub struct ZoomTilt {
     /// Rotation about the vertical axis, radians.
     #[serde(default)]
     pub yaw: f64,
+    /// Rotation about the view (Z) axis, radians; `+` rolls clockwise in y-down space.
+    #[serde(default)]
+    pub roll: f64,
     /// Perspective distance as a multiple of the layer's long side; `0.0` disables division.
     #[serde(default)]
     pub perspective: f64,
+    /// Window shift toward/away from the focus, as a fraction of the canvas size.
+    #[serde(default)]
+    pub window_offset_x: f64,
+    #[serde(default)]
+    pub window_offset_y: f64,
+    /// Depth lift in `0..=1`: how far the window floats above the background plane.
+    #[serde(default)]
+    pub window_lift: f64,
+    /// Drop-shadow shift, as a fraction of the layer's short side (opposite the tilt).
+    #[serde(default)]
+    pub shadow_offset_x: f64,
+    #[serde(default)]
+    pub shadow_offset_y: f64,
+    /// Shadow depth boost in `0..=1` derived from the lift (opacity/blur growth).
+    #[serde(default)]
+    pub shadow_lift: f64,
+    /// Background counter-parallax offset in UV units (`±0.10` reads as a 10% pan).
+    #[serde(default)]
+    pub bg_offset_x: f64,
+    #[serde(default)]
+    pub bg_offset_y: f64,
+    /// Background plane scale (`1.0` = identity; `1.08` magnifies the far plane).
+    #[serde(default = "default_bg_scale")]
+    pub bg_scale: f64,
+    /// Depth-of-field blur boost in `0..=1` added to the background blur while zoomed.
+    #[serde(default)]
+    pub bg_blur_boost: f64,
+    /// Optical barrel distortion coefficient (`0` = straight); only [`ZoomEffect::Lens`].
+    #[serde(default)]
+    pub lens_distortion: f64,
+    /// Soft radial focus vignette strength in `0..=1`; only [`ZoomEffect::Lens`].
+    #[serde(default)]
+    pub lens_vignette: f64,
+}
+
+const fn default_bg_scale() -> f64 {
+    1.0
+}
+
+impl Default for ZoomTilt {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
 }
 
 impl ZoomTilt {
-    /// No tilt, no perspective division.
+    /// No tilt, no shift, no parallax, no distortion: every point stays put.
     pub const IDENTITY: Self = Self {
         pitch: 0.0,
         yaw: 0.0,
+        roll: 0.0,
         perspective: 0.0,
+        window_offset_x: 0.0,
+        window_offset_y: 0.0,
+        window_lift: 0.0,
+        shadow_offset_x: 0.0,
+        shadow_offset_y: 0.0,
+        shadow_lift: 0.0,
+        bg_offset_x: 0.0,
+        bg_offset_y: 0.0,
+        bg_scale: 1.0,
+        bg_blur_boost: 0.0,
+        lens_distortion: 0.0,
+        lens_vignette: 0.0,
     };
 
     /// `true` when this tilt leaves every point where it found it.
     #[must_use]
     pub fn is_identity(self) -> bool {
-        self.pitch == 0.0 && self.yaw == 0.0 && self.perspective == 0.0
+        self.pitch == 0.0
+            && self.yaw == 0.0
+            && self.roll == 0.0
+            && self.perspective == 0.0
+            && self.window_offset_x == 0.0
+            && self.window_offset_y == 0.0
+            && self.window_lift == 0.0
+            && self.shadow_offset_x == 0.0
+            && self.shadow_offset_y == 0.0
+            && self.shadow_lift == 0.0
+            && self.bg_offset_x == 0.0
+            && self.bg_offset_y == 0.0
+            && self.bg_scale == 1.0
+            && self.bg_blur_boost == 0.0
+            && self.lens_distortion == 0.0
+            && self.lens_vignette == 0.0
     }
 }
 
@@ -701,6 +902,10 @@ pub struct MaskKeyframe {
 }
 
 /// Shape mask applied to a layer, primarily the webcam.
+///
+/// `borderWidth`/`borderColor` and the shape-transition `keyframes` are kept
+/// only so older project files deserialize cleanly: the renderer never draws a
+/// camera border and always uses the static `shape` (see `ezdit-scene`).
 #[allow(missing_docs)]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -711,10 +916,13 @@ pub struct MaskStyle {
     pub radius: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feather: Option<f64>,
+    /// Legacy camera border width; ignored at render time (webcam layers never border).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border_width: Option<f64>,
+    /// Legacy camera border colour; ignored at render time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border_color: Option<String>,
+    /// Legacy shape transitions; ignored at render time (the static shape always wins).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyframes: Option<Vec<MaskKeyframe>>,
 }
@@ -955,7 +1163,20 @@ pub struct CaptionStyle {
     /// Font weight override (100..=900); `None` follows the font family.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_weight: Option<u32>,
+    /// Space from the canvas border in authored pixels (1080p reference) for
+    /// edge-anchored positions; clamped to `0.0..=200.0` when resolved. `None`
+    /// uses [`DEFAULT_CAPTION_MARGIN`]. Centre anchors ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<f64>,
 }
+
+/// Default caption space-from-border in authored pixels (1080p reference) used
+/// when [`CaptionStyle::margin`] is `None`.
+pub const DEFAULT_CAPTION_MARGIN: f64 = 48.0;
+
+/// Largest caption/keystroke space-from-border accepted from the UI, in authored
+/// pixels (1080p reference).
+pub const MAX_EDGE_MARGIN: f64 = 200.0;
 
 const fn default_caption_size() -> f64 {
     48.0
@@ -981,7 +1202,23 @@ impl Default for CaptionStyle {
             background_radius: None,
             highlight_color: None,
             font_weight: None,
+            margin: None,
         }
+    }
+}
+
+impl CaptionStyle {
+    /// The effective space-from-border in authored pixels: the authored
+    /// `margin` clamped to `0.0..=200.0`, or [`DEFAULT_CAPTION_MARGIN`] when
+    /// absent (or non-finite). Only edge anchors consume it; the centre stays
+    /// centred.
+    #[must_use]
+    pub fn margin_value(&self) -> f64 {
+        self.margin
+            .filter(|value| value.is_finite())
+            .map_or(DEFAULT_CAPTION_MARGIN, |value| {
+                value.clamp(0.0, MAX_EDGE_MARGIN)
+            })
     }
 }
 
@@ -989,7 +1226,7 @@ impl Default for CaptionStyle {
 /// mini-preview card and applied as a single undoable style edit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CaptionPreset {
-    /// Stable identifier (`clean`, `bold-viral`, …).
+    /// Stable identifier (`clean-pill`, `saas-card`, …).
     pub id: &'static str,
     /// Display name shown under the preview card.
     pub name: &'static str,
@@ -1035,14 +1272,17 @@ impl CaptionPreset {
             background_radius: Some(self.background_radius),
             highlight_color: Some(self.highlight_color.to_owned()),
             font_weight: Some(self.font_weight),
+            margin: None,
         }
     }
 
     /// Whether `style` matches this preset on every field the preset defines
-    /// (position is placement, not part of the look, and is ignored).
+    /// (position and space-from-border are placement, not part of the look,
+    /// and are ignored).
     #[must_use]
     pub fn matches(&self, style: &CaptionStyle) -> bool {
-        let candidate = self.style(style.position);
+        let mut candidate = self.style(style.position);
+        candidate.margin = style.margin;
         candidate.font == style.font
             && candidate.size == style.size
             && candidate.text_color == style.text_color
@@ -1056,104 +1296,91 @@ impl CaptionPreset {
     }
 }
 
-/// The curated caption presets, in panel order.
+/// The curated caption presets, in panel order. Designed for software demos
+/// and SaaS product videos: crisp sans/mono type on restrained plates.
 pub const CAPTION_PRESETS: &[CaptionPreset] = &[
     CaptionPreset {
-        id: "clean",
-        name: "Clean",
-        font: CaptionFont::Sans,
-        size: 48.0,
-        text_color: "#ffffff",
-        outline_color: None,
-        outline_width: None,
-        background_color: "#000000",
-        background_opacity: 0.55,
-        background_radius: 14.0,
-        highlight_color: "#ffd166",
-        font_weight: 600,
-    },
-    CaptionPreset {
-        id: "bold-viral",
-        name: "Bold Viral",
-        font: CaptionFont::Sans,
-        size: 58.0,
-        text_color: "#ffffff",
-        outline_color: Some("#000000"),
-        outline_width: Some(6.0),
-        background_color: "#000000",
-        background_opacity: 0.35,
-        background_radius: 10.0,
-        highlight_color: "#ffe600",
-        font_weight: 800,
-    },
-    CaptionPreset {
-        id: "cinematic",
-        name: "Cinematic",
-        font: CaptionFont::Serif,
-        size: 44.0,
-        text_color: "#f3ead8",
-        outline_color: Some("#000000"),
-        outline_width: Some(2.0),
-        background_color: "#000000",
-        background_opacity: 0.45,
-        background_radius: 4.0,
-        highlight_color: "#d4af37",
-        font_weight: 500,
-    },
-    CaptionPreset {
-        id: "glass-pill",
-        name: "Glass Pill",
+        id: "clean-pill",
+        name: "Clean Pill",
         font: CaptionFont::Sans,
         size: 44.0,
         text_color: "#ffffff",
         outline_color: None,
         outline_width: None,
-        background_color: "#2b3440",
-        background_opacity: 0.55,
+        background_color: "#0d1117",
+        background_opacity: 0.72,
         background_radius: 999.0,
-        highlight_color: "#9be3ff",
+        highlight_color: "#60a5fa",
         font_weight: 600,
     },
     CaptionPreset {
-        id: "neon-outline",
-        name: "Neon Outline",
+        id: "minimal-shadow",
+        name: "Minimal",
         font: CaptionFont::Sans,
-        size: 52.0,
-        text_color: "#00f5d4",
-        outline_color: Some("#ff00a8"),
-        outline_width: Some(5.0),
+        size: 46.0,
+        text_color: "#ffffff",
+        outline_color: Some("#000000"),
+        outline_width: Some(2.5),
         background_color: "#000000",
         background_opacity: 0.0,
         background_radius: 0.0,
-        highlight_color: "#ffea00",
-        font_weight: 800,
+        highlight_color: "#fde047",
+        font_weight: 600,
     },
     CaptionPreset {
-        id: "high-contrast",
-        name: "High Contrast",
+        id: "saas-card",
+        name: "SaaS Card",
         font: CaptionFont::Sans,
-        size: 52.0,
+        size: 44.0,
         text_color: "#ffffff",
-        outline_color: Some("#000000"),
-        outline_width: Some(4.0),
-        background_color: "#000000",
-        background_opacity: 0.88,
-        background_radius: 0.0,
-        highlight_color: "#ffff00",
-        font_weight: 700,
-    },
-    CaptionPreset {
-        id: "minimal-mono",
-        name: "Minimal Mono",
-        font: CaptionFont::Mono,
-        size: 40.0,
-        text_color: "#e8e8e8",
         outline_color: None,
         outline_width: None,
-        background_color: "#111111",
-        background_opacity: 0.6,
+        background_color: "#0f172a",
+        background_opacity: 0.82,
+        background_radius: 12.0,
+        highlight_color: "#38bdf8",
+        font_weight: 600,
+    },
+    CaptionPreset {
+        id: "dev-terminal",
+        name: "Dev Mono",
+        font: CaptionFont::Mono,
+        size: 38.0,
+        text_color: "#e2e8f0",
+        outline_color: None,
+        outline_width: None,
+        background_color: "#0b0e14",
+        background_opacity: 0.85,
+        background_radius: 8.0,
+        highlight_color: "#34d399",
+        font_weight: 500,
+    },
+    CaptionPreset {
+        id: "editorial-light",
+        name: "Light Card",
+        font: CaptionFont::Sans,
+        size: 42.0,
+        text_color: "#0f172a",
+        outline_color: None,
+        outline_width: None,
+        background_color: "#ffffff",
+        background_opacity: 0.90,
+        background_radius: 12.0,
+        highlight_color: "#4f46e5",
+        font_weight: 600,
+    },
+    CaptionPreset {
+        id: "broadcast",
+        name: "Lower Third",
+        font: CaptionFont::Sans,
+        size: 42.0,
+        text_color: "#ffffff",
+        outline_color: None,
+        outline_width: None,
+        background_color: "#09090b",
+        background_opacity: 0.80,
         background_radius: 6.0,
-        highlight_color: "#7cffb2",
+        highlight_color: "#fbbf24",
         font_weight: 600,
     },
 ];
@@ -1163,6 +1390,16 @@ pub const CAPTION_PRESETS: &[CaptionPreset] = &[
 pub fn caption_preset(id: &str) -> Option<&'static CaptionPreset> {
     CAPTION_PRESETS.iter().find(|preset| preset.id == id)
 }
+
+/// Extra-map key holding the project-wide default [`CaptionStyle`]
+/// (see [`Project::caption_style`]). Stored in the preserved-unknown-fields
+/// map like [`ZOOM_EFFECT_KEY`], so projects written before it existed read
+/// back with no default and round-trip unchanged apart from the new key.
+pub const CAPTION_STYLE_KEY: &str = "captionStyle";
+
+/// Legacy extra-map key the CLI used for the caption default before
+/// [`CAPTION_STYLE_KEY`] existed; still read as a fallback.
+pub const LEGACY_CAPTION_STYLE_KEY: &str = "cliCaptionStyle";
 
 /// A per-item placement override for a caption or keystroke chip, set by dragging the
 /// item on the preview canvas.
@@ -1290,7 +1527,16 @@ pub struct KeystrokeOverlayStyle {
     pub size: f64,
     #[serde(default = "default_keystroke_opacity")]
     pub opacity: f64,
+    /// Space from the canvas border in authored pixels (1080p reference) for
+    /// edge-anchored positions; clamped to `0.0..=200.0` when resolved. `None`
+    /// uses [`DEFAULT_KEYSTROKE_MARGIN`]. Centre anchors ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<f64>,
 }
+
+/// Default keystroke space-from-border in authored pixels (1080p reference)
+/// used when [`KeystrokeOverlayStyle::margin`] is `None`.
+pub const DEFAULT_KEYSTROKE_MARGIN: f64 = 32.0;
 
 const fn default_keystroke_size() -> f64 {
     30.0
@@ -1307,7 +1553,22 @@ impl Default for KeystrokeOverlayStyle {
             position: KeystrokePosition::BottomLeft,
             size: default_keystroke_size(),
             opacity: default_keystroke_opacity(),
+            margin: None,
         }
+    }
+}
+
+impl KeystrokeOverlayStyle {
+    /// The effective space-from-border in authored pixels: the authored
+    /// `margin` clamped to `0.0..=200.0`, or [`DEFAULT_KEYSTROKE_MARGIN`]
+    /// when absent (or non-finite). Only edge anchors consume it.
+    #[must_use]
+    pub fn margin_value(&self) -> f64 {
+        self.margin
+            .filter(|value| value.is_finite())
+            .map_or(DEFAULT_KEYSTROKE_MARGIN, |value| {
+                value.clamp(0.0, MAX_EDGE_MARGIN)
+            })
     }
 }
 
@@ -1428,6 +1689,38 @@ impl ZoomSegment {
     pub fn resolved_effect(&self, global: ZoomEffect) -> ZoomEffect {
         self.effect.unwrap_or(global)
     }
+}
+
+/// Default ramp length (seconds) for a camera fullscreen transition on each side.
+pub const DEFAULT_CAMERA_FOCUS_TRANSITION: f64 = 0.45;
+
+/// Default segment length (seconds) for a newly added camera fullscreen segment.
+pub const DEFAULT_CAMERA_FOCUS_DURATION: f64 = 3.0;
+
+const fn default_camera_focus_transition() -> f64 {
+    DEFAULT_CAMERA_FOCUS_TRANSITION
+}
+
+/// A camera fullscreen / spotlight segment on the Effects lane.
+///
+/// While the playhead is inside `[start, end)` the webcam layer expands from its
+/// authored picture-in-picture rect to full canvas (and back), while the screen
+/// layers shrink and fade behind it. `transitionIn`/`transitionOut` are the ramp
+/// lengths in seconds; the scene clamps them proportionally when they overlap.
+#[allow(missing_docs)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraFocusSegment {
+    pub id: CameraFocusId,
+    pub start: f64,
+    pub end: f64,
+    #[serde(default = "default_camera_focus_transition")]
+    pub transition_in: f64,
+    #[serde(default = "default_camera_focus_transition")]
+    pub transition_out: f64,
+    /// Unknown fields preserved for round-tripping.
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 /// Project canvas dimensions.
@@ -1586,6 +1879,10 @@ pub struct Project {
     pub zooms: Option<Vec<ZoomSegment>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blurs: Option<Vec<BlurBlock>>,
+    /// Camera fullscreen / spotlight segments on the Effects lane. Empty in
+    /// projects written before the effect existed, and omitted from JSON then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub camera_focus: Vec<CameraFocusSegment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keystrokes: Option<Vec<KeystrokeChip>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1618,6 +1915,7 @@ impl Project {
             captions: Vec::new(),
             zooms: None,
             blurs: None,
+            camera_focus: Vec::new(),
             keystrokes: None,
             keystroke_style: None,
             assets: None,
@@ -1645,6 +1943,38 @@ impl Project {
             self.extra.remove(ZOOM_EFFECT_KEY);
         } else if let Ok(value) = serde_json::to_value(effect) {
             self.extra.insert(ZOOM_EFFECT_KEY.to_owned(), value);
+        }
+    }
+
+    /// The project-wide default caption style new captions inherit, if one
+    /// was ever picked globally (inspector general card, CLI `captions
+    /// style`). Persisted in the extra map under [`CAPTION_STYLE_KEY`] (the
+    /// legacy CLI key [`LEGACY_CAPTION_STYLE_KEY`] is still read), so
+    /// projects written before it existed read back as `None` and
+    /// round-trip unchanged apart from the new key when a global style is
+    /// chosen. A caption's own `style: Some(..)` always wins over this
+    /// default at render time; global edits overwrite both.
+    #[must_use]
+    pub fn caption_style(&self) -> Option<CaptionStyle> {
+        self.extra
+            .get(CAPTION_STYLE_KEY)
+            .or_else(|| self.extra.get(LEGACY_CAPTION_STYLE_KEY))
+            .and_then(|value| serde_json::from_value::<CaptionStyle>(value.clone()).ok())
+    }
+
+    /// Sets (or clears, with `None`) the project-wide default caption style.
+    /// Clearing also drops the legacy CLI key so the default stays cleared.
+    pub fn set_caption_style(&mut self, style: Option<CaptionStyle>) {
+        self.extra.remove(LEGACY_CAPTION_STYLE_KEY);
+        match style {
+            Some(style) => {
+                if let Ok(value) = serde_json::to_value(style) {
+                    self.extra.insert(CAPTION_STYLE_KEY.to_owned(), value);
+                }
+            }
+            None => {
+                self.extra.remove(CAPTION_STYLE_KEY);
+            }
         }
     }
 
@@ -1734,6 +2064,42 @@ mod tests {
         assert!(json.get("zooms").is_none());
         assert!(json.get("assets").is_none());
         assert!(json.get("keystrokeStyle").is_none());
+        assert!(
+            json.get("cameraFocus").is_none(),
+            "empty camera focus is omitted"
+        );
+    }
+
+    #[test]
+    fn camera_focus_segments_round_trip_with_default_transitions() {
+        // A pre-effect project has no `cameraFocus` key and reads back empty.
+        let legacy: Project =
+            serde_json::from_value(serde_json::json!({ "id": "p1", "name": "Old" }))
+                .expect("old project parses");
+        assert!(legacy.camera_focus.is_empty());
+
+        // Missing transition fields default to 0.45s on each side.
+        let segment: CameraFocusSegment = serde_json::from_value(serde_json::json!({
+            "id": "cf1", "start": 2.0, "end": 5.0
+        }))
+        .expect("segment without transitions parses");
+        assert_eq!(segment.transition_in, DEFAULT_CAMERA_FOCUS_TRANSITION);
+        assert_eq!(segment.transition_out, DEFAULT_CAMERA_FOCUS_TRANSITION);
+
+        let mut project = Project::blank(ProjectId::from("p"), "Untitled");
+        project.camera_focus = vec![CameraFocusSegment {
+            id: CameraFocusId::from("cf1"),
+            start: 2.0,
+            end: 5.0,
+            transition_in: 0.45,
+            transition_out: 0.6,
+            extra: Extra::new(),
+        }];
+        let json = serde_json::to_value(&project).expect("serialises");
+        assert_eq!(json["cameraFocus"][0]["transitionIn"], 0.45);
+        assert_eq!(json["cameraFocus"][0]["transitionOut"], 0.6);
+        let back: Project = serde_json::from_value(json).expect("round-trips");
+        assert_eq!(back.camera_focus, project.camera_focus);
     }
 
     #[test]
@@ -1852,8 +2218,27 @@ mod tests {
             let back: CaptionStyle = serde_json::from_value(json).expect("preset style parses");
             assert_eq!(back, style, "{} round-trips", preset.id);
         }
-        assert!(caption_preset("bold-viral").is_some());
+        assert!(caption_preset("clean-pill").is_some());
+        assert!(caption_preset("saas-card").is_some());
+        assert!(
+            caption_preset("bold-viral").is_none(),
+            "retired tacky preset"
+        );
+        assert!(caption_preset("clean").is_none(), "retired preset id");
         assert!(caption_preset("nope").is_none());
+        let ids: Vec<&str> = CAPTION_PRESETS.iter().map(|preset| preset.id).collect();
+        assert_eq!(
+            ids,
+            [
+                "clean-pill",
+                "minimal-shadow",
+                "saas-card",
+                "dev-terminal",
+                "editorial-light",
+                "broadcast"
+            ],
+            "the SaaS-demo preset set, in panel order"
+        );
         // A pre-preset payload (no colour fields) still parses with theme defaults.
         let legacy: CaptionStyle =
             serde_json::from_value(serde_json::json!({ "font": "sans", "size": 48 }))
@@ -1861,6 +2246,84 @@ mod tests {
         assert!(legacy.text_color.is_none());
         assert!(legacy.background_color.is_none());
         assert!(legacy.font_weight.is_none());
+        assert!(
+            legacy.margin.is_none(),
+            "pre-margin payloads stay margin-less"
+        );
+    }
+
+    #[test]
+    fn edge_margin_is_additive_optional_and_clamped_on_resolve() {
+        // Absent margin: omitted from JSON, resolves to the sensible default.
+        let plain = CaptionStyle::default();
+        assert_eq!(plain.margin, None);
+        let json = serde_json::to_value(&plain).expect("serialises");
+        assert!(
+            json.get("margin").is_none(),
+            "None margin stays omitted: {json}"
+        );
+        assert_eq!(plain.margin_value(), DEFAULT_CAPTION_MARGIN);
+        assert_eq!(DEFAULT_CAPTION_MARGIN, 48.0);
+
+        // Authored margin round-trips under the camelCase key.
+        let spaced = CaptionStyle {
+            margin: Some(120.0),
+            ..CaptionStyle::default()
+        };
+        let json = serde_json::to_value(&spaced).expect("serialises");
+        assert_eq!(json["margin"], 120.0);
+        let back: CaptionStyle = serde_json::from_value(json).expect("parses");
+        assert_eq!(back, spaced);
+        assert_eq!(back.margin_value(), 120.0);
+
+        // Out-of-range and non-finite authored values clamp/default on resolve
+        // (the stored value itself is preserved for round-trip).
+        for (authored, expected) in [(0.0, 0.0), (-5.0, 0.0), (999.0, MAX_EDGE_MARGIN)] {
+            let style = CaptionStyle {
+                margin: Some(authored),
+                ..CaptionStyle::default()
+            };
+            assert_eq!(style.margin_value(), expected, "margin {authored}");
+        }
+        let wild = CaptionStyle {
+            margin: Some(f64::NAN),
+            ..CaptionStyle::default()
+        };
+        assert_eq!(wild.margin_value(), DEFAULT_CAPTION_MARGIN);
+
+        // Keystrokes follow the same additive pattern with their own default.
+        let keys = KeystrokeOverlayStyle::default();
+        assert_eq!(keys.margin, None);
+        assert_eq!(keys.margin_value(), DEFAULT_KEYSTROKE_MARGIN);
+        assert_eq!(DEFAULT_KEYSTROKE_MARGIN, 32.0);
+        let json = serde_json::to_value(&keys).expect("serialises");
+        assert!(json.get("margin").is_none(), "None stays omitted: {json}");
+        let spaced_keys: KeystrokeOverlayStyle =
+            serde_json::from_value(serde_json::json!({ "enabled": true, "margin": 64 }))
+                .expect("parses");
+        assert_eq!(spaced_keys.margin, Some(64.0));
+        assert_eq!(spaced_keys.margin_value(), 64.0);
+    }
+
+    #[test]
+    fn project_caption_default_round_trips_through_extra() {
+        let mut project = Project::blank(ProjectId::from("p"), "Untitled");
+        assert_eq!(project.caption_style(), None, "no default until picked");
+        let style = CaptionStyle {
+            size: 44.0,
+            margin: Some(80.0),
+            ..CaptionStyle::default()
+        };
+        project.set_caption_style(Some(style.clone()));
+        assert_eq!(project.caption_style(), Some(style.clone()));
+        let json = serde_json::to_value(&project).expect("serialises");
+        assert_eq!(json["captionStyle"]["margin"], 80.0);
+        let back: Project = serde_json::from_value(json).expect("round-trips");
+        assert_eq!(back.caption_style(), Some(style));
+        let mut cleared = back;
+        cleared.set_caption_style(None);
+        assert_eq!(cleared.caption_style(), None);
+        assert!(cleared.extra.get(CAPTION_STYLE_KEY).is_none());
     }
 
     #[test]
@@ -1982,6 +2445,10 @@ mod tests {
                 effect.tilt(0.0, 0.25, 0.75, 3.0).is_identity(),
                 "{effect:?} must be flat at weight 0"
             );
+            assert!(
+                effect.tilt(-1.0, 0.25, 0.75, 3.0).is_identity(),
+                "{effect:?} must be flat below weight 0"
+            );
         }
         assert!(ZoomEffect::Classic.tilt(1.0, 0.0, 1.0, 3.0).is_identity());
         let right = ZoomEffect::Dynamic3d.tilt(1.0, 1.0, 0.5, 0.0);
@@ -1992,5 +2459,100 @@ mod tests {
         let bottom = ZoomEffect::Tilt3d.tilt(1.0, 0.5, 1.0, 0.0);
         assert!(top.pitch > bottom.pitch);
         assert!(right.perspective > 0.0);
+        // Pre-channel payloads (pitch/yaw/perspective only) still parse, rest identity.
+        let legacy: ZoomTilt = serde_json::from_value(
+            serde_json::json!({ "pitch": 0.1, "yaw": -0.2, "perspective": 3.0 }),
+        )
+        .expect("legacy tilt parses");
+        assert_eq!(legacy.roll, 0.0);
+        assert_eq!(legacy.bg_scale, 1.0);
+        assert_eq!(legacy.lens_distortion, 0.0);
+        assert_eq!(ZoomTilt::default(), ZoomTilt::IDENTITY);
+    }
+
+    #[test]
+    fn zoom_effects_are_genuinely_distinct() {
+        let stage = ZoomEffect::Tilt3d.tilt(1.0, 0.5, 0.5, 0.0);
+        let parallax = ZoomEffect::Dynamic3d.tilt(1.0, 1.0, 0.5, 0.0);
+        let dolly = ZoomEffect::Dolly.tilt(1.0, 1.0, 0.5, 0.0);
+        let float_a = ZoomEffect::Float.tilt(1.0, 0.5, 0.5, 0.0);
+        let float_b = ZoomEffect::Float.tilt(1.0, 0.5, 0.5, 1.1);
+        let lens = ZoomEffect::Lens.tilt(1.0, 0.5, 0.5, 0.0);
+
+        // 3D Stage: strong orbit even at centre focus, strong perspective, lifted shadow.
+        assert!(
+            stage.pitch.abs() > 0.2,
+            "stage pitch {} must read as 3D",
+            stage.pitch
+        );
+        assert!((stage.perspective - 2.1).abs() < 1e-9);
+        assert!(stage.shadow_lift > 0.5 && stage.window_lift > 0.5);
+        assert!(stage.lens_distortion == 0.0 && stage.bg_blur_boost < 0.3);
+
+        // Parallax Depth: window leans toward the focus, background counter-pans hard,
+        // scales up and blurs — the channels no other effect combines at this depth.
+        assert!(parallax.yaw.abs() > 0.3 && parallax.roll.abs() > 0.05);
+        assert!(parallax.window_offset_x > 0.03);
+        assert!(
+            parallax.bg_offset_x < -0.06,
+            "bg must counter-pan: {}",
+            parallax.bg_offset_x
+        );
+        assert!((parallax.bg_scale - 1.08).abs() < 1e-9);
+        assert!(parallax.bg_blur_boost > 0.5);
+        assert!(parallax.window_offset_x * parallax.bg_offset_x < 0.0);
+
+        // Dolly Crane: mostly pitch + roll + vertical drift, weak yaw, slow bg drift.
+        assert!(dolly.pitch.abs() > 0.1 && dolly.yaw.abs() < 0.1);
+        assert!(
+            dolly.roll.abs() > 0.04,
+            "dolly roll {} must show",
+            dolly.roll
+        );
+        assert!(
+            dolly.window_offset_y < -0.015,
+            "crane drifts up: {}",
+            dolly.window_offset_y
+        );
+        assert!(
+            dolly.bg_offset_y > 0.0,
+            "background trails downward: {}",
+            dolly.bg_offset_y
+        );
+        assert!(dolly.perspective > stage.perspective);
+
+        // Handheld Float: alive — the sway actually moves with time on every axis.
+        assert!((float_a.pitch - float_b.pitch).abs() > 0.01);
+        assert!((float_a.yaw - float_b.yaw).abs() > 0.01);
+        assert!((float_a.roll - float_b.roll).abs() > 0.01);
+        assert!((float_a.window_offset_x - float_b.window_offset_x).abs() > 0.002);
+        assert!(float_a.bg_offset_x * float_a.window_offset_x <= 0.001);
+
+        // Lens Focus: the only optical channel in the set.
+        assert!(
+            lens.lens_distortion > 0.15,
+            "lens distortion {}",
+            lens.lens_distortion
+        );
+        assert!(lens.lens_vignette > 0.4);
+        for effect in ZoomEffect::ALL {
+            if effect != ZoomEffect::Lens {
+                let t = effect.tilt(1.0, 0.75, 0.25, 1.7);
+                assert_eq!(t.lens_distortion, 0.0, "{effect:?} must not distort");
+                assert_eq!(t.lens_vignette, 0.0, "{effect:?} must not vignette");
+            }
+        }
+        // Every non-classic effect is visibly non-flat fully zoomed, from centre focus.
+        for effect in ZoomEffect::ALL {
+            if effect != ZoomEffect::Classic {
+                assert!(!effect.tilt(1.0, 0.5, 0.5, 0.0).is_identity(), "{effect:?}");
+                assert!(!effect.tilt(1.0, 1.0, 1.0, 4.0).is_identity(), "{effect:?}");
+            }
+        }
+        // Lens shares the `lens` serde name and round-trips.
+        assert_eq!(
+            serde_json::to_value(ZoomEffect::Lens).expect("serialises"),
+            serde_json::json!("lens")
+        );
     }
 }

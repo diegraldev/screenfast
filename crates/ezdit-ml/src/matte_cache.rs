@@ -434,11 +434,12 @@ impl MatteSource for PreparedMatte {
 
 /// Shared map of prepared mattes, usable as the compositor's [`MatteSource`].
 ///
-/// Clones are cheap: the frames live behind one `Arc`, so preview and export can hold
-/// their own handle to the same immutable cache.
+/// Clones are cheap: the map and every per-clip cache live behind `Arc`s, so
+/// preview and export can hold their own handle to the same immutable caches
+/// without copying a single alpha byte per frame.
 #[derive(Clone, Debug, Default)]
 pub struct ProjectMattes {
-    caches: Arc<HashMap<ClipId, PreparedMatte>>,
+    caches: Arc<HashMap<ClipId, Arc<PreparedMatte>>>,
 }
 
 impl ProjectMattes {
@@ -458,7 +459,7 @@ impl ProjectMattes {
                 continue;
             }
             total += cache.byte_len();
-            map.insert(cache.clip_id.clone(), cache);
+            map.insert(cache.clip_id.clone(), Arc::new(cache));
         }
         Self {
             caches: Arc::new(map),
@@ -469,14 +470,25 @@ impl ProjectMattes {
     #[must_use]
     pub fn from_map(caches: HashMap<ClipId, PreparedMatte>) -> Self {
         Self {
-            caches: Arc::new(caches),
+            caches: Arc::new(
+                caches
+                    .into_iter()
+                    .map(|(clip_id, cache)| (clip_id, Arc::new(cache)))
+                    .collect(),
+            ),
         }
+    }
+
+    /// Builds a source sharing already-prepared caches (no alpha copies).
+    #[must_use]
+    pub fn from_shared(caches: Arc<HashMap<ClipId, Arc<PreparedMatte>>>) -> Self {
+        Self { caches }
     }
 
     /// Returns the cache for a clip.
     #[must_use]
     pub fn get(&self, clip_id: &ClipId) -> Option<&PreparedMatte> {
-        self.caches.get(clip_id)
+        self.caches.get(clip_id).map(|cache| cache.as_ref())
     }
 
     /// Number of prepared clips.
@@ -494,7 +506,10 @@ impl ProjectMattes {
     /// Total alpha bytes across all caches.
     #[must_use]
     pub fn byte_len(&self) -> usize {
-        self.caches.values().map(PreparedMatte::byte_len).sum()
+        self.caches
+            .values()
+            .map(|cache| cache.byte_len())
+            .sum::<usize>()
     }
 
     /// Drops every cache. Existing clones keep their own immutable snapshot.

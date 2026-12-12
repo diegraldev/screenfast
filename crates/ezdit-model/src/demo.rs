@@ -117,6 +117,7 @@ pub fn create_demo_project() -> Project {
         captions: Vec::new(),
         zooms: Some(Vec::new()),
         blurs: None,
+        camera_focus: Vec::new(),
         keystrokes: None,
         keystroke_style: None,
         assets: None,

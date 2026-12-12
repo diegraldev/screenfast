@@ -1,21 +1,20 @@
 //! Pure inspector logic ported from the PWA.
 //!
-//! Everything here is framework-free so the rules the panel enforces — caption retiming, mask
-//! morphs, zoom-segment defaults and background presets — are unit-testable without a window.
+//! Everything here is framework-free so the rules the panel enforces — caption retiming,
+//! camera fullscreen defaults, zoom-segment defaults and background presets — are
+//! unit-testable without a window.
 //! The reference implementations live in `src/editor/inspector/*.ts`.
 
 use ezdit_core::KeyModifiers;
 use ezdit_model::{
-    BlurBlock, BlurBlockId, BlurFollowMode, Caption, CaptionFont, CaptionPosition, CaptionStyle,
-    CaptionWord, Easing, Extra, GradientPreset, KeystrokeChip, KeystrokeId, KeystrokeKind,
-    KeystrokeOverlayStyle, MaskKeyframe, MaskShape, MaskStyle, ZoomEase, ZoomFocus, ZoomId,
+    BlurBlock, BlurBlockId, BlurFollowMode, CameraFocusId, CameraFocusSegment, Caption,
+    CaptionFont, CaptionPosition, CaptionStyle, CaptionWord, Extra, GradientPreset, KeystrokeChip,
+    KeystrokeId, KeystrokeKind, KeystrokeOverlayStyle, Project, ZoomEase, ZoomFocus, ZoomId,
     ZoomSegment, ZoomSpotlight,
 };
 
 /// Factory corner radius for a layer, in project pixels.
 pub const DEFAULT_LAYER_RADIUS: f64 = 18.0;
-/// Factory border colour for a webcam mask.
-pub const DEFAULT_MASK_BORDER: &str = "#ffffff";
 /// Shortest caption block we allow while retiming, in seconds.
 pub const MIN_CAPTION_DURATION: f64 = 0.1;
 /// Longer captions are almost always a typo in a scrubbed value.
@@ -34,17 +33,11 @@ pub const ZOOM_DEFAULT_TAIL: f64 = 1.0;
 pub const ZOOM_DEFAULT_DURATION: f64 = 2.5;
 /// Default duration for a manually added caption, in seconds.
 pub const DEFAULT_CAPTION_DURATION: f64 = 2.0;
-/// Default morph length between two camera shapes, in seconds.
-pub const DEFAULT_MASK_TRANSITION: f64 = 0.4;
-/// Shortest morph allowed, in seconds.
-pub const MIN_MASK_TRANSITION: f64 = 0.1;
-/// Longest morph allowed, in seconds.
-pub const MAX_MASK_TRANSITION: f64 = 2.0;
+/// Default length of a camera fullscreen segment added at the playhead, in seconds.
+pub const DEFAULT_CAMERA_FOCUS_DURATION: f64 = ezdit_model::DEFAULT_CAMERA_FOCUS_DURATION;
 /// Caption type size used when a caption has no explicit style.
 pub const DEFAULT_CAPTION_SIZE: f64 = 42.0;
 
-/// Two keyframes closer than this are treated as the same edit.
-const SAME_TIME: f64 = 0.02;
 const EPSILON: f64 = 1e-6;
 
 fn clamp(value: f64, min: f64, max: f64) -> f64 {
@@ -95,19 +88,46 @@ pub fn resolve_caption_style(caption: &Caption) -> CaptionStyle {
         style.background_radius = custom.background_radius;
         style.highlight_color = custom.highlight_color.clone();
         style.font_weight = custom.font_weight;
+        style.margin = custom.margin;
     }
     style
 }
 
-/// Applies a caption preset to a caption, preserving its position so picking a
-/// look never moves the caption on screen.
+/// Applies a caption preset to a caption, preserving its position and
+/// space-from-border so picking a look never moves the caption on screen.
 #[must_use]
 pub fn apply_caption_preset(
     caption: &Caption,
     preset: &ezdit_model::CaptionPreset,
 ) -> CaptionStyle {
-    let position = resolve_caption_style(caption).position;
-    preset.style(position)
+    let resolved = resolve_caption_style(caption);
+    let mut style = preset.style(resolved.position);
+    style.margin = resolved.margin;
+    style
+}
+
+/// The style the general (non-contextual) Captions card edits: the
+/// project-wide default when one was picked ([`Project::caption_style`]),
+/// else the first caption's resolved style, else the panel defaults.
+/// Editing this style applies to every caption plus the project default
+/// (see `ezdit_model::ops::set_all_caption_style`), so captions added
+/// later inherit it instead of falling back to hard-coded defaults.
+#[must_use]
+pub fn global_caption_style(project: &Project) -> CaptionStyle {
+    if let Some(style) = project.caption_style() {
+        return style;
+    }
+    let first = project
+        .captions
+        .iter()
+        .min_by(|a, b| a.start.total_cmp(&b.start));
+    if let Some(caption) = first {
+        return resolve_caption_style(caption);
+    }
+    CaptionStyle {
+        size: DEFAULT_CAPTION_SIZE,
+        ..CaptionStyle::default()
+    }
 }
 
 /// Spreads words evenly across a degenerate source range.
@@ -219,142 +239,20 @@ pub fn retime_caption(caption: &Caption, start: f64, end: f64) -> Caption {
     next
 }
 
-/// Mask keyframes in playback order. Never returns the live array.
+/// A camera fullscreen segment created at the playhead: 3.0s long with the
+/// default 0.45s ramps into and back out of fullscreen.
 #[must_use]
-pub fn mask_transitions(mask: Option<&MaskStyle>) -> Vec<MaskKeyframe> {
-    let mut frames = mask
-        .and_then(|mask| mask.keyframes.clone())
-        .unwrap_or_default();
-    frames.sort_by(|a, b| a.time.total_cmp(&b.time));
-    frames
-}
-
-/// The shape visible at a timeline time, mirroring the renderer.
-#[must_use]
-pub fn mask_shape_at(mask: Option<&MaskStyle>, time: f64) -> MaskShape {
-    let Some(mask) = mask else {
-        return MaskShape::Rounded;
-    };
-    let mut shape = mask.shape;
-    for frame in mask_transitions(Some(mask)) {
-        if time < frame.time {
-            return shape;
-        }
-        shape = frame.shape;
+pub fn create_camera_focus_segment(start: f64) -> CameraFocusSegment {
+    let start = ((finite(start, 0.0) * 100.0).round() / 100.0).max(0.0);
+    let end = ((start + DEFAULT_CAMERA_FOCUS_DURATION) * 100.0).round() / 100.0;
+    CameraFocusSegment {
+        id: CameraFocusId::from(ezdit_model::fresh_id().as_str()),
+        start,
+        end,
+        transition_in: ezdit_model::DEFAULT_CAMERA_FOCUS_TRANSITION,
+        transition_out: ezdit_model::DEFAULT_CAMERA_FOCUS_TRANSITION,
+        extra: Extra::new(),
     }
-    shape
-}
-
-/// Adds (or replaces) a morph at `time`. The base shape is left untouched.
-#[must_use]
-pub fn add_mask_transition(
-    mask: Option<&MaskStyle>,
-    time: f64,
-    shape: MaskShape,
-    duration: f64,
-) -> MaskStyle {
-    let at = (finite(time, 0.0) * 100.0).round().max(0.0) / 100.0;
-    let span = clamp(
-        finite(duration, DEFAULT_MASK_TRANSITION),
-        MIN_MASK_TRANSITION,
-        MAX_MASK_TRANSITION,
-    );
-    let mut frames: Vec<MaskKeyframe> = mask_transitions(mask)
-        .into_iter()
-        .filter(|frame| (frame.time - at).abs() > SAME_TIME)
-        .collect();
-    frames.push(MaskKeyframe {
-        time: at,
-        shape,
-        duration: Some(span),
-        easing: Some(Easing::EaseInOut),
-    });
-    frames.sort_by(|a, b| a.time.total_cmp(&b.time));
-    let mut next = mask.cloned().unwrap_or(MaskStyle {
-        shape,
-        ..MaskStyle::default()
-    });
-    if mask.is_none() {
-        next.shape = shape;
-    }
-    next.keyframes = Some(frames);
-    next
-}
-
-/// Picks a shape. With animation off the shape becomes the base and morphs are dropped.
-#[must_use]
-pub fn with_mask_shape(
-    mask: Option<&MaskStyle>,
-    shape: MaskShape,
-    time: f64,
-    animate: bool,
-    duration: f64,
-) -> MaskStyle {
-    if !animate {
-        let mut base = mask.cloned().unwrap_or(MaskStyle::default());
-        base.shape = shape;
-        base.keyframes = None;
-        return base;
-    }
-    add_mask_transition(mask, time, shape, duration)
-}
-
-/// Applies one morph length to every transition on the layer.
-#[must_use]
-pub fn set_mask_transition_duration(mask: Option<&MaskStyle>, duration: f64) -> MaskStyle {
-    let span = clamp(
-        finite(duration, DEFAULT_MASK_TRANSITION),
-        MIN_MASK_TRANSITION,
-        MAX_MASK_TRANSITION,
-    );
-    let mut next = mask.cloned().unwrap_or(MaskStyle {
-        shape: MaskShape::Rounded,
-        ..MaskStyle::default()
-    });
-    next.keyframes = Some(
-        mask_transitions(mask)
-            .into_iter()
-            .map(|frame| MaskKeyframe {
-                duration: Some(span),
-                ..frame
-            })
-            .collect(),
-    );
-    next
-}
-
-/// The duration shown in the UI: the last morph, or the default.
-#[must_use]
-pub fn mask_transition_duration(mask: Option<&MaskStyle>) -> f64 {
-    mask_transitions(mask)
-        .last()
-        .and_then(|frame| frame.duration)
-        .unwrap_or(DEFAULT_MASK_TRANSITION)
-}
-
-/// Deletes the morph at `time`, keeping the other transitions.
-#[must_use]
-pub fn remove_mask_transition(mask: Option<&MaskStyle>, time: f64) -> MaskStyle {
-    let frames: Vec<MaskKeyframe> = mask_transitions(mask)
-        .into_iter()
-        .filter(|frame| (frame.time - time).abs() > SAME_TIME)
-        .collect();
-    let mut next = mask.cloned().unwrap_or(MaskStyle::default());
-    if frames.is_empty() {
-        next.keyframes = None;
-    } else {
-        next.keyframes = Some(frames);
-    }
-    next
-}
-
-/// Turns animation off, freezing the shape currently on screen.
-#[must_use]
-pub fn clear_mask_transitions(mask: Option<&MaskStyle>, time: f64) -> MaskStyle {
-    let mut next = mask.cloned().unwrap_or(MaskStyle::default());
-    next.shape = mask_shape_at(mask, time);
-    next.keyframes = None;
-    next
 }
 
 /// A zoom segment created at the playhead with sane, editable defaults.
@@ -580,33 +478,19 @@ mod tests {
     }
 
     #[test]
-    fn mask_animation_adds_and_clears_morphs() {
-        let mask = with_mask_shape(None, MaskShape::Circle, 1.234, true, 0.4);
-        assert_eq!(mask.shape, MaskShape::Circle);
-        let frames = mask_transitions(Some(&mask));
-        assert_eq!(frames.len(), 1);
-        assert!((frames[0].time - 1.23).abs() < 1e-9);
-
-        let mask = add_mask_transition(Some(&mask), 2.5, MaskShape::Square, 0.8);
-        assert_eq!(mask_transitions(Some(&mask)).len(), 2);
-        assert_eq!(mask_shape_at(Some(&mask), 1.0), MaskShape::Circle);
-        assert_eq!(mask_shape_at(Some(&mask), 2.0), MaskShape::Circle);
-        assert_eq!(mask_shape_at(Some(&mask), 3.0), MaskShape::Square);
-
-        let frozen = clear_mask_transitions(Some(&mask), 3.0);
-        assert!(frozen.keyframes.is_none());
-        assert_eq!(frozen.shape, MaskShape::Square);
-    }
-
-    #[test]
-    fn mask_transition_duration_and_removal() {
-        let mask = add_mask_transition(None, 1.0, MaskShape::Circle, 0.6);
-        assert!((mask_transition_duration(Some(&mask)) - 0.6).abs() < 1e-9);
-        let resized = set_mask_transition_duration(Some(&mask), 1.5);
-        assert!((mask_transition_duration(Some(&resized)) - 1.5).abs() < 1e-9);
-        let removed = remove_mask_transition(Some(&resized), 1.0);
-        assert!(removed.keyframes.is_none());
-        assert!((mask_transition_duration(Some(&removed)) - DEFAULT_MASK_TRANSITION).abs() < 1e-9);
+    fn camera_focus_segment_created_at_the_playhead_has_default_timing() {
+        let segment = create_camera_focus_segment(1.234);
+        assert!((segment.start - 1.23).abs() < 1e-9);
+        assert!((segment.end - segment.start - DEFAULT_CAMERA_FOCUS_DURATION).abs() < 1e-9);
+        assert_eq!(
+            segment.transition_in,
+            ezdit_model::DEFAULT_CAMERA_FOCUS_TRANSITION
+        );
+        assert_eq!(
+            segment.transition_out,
+            ezdit_model::DEFAULT_CAMERA_FOCUS_TRANSITION
+        );
+        assert!(!segment.id.is_empty());
     }
 
     #[test]
@@ -634,6 +518,7 @@ mod tests {
         let mut current = caption();
         current.style = Some(CaptionStyle {
             position: CaptionPosition::TopLeft,
+            margin: Some(77.0),
             ..CaptionStyle::default()
         });
         for preset in ezdit_model::CAPTION_PRESETS {
@@ -642,6 +527,12 @@ mod tests {
                 applied.position,
                 CaptionPosition::TopLeft,
                 "{} must not move the caption",
+                preset.id
+            );
+            assert_eq!(
+                applied.margin,
+                Some(77.0),
+                "{} must not reset space-from-border",
                 preset.id
             );
             assert!(preset.matches(&applied), "{} applies cleanly", preset.id);
@@ -653,7 +544,42 @@ mod tests {
             assert_eq!(resolved.background_color, applied.background_color);
             assert_eq!(resolved.highlight_color, applied.highlight_color);
             assert_eq!(resolved.font_weight, applied.font_weight);
+            assert_eq!(resolved.margin, applied.margin);
         }
+    }
+
+    #[test]
+    fn global_style_prefers_project_default_then_first_caption() {
+        let mut project =
+            ezdit_model::Project::blank(ezdit_model::ProjectId::from("p"), "Untitled");
+        // No captions, no default: panel defaults.
+        let fallback = global_caption_style(&project);
+        assert_eq!(fallback.size, DEFAULT_CAPTION_SIZE);
+        assert_eq!(fallback.margin, None);
+
+        // A caption exists: its resolved style is the global starting point.
+        let mut styled = caption();
+        styled.style = Some(CaptionStyle {
+            font: CaptionFont::Mono,
+            size: 60.0,
+            margin: Some(12.0),
+            ..CaptionStyle::default()
+        });
+        project.captions = vec![styled];
+        let from_caption = global_caption_style(&project);
+        assert_eq!(from_caption.font, CaptionFont::Mono);
+        assert_eq!(from_caption.size, 60.0);
+        assert_eq!(from_caption.margin, Some(12.0));
+
+        // Once a project default exists it wins over every caption.
+        project.set_caption_style(Some(CaptionStyle {
+            font: CaptionFont::Serif,
+            size: 33.0,
+            ..CaptionStyle::default()
+        }));
+        let from_default = global_caption_style(&project);
+        assert_eq!(from_default.font, CaptionFont::Serif);
+        assert_eq!(from_default.size, 33.0);
     }
 
     #[test]

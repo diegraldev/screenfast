@@ -21,6 +21,7 @@ use ezdit_autoedit::{CameraState, CursorPath, ZoomPlan, camera_at};
 use ezdit_core::{AssetId, Viewport};
 use ezdit_media::demo::DemoFrameSource;
 use ezdit_media::{FramePixels, MediaEngine};
+use ezdit_ml::ProjectMattes;
 use ezdit_model::Project;
 use ezdit_render::{
     CaptionTheme, Compositor, FrameRef, FrameSource, GpuContext, OffscreenTarget, Overlays,
@@ -39,6 +40,8 @@ pub struct PreviewRenderer {
     worker: Option<RenderWorker>,
     /// Shared media engine forwarded with each job.
     media_engine: Option<Arc<MediaEngine>>,
+    /// Prepared webcam mattes forwarded with each job (background blur).
+    matte_source: Option<ProjectMattes>,
     /// Jobs posted but not yet answered. Drives [`Self::busy`] so the shell keeps polling.
     outstanding: usize,
     frame_id: u64,
@@ -81,6 +84,11 @@ impl PreviewRenderer {
         self.media_engine.is_some()
     }
 
+    /// Wires the prepared webcam mattes forwarded with each job.
+    pub fn set_matte_source(&mut self, mattes: Option<ProjectMattes>) {
+        self.matte_source = mattes;
+    }
+
     /// True while a frame is queued or being rendered.
     ///
     /// The preview loop returns this to the shell so it keeps polling until the frame lands,
@@ -110,6 +118,7 @@ impl PreviewRenderer {
             height,
             viewport,
             engine: self.media_engine.clone(),
+            mattes: self.matte_source.clone(),
         };
         let worker = self.ensure_worker()?;
         let replaced = worker.mailbox.post(job);
@@ -290,6 +299,7 @@ struct FrameJob {
     height: u32,
     viewport: Option<Viewport>,
     engine: Option<Arc<MediaEngine>>,
+    mattes: Option<ProjectMattes>,
 }
 
 /// A finished frame, owned by the UI thread.
@@ -452,6 +462,19 @@ impl WorkerState {
             tilt_x: self.camera_state.tilt_x,
             tilt_y: self.camera_state.tilt_y,
             perspective: self.camera_state.perspective,
+            tilt_z: self.camera_state.tilt_z,
+            window_offset_x: self.camera_state.window_offset_x,
+            window_offset_y: self.camera_state.window_offset_y,
+            window_lift: self.camera_state.window_lift,
+            shadow_offset_x: self.camera_state.shadow_offset_x,
+            shadow_offset_y: self.camera_state.shadow_offset_y,
+            shadow_lift: self.camera_state.shadow_lift,
+            bg_offset_x: self.camera_state.bg_offset_x,
+            bg_offset_y: self.camera_state.bg_offset_y,
+            bg_scale: self.camera_state.bg_scale,
+            bg_blur_boost: self.camera_state.bg_blur_boost,
+            lens_distortion: self.camera_state.lens_distortion,
+            lens_vignette: self.camera_state.lens_vignette,
         });
         let spotlight =
             (self.camera_state.spotlight.intensity > 0.0).then_some(ZoomSpotlightSample {
@@ -479,6 +502,11 @@ impl WorkerState {
             keystrokes: true,
             overlays: Some(&overlays),
             fps: project.canvas.fps.max(1.0),
+            matte_source: job
+                .mattes
+                .as_ref()
+                .filter(|mattes| !mattes.is_empty())
+                .map(|mattes| mattes as &dyn ezdit_scene::MatteSource),
             ..RenderOptions::default()
         };
 
@@ -635,6 +663,15 @@ struct PreparedFrame {
 /// stops. Without this bound a frame that never lands (`Ok(None)` forever,
 /// e.g. a missing/damaged asset) kept `animating()` true: a 60 fps redraw
 /// plus ~4 FFmpeg seeks/sec for the whole session, burning CPU while paused.
+///
+/// The bound applies only once a picture is already on screen (chasing the
+/// exact frame for the playhead). While *no* frame for a wanted asset has
+/// landed yet, the wait is unbounded: a first decode — decoder thread spawn,
+/// container open, keyframe seek — legitimately outlives 1 s on a cold cache,
+/// and expiring there left a freshly imported clip blank at t=0 until Play
+/// happened to move the playhead (the deadline permanently disarmed the
+/// pending key). A decode that can never land does not spin either: the
+/// engine surfaces it as an error and `prepare` stops reporting pending.
 const PENDING_FRAME_DEADLINE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
@@ -685,9 +722,29 @@ impl CombinedSource {
         self.frames.clear();
     }
 
+    /// Whether a wanted asset that the engine knows is registered still has no prepared
+    /// frame at all — i.e. the layer is blank and its first decode is in flight (or has
+    /// yet to surface). Unregistered assets do not count: project registration landing is
+    /// bounded by [`PENDING_FRAME_DEADLINE`] like any other wait, so a clip pointing at a
+    /// file that was never registered cannot spin the paused preview forever.
+    fn waiting_for_first_frame(&self) -> bool {
+        let Some(engine) = self.engine.as_ref() else {
+            return false;
+        };
+        self.wanted
+            .iter()
+            .any(|asset| !self.frames.contains_key(asset) && engine.asset_metadata(asset).is_some())
+    }
+
     pub(crate) fn has_pending_frames(&self) -> bool {
         if !self.pending_frames {
             return false;
+        }
+        // First frames outlive the deadline (see `PENDING_FRAME_DEADLINE`): expiring the
+        // wait while the layer is still blank left the preview permanently empty until
+        // the playhead moved.
+        if self.waiting_for_first_frame() {
+            return true;
         }
         // Bounded wait: once the deadline for this (asset, time) request
         // expires, stop reporting pending so `animating()` goes false and
@@ -741,8 +798,14 @@ impl CombinedSource {
         }
 
         if self.pending_frames {
-            let since = self.pending_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= PENDING_FRAME_DEADLINE {
+            let elapsed = {
+                let since = self.pending_since.get_or_insert_with(Instant::now);
+                since.elapsed()
+            };
+            // The deadline bounds only the chase for a fresher frame once a picture is
+            // on screen; a layer with no frame at all keeps waiting for its first decode
+            // (or the error that replaces it).
+            if elapsed >= PENDING_FRAME_DEADLINE && !self.waiting_for_first_frame() {
                 self.pending_frames = false;
             }
         } else {
@@ -837,7 +900,14 @@ impl CombinedSource {
                     }),
                 },
             );
+            return;
         }
+        // Neither registered with the engine (yet) nor fixture-backed: keep the preview
+        // polling within the pending deadline so late project registration (opened or
+        // recorded projects register assets on a worker) is picked up and its first
+        // frame kicked off, instead of the layer staying blank until Play. The deadline
+        // still bounds a clip whose file was never registered at all.
+        self.pending_frames = true;
     }
 }
 
@@ -919,6 +989,74 @@ mod tests {
             extra: Default::default(),
         }];
         Store::new(project)
+    }
+
+    #[test]
+    fn a_pending_first_frame_outlives_the_stale_frame_deadline() {
+        // Regression: the 1 s pending deadline permanently disarmed the wait for a first
+        // frame that decoded slower than 1 s, leaving a freshly imported clip blank at
+        // t=0 until Play moved the playhead. While no frame for a registered asset has
+        // landed, pending must survive the deadline; once a picture is on screen, the
+        // deadline bounds only the chase for the exact frame.
+        use ezdit_model::{AssetMetadata, MediaKind};
+
+        let engine = Arc::new(MediaEngine::new(ezdit_media::MediaEngineOptions::default()));
+        let asset = AssetId::from("asset-pending");
+        engine
+            .register(
+                asset.clone(),
+                "/tmp/ezdit-never-decoded.mp4",
+                AssetMetadata {
+                    kind: MediaKind::Video,
+                    duration: 4.0,
+                    width: 640,
+                    height: 360,
+                    fps: Some(30.0),
+                    video_codec: Some("h264".to_owned()),
+                    audio_codec: None,
+                    has_video: true,
+                    has_audio: false,
+                    rotation: 0,
+                    sample_rate: None,
+                    channels: None,
+                    bitrate: None,
+                    file_size: 0,
+                    mime_type: "video/mp4".to_owned(),
+                },
+            )
+            .expect("register pending asset");
+
+        let mut source = CombinedSource::default();
+        source.set_engine(Some(engine));
+        source.wanted.insert(asset.clone());
+        source.pending_frames = true;
+        source.pending_since = Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .expect("ten seconds ago"),
+        );
+        assert!(
+            source.has_pending_frames(),
+            "a registered asset with no frame yet keeps waiting past the deadline"
+        );
+
+        source.frames.insert(
+            asset,
+            PreparedFrame {
+                width: 2,
+                height: 2,
+                timestamp: 0.0,
+                pixels: Arc::new(FramePixels::Rgba8 {
+                    width: 2,
+                    height: 2,
+                    pixels: vec![0; 16],
+                }),
+            },
+        );
+        assert!(
+            !source.has_pending_frames(),
+            "with a frame on screen the deadline bounds the exact-frame chase"
+        );
     }
 
     #[test]

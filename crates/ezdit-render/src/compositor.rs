@@ -4,7 +4,7 @@
 //! (post/cursor/captions/keystrokes/redactions) are added by T2.2b between present and the final
 //! target.
 
-use crate::background::{BackgroundPass, BlurChain, blur_levels_for};
+use crate::background::{BackgroundPass, BlurChain, BlurOutcome, blur_depth_for};
 use crate::blur_pass::BlurPass;
 use crate::caption_pass::CaptionPass;
 use crate::cursor_pass::{CursorDrawInput, CursorPass};
@@ -250,6 +250,7 @@ impl Compositor {
             self.targets = Some(TargetSet::new(&self.device, width, height)?);
             // Views from the previous target set are gone; never reuse their bind groups.
             self.present.cached = None;
+            self.blur.invalidate();
             self.post.invalidate();
             if let Some(pass) = self.blur_pass.as_mut() {
                 pass.invalidate();
@@ -318,15 +319,12 @@ impl Compositor {
                 scene.background.source_time,
             )
         });
-        let background_is_media = background_texture.is_some()
-            && matches!(
-                scene.background.kind,
-                ezdit_model::BackgroundType::Image | ezdit_model::BackgroundType::Video
-            );
-        let blur_levels = if background_is_media {
-            blur_levels_for(scene.background.blur)
+        // A solid fill is unchanged by blurring (identity), so only gradient and
+        // media backgrounds pay for the blur pyramid.
+        let blur_depth = if scene.background.kind == ezdit_model::BackgroundType::Color {
+            0.0
         } else {
-            0
+            blur_depth_for(scene.background.blur)
         };
 
         let viewport = options.viewport.unwrap_or(Viewport {
@@ -341,7 +339,7 @@ impl Compositor {
                 label: Some("ezdit-frame"),
             });
 
-        if blur_levels > 0 {
+        if blur_depth > 0.0 {
             profiling::scope!("ezdit.background");
             let Some(first) = targets.blur.first() else {
                 return Err(RenderError::Setup {
@@ -357,20 +355,31 @@ impl Compositor {
                 &first.view,
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
             );
-            self.blur.run(
+            match self.blur.run(
                 &self.device,
                 &self.queue,
                 &mut encoder,
                 &targets.blur,
-                blur_levels,
-            );
-            self.present.present(
-                &self.device,
-                &mut encoder,
-                &first.view,
+                scene.background.blur,
                 &targets.scene.view,
-                target.format,
-            );
+            ) {
+                // Fractional depths blend straight into the scene target.
+                BlurOutcome::WroteOutput => {}
+                BlurOutcome::InTarget(index) => {
+                    let Some(source) = targets.blur.get(index) else {
+                        return Err(RenderError::Setup {
+                            message: String::from("blur targets were not created"),
+                        });
+                    };
+                    self.present.present(
+                        &self.device,
+                        &mut encoder,
+                        &source.view,
+                        &targets.scene.view,
+                        target.format,
+                    );
+                }
+            }
         } else {
             profiling::scope!("ezdit.background");
             self.background.draw(
@@ -428,12 +437,19 @@ impl Compositor {
             viewport.offset_y,
             viewport.scale,
         );
+        self.post_params.write_lens(
+            &scene.lens,
+            viewport.offset_x,
+            viewport.offset_y,
+            viewport.scale,
+        );
         // Post/present diet: the post pass is an identity copy when neither motion blur nor
         // the spotlight is active, and the final present is a copy when the destination
         // format already matches the internal Rgba8Unorm overlay format. Pick the composite
         // destination so overlays land directly in the final target (or on the scene when no
         // copy is needed at all) and skip every copy that would only re-read what we wrote.
         let post_active = self.post_params.spotlight_enabled
+            || self.post_params.lens_active()
             || (self.post_params.velocity_u * self.post_params.velocity_u
                 + self.post_params.velocity_v * self.post_params.velocity_v)
                 > 1e-12;

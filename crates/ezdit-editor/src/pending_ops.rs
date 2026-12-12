@@ -2,10 +2,10 @@
 //!
 //! These functions build the next document; the shell commits the result as one undo entry.
 
-use ezdit_core::{CaptionId, ClipId, TrackId, ZoomId};
+use ezdit_core::{CameraFocusId, CaptionId, ClipId, TrackId, ZoomId};
 use ezdit_model::{
-    Caption, CaptionWord, Project, Track, TrackKind, ZoomEase, ZoomFocus, ZoomFocusMode,
-    ZoomSegment, ZoomSpotlight,
+    CameraFocusPatch, CameraFocusSegment, Caption, CaptionWord, Project, Track, TrackKind,
+    ZoomEase, ZoomFocus, ZoomFocusMode, ZoomSegment, ZoomSpotlight,
 };
 use serde::{Deserialize, Serialize};
 
@@ -469,6 +469,110 @@ pub fn update_zoom(project: &Project, zoom_id: &ZoomId, patch: &ZoomPatch) -> Pr
     } else {
         project.clone()
     }
+}
+
+/// Returns the project's camera fullscreen segments.
+#[must_use]
+pub fn read_camera_focus(project: &Project) -> Vec<CameraFocusSegment> {
+    project.camera_focus.clone()
+}
+
+fn apply_camera_focus_op(
+    project: &Project,
+    op: impl FnOnce(&std::sync::Arc<Project>) -> std::sync::Arc<Project>,
+) -> Project {
+    (*op(&std::sync::Arc::new(project.clone()))).clone()
+}
+
+/// Creates a camera fullscreen segment with the default 0.45s ramps.
+#[must_use]
+pub fn create_camera_focus_segment(
+    id: CameraFocusId,
+    start: f64,
+    duration: f64,
+) -> CameraFocusSegment {
+    let safe_start = start.max(0.0);
+    CameraFocusSegment {
+        id,
+        start: safe_start,
+        end: safe_start + ezdit_model::MIN_CAMERA_FOCUS_DURATION.max(duration),
+        transition_in: ezdit_model::DEFAULT_CAMERA_FOCUS_TRANSITION,
+        transition_out: ezdit_model::DEFAULT_CAMERA_FOCUS_TRANSITION,
+        extra: Default::default(),
+    }
+}
+
+/// Adds a camera fullscreen segment and keeps the lane sorted by start.
+#[must_use]
+pub fn add_camera_focus(project: &Project, segment: CameraFocusSegment) -> Project {
+    apply_camera_focus_op(project, |project| {
+        ezdit_model::add_camera_focus(project, segment.clone())
+    })
+}
+
+/// Removes a camera fullscreen segment.
+#[must_use]
+pub fn remove_camera_focus(project: &Project, id: &CameraFocusId) -> Project {
+    apply_camera_focus_op(project, |project| {
+        ezdit_model::remove_camera_focus(project, id)
+    })
+}
+
+/// Moves a camera fullscreen segment, keeping its duration and ramps.
+#[must_use]
+pub fn move_camera_focus(project: &Project, id: &CameraFocusId, start: f64) -> Project {
+    let Some(segment) = project
+        .camera_focus
+        .iter()
+        .find(|segment| &segment.id == id)
+    else {
+        return project.clone();
+    };
+    let duration = (segment.end - segment.start).max(ezdit_model::MIN_CAMERA_FOCUS_DURATION);
+    let start = start.max(0.0);
+    apply_camera_focus_op(project, |project| {
+        ezdit_model::edit_camera_focus(
+            project,
+            id,
+            CameraFocusPatch {
+                start: Some(start),
+                end: Some(start + duration),
+                ..CameraFocusPatch::default()
+            },
+        )
+    })
+}
+
+/// Trims one edge (`"start"` / `"end"`) of a camera fullscreen segment.
+#[must_use]
+pub fn trim_camera_focus(project: &Project, id: &CameraFocusId, edge: &str, time: f64) -> Project {
+    let patch = if edge == "start" {
+        CameraFocusPatch {
+            start: Some(time),
+            ..CameraFocusPatch::default()
+        }
+    } else {
+        CameraFocusPatch {
+            end: Some(time),
+            ..CameraFocusPatch::default()
+        }
+    };
+    apply_camera_focus_op(project, |project| {
+        ezdit_model::edit_camera_focus(project, id, patch)
+    })
+}
+
+/// Applies a patch to a camera fullscreen segment.
+#[must_use]
+pub fn update_camera_focus(
+    project: &Project,
+    id: &CameraFocusId,
+    patch: &CameraFocusPatch,
+) -> Project {
+    let patch = *patch;
+    apply_camera_focus_op(project, |project| {
+        ezdit_model::edit_camera_focus(project, id, patch)
+    })
 }
 
 const MIN_CAPTION_DURATION: f64 = 0.1;

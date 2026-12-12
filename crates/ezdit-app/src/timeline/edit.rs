@@ -7,12 +7,13 @@ use ezdit_editor::keys_lane::{
     trim_keystroke_block,
 };
 use ezdit_editor::{
-    TimelineSelection, add_caption, add_zoom, create_caption, move_caption, move_zoom,
-    remove_caption, remove_clips, remove_zoom, split_clips_at_time, trim_caption, trim_zoom,
+    TimelineSelection, add_camera_focus, add_caption, add_zoom, create_caption, move_camera_focus,
+    move_caption, move_zoom, remove_camera_focus, remove_caption, remove_clips, remove_zoom,
+    split_clips_at_time, trim_camera_focus, trim_caption, trim_zoom,
 };
 use ezdit_model::{
-    BlurBlock, BlurBlockId, CaptionId, ClipId, KeystrokeId, KeystrokeKind, Project, TrackId,
-    ZoomId, now_iso8601,
+    BlurBlock, BlurBlockId, CameraFocusId, CaptionId, ClipId, KeystrokeId, KeystrokeKind, Project,
+    TrackId, ZoomId, now_iso8601,
 };
 
 use super::state::{Edge, SegmentRef};
@@ -143,6 +144,7 @@ pub fn move_segment(project: &Project, target: &SegmentRef, start: f64) -> Proje
         SegmentRef::Blur(id) => update_blur(project, id, |blur| {
             blur.start = start.max(0.0);
         }),
+        SegmentRef::CameraFocus(id) => move_camera_focus(project, id, start),
     }
 }
 
@@ -168,6 +170,7 @@ pub fn trim_segment(project: &Project, target: &SegmentRef, edge: Edge, time: f6
                 blur.duration = (time - blur.start).max(MIN_BLUR);
             }
         }),
+        SegmentRef::CameraFocus(id) => trim_camera_focus(project, id, edge_name, time),
     }
 }
 
@@ -234,6 +237,11 @@ pub fn segment_bounds(project: &Project, target: &SegmentRef) -> Option<(f64, f6
             .iter()
             .find(|blur| &blur.id == id)
             .map(|blur| (blur.start, blur.start + blur.duration)),
+        SegmentRef::CameraFocus(id) => project
+            .camera_focus
+            .iter()
+            .find(|segment| &segment.id == id)
+            .map(|segment| (segment.start, segment.end)),
     }
 }
 
@@ -252,6 +260,9 @@ pub fn delete_selection(project: &Project, selection: &TimelineSelection) -> Pro
         TimelineSelection::Caption(id) => remove_caption(project, &CaptionId::from(id.clone())),
         TimelineSelection::Keystroke(id) => {
             remove_keystroke_block(project, &KeystrokeId::from(id.clone()))
+        }
+        TimelineSelection::CameraFocus(id) => {
+            remove_camera_focus(project, &CameraFocusId::from(id.clone()))
         }
     }
 }
@@ -348,6 +359,21 @@ pub fn insert_blur_at(project: &Project, time: f64) -> (Project, BlurBlockId) {
         },
         id,
     )
+}
+
+/// Adds a 3.0s camera fullscreen segment at `time` and returns its id.
+#[must_use]
+pub fn insert_camera_focus_at(project: &Project, time: f64) -> (Project, CameraFocusId) {
+    let segment = crate::inspector::pure::create_camera_focus_segment(time.max(0.0));
+    let id = segment.id.clone();
+    (add_camera_focus(project, segment), id)
+}
+
+/// Adds a 3.0s camera fullscreen segment at `time`.
+#[cfg(test)]
+#[must_use]
+pub fn add_camera_focus_at(project: &Project, time: f64) -> Project {
+    insert_camera_focus_at(project, time).0
 }
 
 /// Adds a blur block at `time`.
@@ -526,6 +552,35 @@ mod tests {
         let after = moved.zooms.as_deref().unwrap_or_default()[0].clone();
         assert_eq!(after.start, 8.0);
         assert!((after.end - after.start - (zoom.end - zoom.start)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn camera_focus_blocks_move_trim_and_delete() {
+        let project = add_camera_focus_at(&create_demo_project(), 2.0);
+        let segment = project.camera_focus[0].clone();
+        assert_eq!((segment.start, segment.end), (2.0, 5.0));
+        let target = SegmentRef::CameraFocus(segment.id.clone());
+
+        let moved = move_segment(&project, &target, 8.0);
+        assert_eq!(moved.camera_focus[0].start, 8.0);
+        assert_eq!(
+            moved.camera_focus[0].end, 11.0,
+            "moving keeps the 3s length"
+        );
+
+        let trimmed = trim_segment(&moved, &target, Edge::End, 9.5);
+        assert_eq!(trimmed.camera_focus[0].end, 9.5);
+        let trimmed_start = trim_segment(&trimmed, &target, Edge::Start, 0.0);
+        assert_eq!(trimmed_start.camera_focus[0].start, 0.0);
+
+        let deleted = delete_selection(
+            &trimmed_start,
+            &TimelineSelection::CameraFocus(segment.id.to_string()),
+        );
+        assert!(
+            deleted.camera_focus.is_empty(),
+            "Delete removes the segment"
+        );
     }
 
     #[test]

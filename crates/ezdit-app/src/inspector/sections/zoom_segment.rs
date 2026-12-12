@@ -16,10 +16,11 @@ const EASES: &[(&str, &str)] = &[
 const EFFECTS: &[(&str, &str)] = &[
     ("inherit", "Inherit"),
     ("classic", "Classic"),
-    ("tilt-3d", "Tilt 3D"),
-    ("dynamic-3d", "Dynamic 3D"),
+    ("tilt-3d", "3D Stage"),
+    ("dynamic-3d", "Parallax"),
     ("dolly", "Dolly"),
     ("float", "Float"),
+    ("lens", "Lens Focus"),
 ];
 
 fn ease_index(ease: ZoomEase) -> usize {
@@ -311,7 +312,7 @@ pub fn view<S: Host>(state: &S, segment: &ZoomSegment) -> El {
                 .child(crate::ui::section_label("EASE"))
                 .child(ease_tabs)
                 .child(widgets::pair(lead_in, tail))
-                .child(crate::ui::section_label("3D EFFECT"))
+                .child(crate::ui::section_label("ZOOM EFFECT"))
                 .child(effect_tabs)
                 .child(crate::ui::hairline())
                 .child(spot_toggle)

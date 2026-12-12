@@ -71,5 +71,11 @@ The smoke test is ignored by default because the model is not checked in.
 
 - The model is downloaded once through `ModelManager` (T2.6a), sha256-verified, and reused
   offline from `<app data>/models`.
+- The shipped registry entry (`mediapipe-selfie-segmentation` in
+  `crates/ezdit-ml/src/models.rs`) is the ONNX Community conversion
+  (`onnx-community/mediapipe_selfie_segmentation`, Apache-2.0): input
+  `[1, 3, 256, 256]` float RGB in `0..1`, single-channel person-alpha output. A locally
+  converted multiclass model (this document) also works via `EZDIT_MATTE_MODEL`;
+  `OnnxMatteProcessor` adopts the session's native fixed input size either way.
 - GPU providers: DirectML on Windows, CoreML on macOS, CUDA on Linux; `ort` falls back to
   the CPU provider automatically when registration fails.

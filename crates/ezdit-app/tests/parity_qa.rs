@@ -18,7 +18,7 @@ use ezdit_app::projects::library::{DemoLibrary, ProjectProvider};
 use ezdit_app::projects::menu::{self, ProjectAction, ProjectOutcome};
 use ezdit_app::recorder::hud;
 use ezdit_app::recorder::state::{
-    HudMode, Msg, Platform, Recorder, RecorderPreferences, SourceChoice, SourceTab, SurfaceItem,
+    HudMode, Msg, Platform, Recorder, RecorderPreferences, SourceChoice, SurfaceItem,
 };
 use ezdit_autoedit::{
     ClickEffectOptions, CursorBlurOptions, CursorOptions, CursorOverlay, CursorOverlayOptions,
@@ -344,7 +344,10 @@ fn hud_placement_follows_the_platform_limits() {
 fn recorder_settings_build_a_complete_capture_request() {
     let mut recorder = Recorder::new(RecorderPreferences::default(), Platform::LinuxWayland);
     assert_eq!(recorder.hud_mode, HudMode::CollapsedDot);
-    assert!(!recorder.can_start(), "a surface is required first");
+    assert!(
+        recorder.can_start(),
+        "screen capture is automatic; no surface pick is required first"
+    );
 
     recorder.surfaces.push(SurfaceItem {
         id: "screen-1".to_owned(),
@@ -352,7 +355,7 @@ fn recorder_settings_build_a_complete_capture_request() {
         app: String::new(),
         width: 1920,
         height: 1080,
-        tab: SourceTab::Screen,
+        kind: CaptureSurface::Monitor,
     });
     recorder.apply(Msg::SelectSurface("screen-1".to_owned()));
     recorder.preferences.camera = SourceChoice::Default;
@@ -533,7 +536,10 @@ fn the_webcam_is_a_separate_masked_layer_with_a_shadow() {
         webcam.width < screen.width,
         "the bubble is smaller than the screen"
     );
-    assert!(webcam.border_width > 0.0);
+    assert_eq!(
+        webcam.border_width, 0.0,
+        "webcam layers never draw a border"
+    );
 }
 
 #[test]

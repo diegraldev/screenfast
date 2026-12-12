@@ -7,17 +7,39 @@ use ezdit_scene::Scene;
 use ezdit_scene::layout::UvRect;
 use wgpu::util::DeviceExt;
 
-/// Maximum number of dual-Kawase levels.
-pub(crate) const MAX_BLUR_LEVELS: usize = 3;
+/// Deepest blur-pyramid depth (down/up iterations) at a blur of 100.
+pub(crate) const MAX_BLUR_DEPTH: f64 = 3.0;
 
-/// Number of dual-Kawase levels for a 0..100 background blur; 0 means no blur pass.
+/// Index of the sharp half-resolution source target in the blur pyramid.
+const BLUR_SOURCE: usize = 0;
+/// Index of the second half-resolution target holding the shallower blend result.
+const BLUR_ALT: usize = 4;
+/// Number of pyramid targets the chain needs.
+const BLUR_TARGET_COUNT: usize = 5;
+
+/// Continuous blur depth for a 0..100 background blur, in `0.0..=MAX_BLUR_DEPTH`.
+///
+/// The fractional part is honoured by blending the two surrounding integer-depth
+/// results, so every slider step changes the picture; 0 means no blur pass.
 #[must_use]
-pub(crate) fn blur_levels_for(blur: f64) -> usize {
+pub(crate) fn blur_depth_for(blur: f64) -> f64 {
     if blur.is_nan() || blur <= 0.5 {
-        return 0;
+        return 0.0;
     }
-    let strength = blur.clamp(0.0, 100.0) / 100.0;
-    ((strength * MAX_BLUR_LEVELS as f64).round() as usize).clamp(1, MAX_BLUR_LEVELS)
+    blur.clamp(0.0, 100.0) / 100.0 * MAX_BLUR_DEPTH
+}
+
+fn finite_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
+}
+
+/// Where a blur-chain run left its result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlurOutcome {
+    /// Still in pyramid target at this index; the caller presents it.
+    InTarget(usize),
+    /// Written straight into the caller's output view by the blend pass.
+    WroteOutput,
 }
 
 /// Parses a CSS hex colour (`#rgb` or `#rrggbb`) into linear-ish 0..1 RGB.
@@ -57,6 +79,8 @@ struct BackgroundUniform {
     uv_rect: [f32; 4],
     /// x = 1 when the media texture is NV12 and must be converted in-shader.
     yuv: [f32; 4],
+    /// Zoom parallax: xy = counter-pan UV offset, z = plane scale (`1` = identity).
+    parallax: [f32; 4],
 }
 
 /// The background pipeline and its cached bind groups.
@@ -127,6 +151,7 @@ impl BackgroundPass {
                 params: [0.0; 4],
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
                 yuv: [0.0; 4],
+                parallax: [0.0, 0.0, 1.0, 0.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -229,6 +254,14 @@ impl BackgroundPass {
                 0.0,
                 0.0,
             ],
+            // Identity (0 offset, scale 1) for a flat zoom: the shader's parallax
+            // transform is then a bit-exact pass-through.
+            parallax: [
+                finite_or(background.parallax_x, 0.0) as f32,
+                finite_or(background.parallax_y, 0.0) as f32,
+                finite_or(background.parallax_scale, 1.0).max(0.05) as f32,
+                background.blur_boost.clamp(0.0, 1.0) as f32,
+            ],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
 
@@ -303,9 +336,20 @@ impl BackgroundPass {
 pub(crate) struct BlurChain {
     downsample: wgpu::RenderPipeline,
     upsample: wgpu::RenderPipeline,
+    blend: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    blend_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    uniforms: Vec<wgpu::Buffer>,
+    /// One uniform buffer per pass invocation, so queued writes never clobber a
+    /// sibling pass recorded earlier in the same command buffer.
+    uniforms_down: Vec<wgpu::Buffer>,
+    uniforms_up: Vec<wgpu::Buffer>,
+    uniform_blend: wgpu::Buffer,
+    /// Bind groups cached per invocation slot (sources are the fixed pyramid
+    /// targets); rebuilt only after [`BlurChain::invalidate`], never per frame.
+    down_groups: Vec<Option<wgpu::BindGroup>>,
+    up_groups: Vec<Option<wgpu::BindGroup>>,
+    blend_groups: [Option<wgpu::BindGroup>; 2],
 }
 
 impl BlurChain {
@@ -318,43 +362,60 @@ impl BlurChain {
             label: Some("ezdit-blur-layout"),
             entries: &[uniform_entry(0), sampler_entry(1), texture_entry(2)],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ezdit-blur-pipeline-layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
+        let blend_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ezdit-blur-blend-layout"),
+            entries: &[
+                uniform_entry(0),
+                sampler_entry(1),
+                texture_entry(2),
+                texture_entry(3),
+            ],
         });
-        let make = |entry: &str, label: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let downsample = make("fs_downsample", "ezdit-blur-downsample");
-        let upsample = make("fs_upsample", "ezdit-blur-upsample");
+        let make =
+            |layout: &wgpu::BindGroupLayout, vertex_entry: &str, entry: &str, label: &str| {
+                let pipeline_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("ezdit-blur-pipeline-layout"),
+                        bind_group_layouts: &[Some(layout)],
+                        immediate_size: 0,
+                    });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some(vertex_entry),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let downsample = make(&layout, "vs_main", "fs_downsample", "ezdit-blur-downsample");
+        let upsample = make(&layout, "vs_main", "fs_upsample", "ezdit-blur-upsample");
+        let blend = make(
+            &blend_layout,
+            "vs_main_flip",
+            "fs_blend",
+            "ezdit-blur-blend",
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ezdit-blur-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -363,111 +424,264 @@ impl BlurChain {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let mut uniforms = Vec::with_capacity(MAX_BLUR_LEVELS);
-        for level in 0..MAX_BLUR_LEVELS {
-            uniforms.push(
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(&format!("ezdit-blur-uniform-{level}")),
-                    contents: bytemuck::bytes_of(&[0.0f32; 4]),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                }),
-            );
-        }
+        let make_uniform = |label: String| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&label),
+                contents: bytemuck::bytes_of(&[0.0f32; 4]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            })
+        };
+        let depth = MAX_BLUR_DEPTH as usize;
+        let uniforms_down: Vec<wgpu::Buffer> = (0..depth)
+            .map(|level| make_uniform(format!("ezdit-blur-uniform-down-{level}")))
+            .collect();
+        let uniforms_up: Vec<wgpu::Buffer> = (0..depth)
+            .map(|level| make_uniform(format!("ezdit-blur-uniform-up-{level}")))
+            .collect();
+        let uniform_blend = make_uniform(String::from("ezdit-blur-uniform-blend"));
         Self {
             downsample,
             upsample,
+            blend,
             layout,
+            blend_layout,
             sampler,
-            uniforms,
+            uniforms_down,
+            uniforms_up,
+            uniform_blend,
+            down_groups: vec![None; depth],
+            up_groups: vec![None; depth],
+            blend_groups: [None, None],
         }
     }
 
-    /// Runs the chain over `targets`, whose first entry already holds the background.
+    /// Drops cached bind groups; call when the pyramid targets are recreated.
+    pub(crate) fn invalidate(&mut self) {
+        self.down_groups.fill(None);
+        self.up_groups.fill(None);
+        self.blend_groups = [None, None];
+    }
+
+    /// Runs the chain over `targets`, whose source entry already holds the background.
+    ///
+    /// Integer depths blur straight into the source target; fractional depths blend
+    /// the two surrounding integer results into `output` so the strength tracks the
+    /// slider continuously.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         targets: &[OffscreenTarget],
-        levels: usize,
-    ) {
-        let count = levels.min(targets.len()).min(self.uniforms.len());
-        for level in 1..count {
-            let Some(source) = targets.get(level - 1) else {
-                continue;
-            };
-            let Some(target) = targets.get(level) else {
-                continue;
-            };
-            let uniform = [
-                1.0 / source.width as f32,
-                1.0 / source.height as f32,
-                0.0,
-                0.0,
-            ];
-            queue.write_buffer(&self.uniforms[level], 0, bytemuck::bytes_of(&uniform));
-            let bind_group = self.bind_group(device, level, &source.view);
-            self.draw(encoder, target, &self.downsample, &bind_group);
+        blur: f64,
+        output: &wgpu::TextureView,
+    ) -> BlurOutcome {
+        let depth = blur_depth_for(blur);
+        if depth <= 0.0 || targets.len() < BLUR_TARGET_COUNT {
+            return BlurOutcome::InTarget(BLUR_SOURCE);
         }
-        for level in (1..count).rev() {
-            let Some(source) = targets.get(level) else {
-                continue;
+        let floor = depth.floor() as usize;
+        let frac = (depth - floor as f64) as f32;
+        if frac < 1e-6 {
+            self.pyramid(device, queue, encoder, targets, floor, BLUR_SOURCE);
+            return BlurOutcome::InTarget(BLUR_SOURCE);
+        }
+        if floor == 0 {
+            self.pyramid(device, queue, encoder, targets, 1, BLUR_ALT);
+            self.blend(device, queue, encoder, targets, 0, frac, output);
+            return BlurOutcome::WroteOutput;
+        }
+        self.pyramid(device, queue, encoder, targets, floor, BLUR_ALT);
+        self.pyramid(device, queue, encoder, targets, floor + 1, BLUR_SOURCE);
+        self.blend(device, queue, encoder, targets, 1, frac, output);
+        BlurOutcome::WroteOutput
+    }
+
+    /// One full down/up pyramid blur of `depth` iterations into target `out`;
+    /// the sharp source stays readable until the final upsample writes it.
+    fn pyramid(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &[OffscreenTarget],
+        depth: usize,
+        out: usize,
+    ) {
+        for from in 0..depth {
+            let (Some(source), Some(target)) = (targets.get(from), targets.get(from + 1)) else {
+                return;
             };
-            let Some(target) = targets.get(level - 1) else {
-                continue;
+            let uniform = texel_uniform(source);
+            if let Some(buffer) = self.uniforms_down.get(from) {
+                queue.write_buffer(buffer, 0, bytemuck::bytes_of(&uniform));
+            }
+            if let Some(group) = self.down_group(device, from, &source.view) {
+                let pipeline = &self.downsample;
+                let view = &target.view;
+                Self::draw(encoder, view, pipeline, &group);
+            }
+        }
+        for from in (2..=depth).rev() {
+            let (Some(source), Some(target)) = (targets.get(from), targets.get(from - 1)) else {
+                return;
             };
-            let uniform = [
-                1.0 / source.width as f32,
-                1.0 / source.height as f32,
-                0.0,
-                0.0,
-            ];
-            queue.write_buffer(&self.uniforms[level], 0, bytemuck::bytes_of(&uniform));
-            let bind_group = self.bind_group(device, level, &source.view);
-            self.draw(encoder, target, &self.upsample, &bind_group);
+            let uniform = texel_uniform(source);
+            if let Some(buffer) = self.uniforms_up.get(from - 1) {
+                queue.write_buffer(buffer, 0, bytemuck::bytes_of(&uniform));
+            }
+            if let Some(group) = self.up_group(device, from - 1, &source.view) {
+                let pipeline = &self.upsample;
+                let view = &target.view;
+                Self::draw(encoder, view, pipeline, &group);
+            }
+        }
+        if depth == 0 {
+            return;
+        }
+        let (Some(source), Some(target)) = (targets.get(1), targets.get(out)) else {
+            return;
+        };
+        let uniform = texel_uniform(source);
+        if let Some(buffer) = self.uniforms_up.first() {
+            queue.write_buffer(buffer, 0, bytemuck::bytes_of(&uniform));
+        }
+        if let Some(group) = self.up_group(device, 0, &source.view) {
+            let pipeline = &self.upsample;
+            let view = &target.view;
+            Self::draw(encoder, view, pipeline, &group);
         }
     }
 
-    fn bind_group(
-        &self,
+    /// Blends the two half-resolution results into `output`. Variant 0 mixes the
+    /// sharp source with the depth-1 result; variant 1 mixes the floor-depth
+    /// result (alt target) with the ceil-depth result (source target).
+    #[allow(clippy::too_many_arguments)]
+    fn blend(
+        &mut self,
         device: &wgpu::Device,
-        level: usize,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &[OffscreenTarget],
+        variant: usize,
+        frac: f32,
+        output: &wgpu::TextureView,
+    ) {
+        let (Some(first), Some(second)) = (
+            targets.get(if variant == 0 { BLUR_SOURCE } else { BLUR_ALT }),
+            targets.get(if variant == 0 { BLUR_ALT } else { BLUR_SOURCE }),
+        ) else {
+            return;
+        };
+        queue.write_buffer(
+            &self.uniform_blend,
+            0,
+            bytemuck::bytes_of(&[0.0, 0.0, frac.clamp(0.0, 1.0), 0.0]),
+        );
+        if self.blend_groups.get(variant).is_none_or(Option::is_none) {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ezdit-blur-blend-group"),
+                layout: &self.blend_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform_blend.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&first.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&second.view),
+                    },
+                ],
+            });
+            if let Some(slot) = self.blend_groups.get_mut(variant) {
+                *slot = Some(group);
+            }
+        }
+        if let Some(Some(group)) = self.blend_groups.get(variant) {
+            let pipeline = &self.blend;
+            Self::draw(encoder, output, pipeline, group);
+        }
+    }
+
+    fn down_group(
+        &mut self,
+        device: &wgpu::Device,
+        from: usize,
         view: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ezdit-blur-bind-group"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniforms.get(level).map_or_else(
-                        || self.uniforms[0].as_entire_binding(),
-                        |buffer| buffer.as_entire_binding(),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-            ],
-        })
+    ) -> Option<wgpu::BindGroup> {
+        if self.down_groups.get(from).is_none_or(Option::is_none) {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ezdit-blur-group-down"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniforms_down.get(from)?.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                ],
+            });
+            *self.down_groups.get_mut(from)? = Some(group);
+        }
+        self.down_groups.get(from).and_then(Option::as_ref).cloned()
+    }
+
+    fn up_group(
+        &mut self,
+        device: &wgpu::Device,
+        from: usize,
+        view: &wgpu::TextureView,
+    ) -> Option<wgpu::BindGroup> {
+        if self.up_groups.get(from).is_none_or(Option::is_none) {
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ezdit-blur-group-up"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniforms_up.get(from)?.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                ],
+            });
+            *self.up_groups.get_mut(from)? = Some(group);
+        }
+        self.up_groups.get(from).and_then(Option::as_ref).cloned()
     }
 
     fn draw(
-        &self,
         encoder: &mut wgpu::CommandEncoder,
-        target: &OffscreenTarget,
+        view: &wgpu::TextureView,
         pipeline: &wgpu::RenderPipeline,
         bind_group: &wgpu::BindGroup,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ezdit-blur-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target.view,
+                view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -484,6 +698,15 @@ impl BlurChain {
         pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..4, 0..1);
     }
+}
+
+fn texel_uniform(source: &OffscreenTarget) -> [f32; 4] {
+    [
+        1.0 / source.width.max(1) as f32,
+        1.0 / source.height.max(1) as f32,
+        0.0,
+        0.0,
+    ]
 }
 
 pub(crate) fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -526,14 +749,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blur_levels_follow_strength() {
-        assert_eq!(blur_levels_for(0.0), 0);
-        assert_eq!(blur_levels_for(0.5), 0);
-        assert_eq!(blur_levels_for(5.0), 1);
-        assert_eq!(blur_levels_for(45.0), 1);
-        assert_eq!(blur_levels_for(60.0), 2);
-        assert_eq!(blur_levels_for(100.0), 3);
-        assert_eq!(blur_levels_for(500.0), 3);
+    fn blur_depth_is_continuous_and_clamped() {
+        assert_eq!(blur_depth_for(0.0), 0.0);
+        assert_eq!(blur_depth_for(0.5), 0.0);
+        assert_eq!(blur_depth_for(f64::NAN), 0.0);
+        // Fractional depths between integer pyramid depths must exist so the
+        // slider visibly responds across its whole range.
+        assert!((blur_depth_for(10.0) - 0.3).abs() < 1e-12);
+        assert!((blur_depth_for(50.0) - 1.5).abs() < 1e-12);
+        assert_eq!(blur_depth_for(100.0), MAX_BLUR_DEPTH);
+        assert_eq!(blur_depth_for(500.0), MAX_BLUR_DEPTH);
+        let mut previous = blur_depth_for(0.0);
+        for blur in 1..=100 {
+            let depth = blur_depth_for(f64::from(blur));
+            assert!(depth > previous, "depth must grow with blur at {blur}");
+            previous = depth;
+        }
     }
 
     #[test]

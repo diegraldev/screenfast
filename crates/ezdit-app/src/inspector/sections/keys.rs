@@ -141,6 +141,25 @@ pub fn general<S: Host>(state: &S, _clip: Option<&ezdit_model::Clip>) -> El {
             );
         },
     );
+    let margin = widgets::slider(
+        state,
+        "keys/margin",
+        "Space from border",
+        style.margin_value() as f32,
+        0.0,
+        ezdit_model::MAX_EDGE_MARGIN as f32,
+        "px",
+        false,
+        |s: &mut S, value| {
+            s.edit_keystroke_style(
+                "Keystroke space from border",
+                KeystrokeStylePatch {
+                    margin: Some((value as f64).clamp(0.0, ezdit_model::MAX_EDGE_MARGIN)),
+                    ..Default::default()
+                },
+            );
+        },
+    );
 
     widgets::section(state, Section::Keys, badge, None, move || {
         col()
@@ -151,6 +170,7 @@ pub fn general<S: Host>(state: &S, _clip: Option<&ezdit_model::Clip>) -> El {
             .child(positions)
             .child(size)
             .child(opacity)
+            .child(margin)
             .child(widgets::action(
                 state,
                 "Add block at playhead",

@@ -5,14 +5,15 @@
 
 use ezdit_core::{AssetId, ClipId};
 use ezdit_model::{
-    Clip, ClipKind, CropRect, DeviceFrameKind, MaskShape, MaskStyle, Project, Track, TrackKind,
+    CameraFocusSegment, Clip, ClipKind, CropRect, DeviceFrameKind, MaskShape, MaskStyle, Project,
+    Track, TrackKind,
 };
 use serde::Serialize;
 
 use crate::math::{
-    EPSILON, Interpolation, apply_easing, clamp, evaluate_keyframes, smoothstep, write_camera,
+    EPSILON, Interpolation, clamp, evaluate_keyframes, lerp, smoothstep, write_camera,
 };
-use crate::{Camera, ClipPlacement, Scene, SceneLayer, SceneSpotlight};
+use crate::{Camera, ClipPlacement, Scene, SceneLayer, SceneLens, SceneSpotlight};
 
 /// A normalized texture rectangle.
 #[allow(missing_docs)]
@@ -155,7 +156,14 @@ pub fn device_frame_index(kind: Option<DeviceFrameKind>) -> u8 {
     }
 }
 
-/// Bezel thickness in project pixels, proportional to the layer size.
+/// Dominant frame allocation in project pixels, proportional to the layer size.
+///
+/// This is the *largest* inset the shader derives the per-side frame from (see
+/// `layer.wgsl`): the titlebar height for `Macos`/`Browser`, the combined
+/// chin + base-lip depth below a `Laptop` screen, and the uniform bezel for
+/// `Phone`. At 1080p (`1920×1080`, short side 1080) that is a ~30 px macOS
+/// titlebar, a ~37 px browser bar, a ~32 px laptop allocation (thin ~10 px
+/// bezel) and a ~35 px phone bezel — slim, authentic proportions at any size.
 #[must_use]
 pub fn frame_pad_for(kind: Option<DeviceFrameKind>, width: f64, height: f64) -> f64 {
     let Some(kind) = kind else {
@@ -163,9 +171,10 @@ pub fn frame_pad_for(kind: Option<DeviceFrameKind>, width: f64, height: f64) -> 
     };
     let short_side = width.min(height);
     let factor = match kind {
-        DeviceFrameKind::Phone => 0.075,
-        DeviceFrameKind::Laptop => 0.06,
-        DeviceFrameKind::Macos | DeviceFrameKind::Browser => 0.045,
+        DeviceFrameKind::Phone => 0.032,
+        DeviceFrameKind::Laptop => 0.03,
+        DeviceFrameKind::Macos => 0.028,
+        DeviceFrameKind::Browser => 0.034,
     };
     (short_side * factor).max(6.0)
 }
@@ -190,49 +199,120 @@ impl Default for MaskResolution {
     }
 }
 
-/// Resolves mask shape keyframes into a current/previous pair plus a morph.
+/// Resolves the static mask shape into a current/previous pair plus a morph.
+///
+/// Shape-transition keyframes (`MaskStyle::keyframes`, kept only so older
+/// projects deserialize) are never evaluated: the authored `shape` always
+/// wins, so `morph` stays `0.0` here. The camera-fullscreen effect drives its
+/// own morph toward `Full` in [`apply_camera_focus`].
 pub fn write_mask_resolution(
     out: &mut MaskResolution,
     style: Option<&MaskStyle>,
-    time: f64,
+    _time: f64,
 ) -> MaskResolution {
-    let Some(style) = style else {
-        *out = MaskResolution::default();
-        return *out;
-    };
-    out.shape = style.shape;
-    out.previous = style.shape;
-    out.morph = 0.0;
-
-    let Some(frames) = style.keyframes.as_deref() else {
-        return *out;
-    };
-    if frames.is_empty() {
-        return *out;
-    }
-
-    let mut previous_shape = style.shape;
-    for frame in frames {
-        let duration = frame.duration.unwrap_or(0.4).max(0.0);
-        if time < frame.time {
-            out.shape = previous_shape;
-            out.previous = previous_shape;
-            out.morph = 0.0;
-            return *out;
-        }
-        if duration > EPSILON && time < frame.time + duration {
-            out.previous = previous_shape;
-            out.shape = frame.shape;
-            out.morph = apply_easing(frame.easing, (time - frame.time) / duration);
-            return *out;
-        }
-        previous_shape = frame.shape;
-    }
-
-    out.shape = previous_shape;
-    out.previous = previous_shape;
+    let shape = style.map_or(MaskShape::Rounded, |style| style.shape);
+    out.shape = shape;
+    out.previous = shape;
     out.morph = 0.0;
     *out
+}
+
+/// Final scale of a screen layer while the camera is fully fullscreen (`p = 1`):
+/// the screen shrinks slightly toward the canvas centre as it fades away.
+pub const CAMERA_FOCUS_SCREEN_SCALE: f64 = 0.92;
+
+/// Smoothstep envelope of one camera fullscreen segment at `time`.
+///
+/// `0` outside `[start, end)`, ramping `0 -> 1` over `transition_in`, holding at
+/// `1`, then ramping `1 -> 0` over `transition_out`. When the two ramps are
+/// longer than the segment they are clamped proportionally so they meet in the
+/// middle instead of overlapping.
+#[must_use]
+pub fn camera_focus_weight(segment: &CameraFocusSegment, time: f64) -> f64 {
+    let (start, end) = (segment.start, segment.end);
+    if !start.is_finite() || !end.is_finite() || !time.is_finite() || end <= start {
+        return 0.0;
+    }
+    if time < start || time >= end {
+        return 0.0;
+    }
+    let duration = end - start;
+    let ramp = |value: f64| {
+        if value.is_finite() {
+            value.max(0.0)
+        } else {
+            0.0
+        }
+    };
+    let (mut transition_in, mut transition_out) =
+        (ramp(segment.transition_in), ramp(segment.transition_out));
+    let total = transition_in + transition_out;
+    if total > duration && total > EPSILON {
+        let scale = duration / total;
+        transition_in *= scale;
+        transition_out *= scale;
+    }
+    if transition_in > EPSILON && time < start + transition_in {
+        return smoothstep(start, start + transition_in, time);
+    }
+    if transition_out > EPSILON && time >= end - transition_out {
+        return 1.0 - smoothstep(end - transition_out, end, time);
+    }
+    1.0
+}
+
+/// The strongest camera fullscreen envelope across `segments` at `time`
+/// (`0` when no segment covers it, so the scene is untouched).
+#[must_use]
+pub fn camera_focus_weight_at(segments: &[CameraFocusSegment], time: f64) -> f64 {
+    segments
+        .iter()
+        .map(|segment| camera_focus_weight(segment, time))
+        .fold(0.0_f64, f64::max)
+}
+
+/// Applies the camera fullscreen envelope `p` to one placed layer.
+///
+/// Webcam layers glide from their authored picture-in-picture rect to the full
+/// canvas, their corner radius and mask radius ease to `0`, the mask morphs
+/// toward `Full`, and the drop shadow fades out. Every other layer scales
+/// slightly down about the canvas centre and fades by `(1 - p)`. At `p == 0`
+/// the layer is left byte-identical.
+pub fn apply_camera_focus(
+    layer: &mut SceneLayer,
+    is_webcam: bool,
+    weight: f64,
+    canvas_width: f64,
+    canvas_height: f64,
+) {
+    if !weight.is_finite() || weight <= 0.0 {
+        return;
+    }
+    let p = clamp(weight, 0.0, 1.0);
+    if is_webcam {
+        layer.x = lerp(layer.x, 0.0, p);
+        layer.y = lerp(layer.y, 0.0, p);
+        layer.width = lerp(layer.width, canvas_width, p);
+        layer.height = lerp(layer.height, canvas_height, p);
+        layer.radius = lerp(layer.radius, 0.0, p);
+        layer.mask_radius = lerp(layer.mask_radius, 0.0, p);
+        layer.mask_next_kind = mask_kind_index(MaskShape::Full);
+        layer.mask_morph = p;
+        layer.shadow_opacity = clamp(layer.shadow_opacity * (1.0 - p), 0.0, 1.0);
+        layer.shadow_blur = (layer.shadow_blur * (1.0 - p)).max(0.0);
+        layer.border_width = 0.0;
+    } else {
+        let scale = lerp(1.0, CAMERA_FOCUS_SCREEN_SCALE, p);
+        let center_x = canvas_width / 2.0;
+        let center_y = canvas_height / 2.0;
+        layer.x = center_x + (layer.x - center_x) * scale;
+        layer.y = center_y + (layer.y - center_y) * scale;
+        layer.width *= scale;
+        layer.height *= scale;
+        layer.radius *= scale;
+        layer.mask_radius *= scale;
+        layer.opacity = clamp(layer.opacity * (1.0 - p), 0.0, 1.0);
+    }
 }
 
 /// Screen-space spotlight derived from the active zoom segment.
@@ -295,6 +375,32 @@ pub fn project_tilt_point(
     yaw: f64,
     perspective: f64,
 ) -> (f64, f64) {
+    project_tilt_point_with_roll(center_x, center_y, dx, dy, pitch, yaw, 0.0, perspective)
+}
+
+/// [`project_tilt_point`] plus an in-plane Z-roll applied before yaw/pitch.
+///
+/// `(dx, dy)` is the offset after the layer's 2D rotation but before the roll —
+/// exactly the order the clip shader applies (`rotation + roll`, then yaw, then
+/// pitch, then the homography division).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn project_tilt_point_with_roll(
+    center_x: f64,
+    center_y: f64,
+    dx: f64,
+    dy: f64,
+    pitch: f64,
+    yaw: f64,
+    roll: f64,
+    perspective: f64,
+) -> (f64, f64) {
+    let (dx, dy) = if roll != 0.0 {
+        let (sin_roll, cos_roll) = roll.sin_cos();
+        (dx * cos_roll - dy * sin_roll, dx * sin_roll + dy * cos_roll)
+    } else {
+        (dx, dy)
+    };
     if pitch == 0.0 && yaw == 0.0 {
         return (center_x + dx, center_y + dy);
     }
@@ -310,6 +416,32 @@ pub fn project_tilt_point(
         1.0
     };
     (center_x + x1 / w, center_y + y2 / w)
+}
+
+/// Resolves the optical lens warp for one frame into `target`.
+///
+/// The centre is the zoom focus mapped through the camera (the same point the
+/// spotlight centres on), so a Lens zoom bulges around the thing being watched.
+pub fn write_lens(
+    target: &mut SceneLens,
+    camera: &Camera,
+    canvas_width: f64,
+    canvas_height: f64,
+    focus_x: f64,
+    focus_y: f64,
+) {
+    target.distortion = if camera.lens_distortion.is_finite() {
+        clamp(camera.lens_distortion, 0.0, 0.5)
+    } else {
+        0.0
+    };
+    target.vignette = if camera.lens_vignette.is_finite() {
+        clamp(camera.lens_vignette, 0.0, 1.0)
+    } else {
+        0.0
+    };
+    target.center_x = canvas_width / 2.0 + (focus_x - camera.center_x) * camera.scale;
+    target.center_y = canvas_height / 2.0 + (focus_y - camera.center_y) * camera.scale;
 }
 
 /// Minimal spotlight input resolved from a zoom segment.
@@ -387,15 +519,55 @@ fn neighbour<'a>(track: &'a Track, clip: &Clip, offset: isize) -> Option<&'a Cli
     track.clips.get(target)
 }
 
+/// How far past a clip's end the held last frame still counts as that frame.
+///
+/// The transport parks at exactly the project duration (bit-identical to the last clip's end),
+/// so this only has to absorb float association differences when callers recompute the end.
+pub(crate) const END_HOLD_TOLERANCE: f64 = 1e-4;
+
+/// Whether `time` is the exact end of the last clip on its track.
+///
+/// Playback stops with the playhead clamped to the project duration, which *is* the last
+/// clip's end; the half-open `[start, end)` range would drop that clip at the one instant the
+/// user is looking at the parked playhead, flashing blank canvas instead of the final frame.
+/// A clip with a successor is never held: at a cut the successor owns the instant. A clip
+/// ending into a gap is held only at the exact end instant, never past it.
+pub(crate) fn is_held_at_end(track: &Track, clip: &Clip, time: f64) -> bool {
+    if clip.duration <= 0.0 || neighbour(track, clip, 1).is_some() {
+        return false;
+    }
+    let end = clip.start + clip.duration;
+    (time - end).abs() <= END_HOLD_TOLERANCE
+}
+
+/// The time to sample for a clip held at its end: the last instant inside the clip.
+///
+/// Sampling at exactly `end` would ask the media engine for a source time at (or past) the
+/// end of the source, where there is no frame; `end - END_HOLD_TOLERANCE` lands inside the
+/// final displayed frame. Returns `None` when the clip is not held at `time`.
+pub(crate) fn held_end_sample_time(track: &Track, clip: &Clip, time: f64) -> Option<f64> {
+    if !is_held_at_end(track, clip, time) {
+        return None;
+    }
+    let end = clip.start + clip.duration;
+    Some(if time >= end {
+        (end - END_HOLD_TOLERANCE).max(clip.start)
+    } else {
+        time
+    })
+}
+
 /// Opacity of a clip at `time`, including the shared crossfade windows.
 ///
 /// A crossfade extends each clip by half its duration on both sides of the cut, so clips stay
-/// visible outside their nominal range while blending.
+/// visible outside their nominal range while blending. The last clip on a track also holds
+/// its final frame at exactly its end (see [`is_held_at_end`]) so a playhead parked at the
+/// project duration keeps showing the last frame instead of blank canvas.
 #[must_use]
 pub fn clip_alpha_at(track: &Track, clip: &Clip, time: f64) -> f64 {
     let start = clip.start;
     let end = start + clip.duration;
-    let mut visible = time >= start - EPSILON && time < end;
+    let mut visible = (time >= start - EPSILON && time < end) || is_held_at_end(track, clip, time);
     let mut alpha = 1.0;
 
     if let Some(previous) = neighbour(track, clip, -1)
@@ -430,9 +602,13 @@ pub fn clip_alpha_at(track: &Track, clip: &Clip, time: f64) -> f64 {
 pub fn clip_blackout_at(track: &Track, clip: &Clip, time: f64) -> f64 {
     let start = clip.start;
     let end = start + clip.duration;
-    if time < start || time >= end {
+    // A clip held at its exact end (see `is_held_at_end`) keeps its end-of-clip blackout:
+    // a fade-out must reach black at the final frame, not pop back to the bright last frame
+    // (or the bare background, if the clip were dropped) at the parked playhead.
+    if time < start || (time >= end && !is_held_at_end(track, clip, time)) {
         return 0.0;
     }
+    let time = time.clamp(start, end);
 
     let mut blackout: f64 = 0.0;
     let previous_crossfade =
@@ -503,7 +679,24 @@ pub(crate) fn write_background(scene: &mut Scene, project: &Project, time: f64) 
         (ezdit_model::BackgroundType::Video, Some(duration)) if duration > 0.0 => time % duration,
         _ => 0.0,
     };
-    target.blur = clamp(background.blur, 0.0, 100.0);
+    // Zoom depth channels ride the already-resolved camera: counter-parallax
+    // offset/scale for the background plane plus a depth-of-field blur boost
+    // folded into the effective blur the blur chain consumes.
+    let camera = &scene.camera;
+    let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
+    target.parallax_x = clamp(finite(camera.bg_offset_x), -0.25, 0.25);
+    target.parallax_y = clamp(finite(camera.bg_offset_y), -0.25, 0.25);
+    target.parallax_scale = if camera.bg_scale.is_finite() && camera.bg_scale > EPSILON {
+        clamp(camera.bg_scale, 0.5, 1.5)
+    } else {
+        1.0
+    };
+    target.blur_boost = clamp(finite(camera.bg_blur_boost), 0.0, 1.0);
+    target.blur = clamp(
+        clamp(background.blur, 0.0, 100.0) + target.blur_boost * 20.0,
+        0.0,
+        100.0,
+    );
 }
 
 /// Project-space placement for one clip: transform (with keyframes), composition padding, then
@@ -600,6 +793,16 @@ pub fn write_placement(
     out.y = mapped_y - out.height / 2.0;
     out.radius *= camera_scale;
 
+    // Zoom-effect window shift: the foreground plane leans/drifts toward the
+    // focus (fractions of the canvas) while the background counter-pans the
+    // other way. Identity at weight 0, and skipped for pinned overlays above.
+    if camera.window_offset_x.is_finite() {
+        out.x += camera.window_offset_x * canvas_width;
+    }
+    if camera.window_offset_y.is_finite() {
+        out.y += camera.window_offset_y * canvas_height;
+    }
+
     base_scale * pad * camera_scale
 }
 
@@ -678,6 +881,21 @@ pub fn write_layer(
         .shadow
         .and_then(|s| s.offset_y)
         .unwrap_or(short_side * 0.02);
+    // Zoom-effect depth shadow: an explicit horizontal shift opposite the tilt
+    // plus a lift boost. Pinned overlays (webcam) stay flat and unlifted.
+    if apply_camera {
+        let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
+        layer.shadow_offset_x = finite(camera.shadow_offset_x) * short_side;
+        layer.shadow_offset_y += finite(camera.shadow_offset_y) * short_side;
+        layer.shadow_lift = clamp(
+            finite(camera.shadow_lift).max(finite(camera.window_lift) * 0.5),
+            0.0,
+            1.0,
+        );
+    } else {
+        layer.shadow_offset_x = 0.0;
+        layer.shadow_lift = 0.0;
+    }
 
     let resolution = write_mask_resolution(mask_scratch, clip.mask.as_ref(), time);
     layer.mask_kind = mask_kind_index(resolution.shape);
@@ -695,13 +913,19 @@ pub fn write_layer(
         .unwrap_or(1.5))
         * transform_scale)
         .max(0.75);
-    layer.border_width = (clip
-        .mask
-        .as_ref()
-        .and_then(|mask| mask.border_width)
-        .unwrap_or(0.0)
-        * transform_scale)
-        .max(0.0);
+    // Webcam layers never render a camera border, whatever a legacy project
+    // stored in `mask.borderWidth` (the field stays deserializable only).
+    layer.border_width = if clip.kind == ClipKind::Webcam {
+        0.0
+    } else {
+        (clip
+            .mask
+            .as_ref()
+            .and_then(|mask| mask.border_width)
+            .unwrap_or(0.0)
+            * transform_scale)
+            .max(0.0)
+    };
     crate::assign_string(
         &mut layer.border_color,
         clip.mask
@@ -736,6 +960,7 @@ pub fn write_layer(
     if apply_camera {
         layer.tilt_x = camera.tilt_x;
         layer.tilt_y = camera.tilt_y;
+        layer.tilt_z = camera.tilt_z;
         let long_side = layer.width.max(layer.height);
         layer.perspective = if camera.perspective > EPSILON && long_side > EPSILON {
             camera.perspective * long_side
@@ -745,6 +970,7 @@ pub fn write_layer(
     } else {
         layer.tilt_x = 0.0;
         layer.tilt_y = 0.0;
+        layer.tilt_z = 0.0;
         layer.perspective = 0.0;
     }
 }
@@ -806,6 +1032,19 @@ pub(crate) fn resolve_camera(
     camera.tilt_x = 0.0;
     camera.tilt_y = 0.0;
     camera.perspective = 0.0;
+    camera.tilt_z = 0.0;
+    camera.window_offset_x = 0.0;
+    camera.window_offset_y = 0.0;
+    camera.window_lift = 0.0;
+    camera.shadow_offset_x = 0.0;
+    camera.shadow_offset_y = 0.0;
+    camera.shadow_lift = 0.0;
+    camera.bg_offset_x = 0.0;
+    camera.bg_offset_y = 0.0;
+    camera.bg_scale = 1.0;
+    camera.bg_blur_boost = 0.0;
+    camera.lens_distortion = 0.0;
+    camera.lens_vignette = 0.0;
     if let Some(source) = options.camera {
         camera.scale = source.scale.max(EPSILON);
         camera.center_x = source.center_x;
@@ -816,6 +1055,19 @@ pub(crate) fn resolve_camera(
         camera.tilt_x = source.tilt_x;
         camera.tilt_y = source.tilt_y;
         camera.perspective = source.perspective;
+        camera.tilt_z = source.tilt_z;
+        camera.window_offset_x = source.window_offset_x;
+        camera.window_offset_y = source.window_offset_y;
+        camera.window_lift = source.window_lift;
+        camera.shadow_offset_x = source.shadow_offset_x;
+        camera.shadow_offset_y = source.shadow_offset_y;
+        camera.shadow_lift = source.shadow_lift;
+        camera.bg_offset_x = source.bg_offset_x;
+        camera.bg_offset_y = source.bg_offset_y;
+        camera.bg_scale = source.bg_scale;
+        camera.bg_blur_boost = source.bg_blur_boost;
+        camera.lens_distortion = source.lens_distortion;
+        camera.lens_vignette = source.lens_vignette;
         return CameraResolution {
             focus_x: source.center_x,
             focus_y: source.center_y,

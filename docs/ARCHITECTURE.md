@@ -96,6 +96,7 @@ Project {
   captions: Caption[]
   zooms?: ZoomSegment[]     // Effects lane
   blurs?: BlurBlock[]       // redaction blocks
+  cameraFocus?: CameraFocusSegment[]  // camera fullscreen spotlight segments
   keystrokes?: KeystrokeChip[]
   keystrokeStyle?: KeystrokeStyle
   assets?: ProjectAsset[]
@@ -179,15 +180,28 @@ the wall clock.
   and thumbnails. Velocity is a deterministic finite difference from one frame earlier.
 - **Spotlight**: a zoom segment can dim and blur everything outside a circular focus region, tied to
   the zoom envelope so it fades in and out with the zoom.
-- **Zoom effects**: `ZoomEffect` (`classic`/`tilt-3d`/`dynamic-3d`/`dolly`/`float`) is a project
-  default (`Project::zoom_effect`) with an optional per-segment override (`ZoomSegment.effect`,
-  `None` inherits). `ZoomEffect::tilt` turns the eased envelope + focus offset into pitch/yaw +
-  a perspective factor; the factors ride `Camera` → `SceneLayer` into the existing clip uniform,
-  and the clip shader applies the same homography `ezdit_scene::project_tilt_point` uses for
-  cursor placement — one draw call, no allocations, exactly flat at 1×.
-- **Masks**: `rounded`, `circle`, `square`, `rectangle` and `full`, with border and feather.
-  `mask.keyframes` morphs between shapes by blending SDFs, so webcam masks animate without a shader
-  permutation.
+- **Zoom effects**: `ZoomEffect` (`classic`/`tilt-3d`/`dynamic-3d`/`dolly`/`float`/`lens`) is a
+  project default (`Project::zoom_effect`) with an optional per-segment override
+  (`ZoomSegment.effect`, `None` inherits). `ZoomEffect::tilt` turns the eased envelope + focus
+  offset into one `ZoomTilt` dynamics record — pitch/yaw/roll + perspective, window shift/lift,
+  shadow shift, background counter-parallax (offset, plane scale, depth-of-field blur boost) and,
+  for `lens` only, optical barrel distortion + focus vignette. Each effect owns a different
+  channel combination (orbiting stage, counter-panning parallax depth, crane push, handheld sway,
+  optical pop) instead of six strengths of one tilt. The record rides `CameraState` → `Camera` →
+  `SceneLayer`/`SceneBackground`/`SceneLens` into the existing uniforms: the clip shader applies
+  the same roll+yaw+pitch homography `ezdit_scene::project_tilt_point_with_roll` uses for cursor
+  placement, the background shader pans/scales its plane in UV space, and the post pass warps
+  around the lens centre — one draw call per layer, no allocations, exactly flat at 1×, and the
+  post/background work is skipped entirely while a channel is zero.
+- **Masks**: `rounded`, `circle`, `square`, `rectangle` and `full`, with feather. The static
+  shape always renders: legacy `mask.borderWidth`/`borderColor` and shape-transition
+  `mask.keyframes` stay deserializable for old projects but are never evaluated (webcam layers
+  never draw a border).
+- **Camera fullscreen**: a `project.camera_focus` segment eases the webcam layer from its
+  authored PiP rect to full canvas and back (`camera_focus_weight_at`, smoothstep ramps clamped
+  proportionally to the segment), morphing its mask toward `full` and fading its shadow, while
+  screen layers scale to 0.92 about the canvas centre and fade out. Outside a segment (or with
+  no webcam on screen) the envelope is `0` and the scene is untouched.
 - **Webcam matte**: `Clip.effects.matte` marks a camera clip for background removal. The layer
   shader multiplies the person alpha into the colour alpha with a softness ramp. A missing mask
   renders the unmasked frame; the render loop never waits.
@@ -439,7 +453,13 @@ the machine.
 - **Webcam matte** — a MediaPipe selfie segmenter converted to ONNX runs through `ort`. Frames are
   downscaled, the confidence mask becomes `alpha = 1 − background`, and `MaskSmoother` applies a
   temporal lerp, an optional soft threshold and a feathered edge. `matte_cache` prepares a
-  time-indexed, byte-budgeted cache for export; a missing mask renders the unmasked frame.
+  time-indexed, byte-budgeted cache for export; a missing mask renders the unmasked frame. The shipped
+  model is the registry entry `mediapipe-selfie-segmentation` (`MATTE_MODEL_ID`, one-click download
+  from the webcam card, `EZDIT_MATTE_MODEL` override for development); `OnnxMatteProcessor` adopts
+  the model's native fixed input size. The app's `MatteController` owns reconciliation: it prepares
+  caches on a worker for blur-enabled clips (plus best-effort prewarm), publishes immutable
+  `ProjectMattes` snapshots to preview/export, and surfaces missing-model/failure states through the
+  inspector instead of failing silently.
 - **Speech activity** — a deterministic energy + zero-crossing VAD with an adaptive noise floor,
   hangover and padding. It needs no model, so auto-edit can compress idle stretches.
 

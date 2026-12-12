@@ -25,7 +25,7 @@ struct LayerUniform {
     yuv: [f32; 4],
     /// Webcam background blur: x = enabled, y = strength in `0..=1`.
     background_blur: [f32; 4],
-    /// 3D zoom tilt: pitch rad, yaw rad, perspective distance px.
+    /// 3D zoom tilt: pitch rad, yaw rad, perspective distance px, Z-roll rad.
     tilt: [f32; 4],
 }
 
@@ -208,19 +208,23 @@ impl LayerPass {
             let x = offset_x + layer.x * scale;
             let y = offset_y + layer.y * scale;
             let radius = layer.radius * scale;
-            // Dynamic depth shadow: the more the plane tilts, the deeper its drop shadow
-            // reads. Derived from values already in hand — no extra pass or allocation.
-            let tilt_magnitude = layer.tilt_x.abs() + layer.tilt_y.abs();
-            let depth_shadow = if layer.perspective > 0.0 {
-                (tilt_magnitude * 4.0).clamp(0.0, 1.0)
+            // Dynamic depth shadow: the more the plane tilts/rolls and the higher the
+            // window lifts, the deeper and softer its drop shadow reads, shifted
+            // opposite the lean. Derived from values already in hand — no extra pass
+            // or allocation, and exactly the authored shadow when flat.
+            let tilt_magnitude = layer.tilt_x.abs() + layer.tilt_y.abs() + layer.tilt_z.abs() * 0.5;
+            let tilt_depth = if layer.perspective > 0.0 {
+                (tilt_magnitude * 3.0).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let shadow_opacity = (layer.shadow_opacity + 0.30 * depth_shadow).min(0.95);
-            let shadow_blur = layer.shadow_blur * scale * (1.0 + 0.6 * depth_shadow);
-            let shadow_offset = layer.shadow_offset_y * scale;
+            let depth_shadow = tilt_depth.max(layer.shadow_lift.clamp(0.0, 1.0));
+            let shadow_opacity = (layer.shadow_opacity + 0.35 * depth_shadow).min(0.95);
+            let shadow_blur = layer.shadow_blur * scale * (1.0 + 0.8 * depth_shadow);
+            let shadow_offset = layer.shadow_offset_y * scale * (1.0 + 0.6 * depth_shadow);
+            let shadow_offset_x = layer.shadow_offset_x * scale * (1.0 + 0.5 * depth_shadow);
             let shadow_pad = if shadow_opacity > 0.0 {
-                shadow_blur.abs() * 2.0 + shadow_offset.abs() + 2.0
+                shadow_blur.abs() * 2.0 + shadow_offset.abs() + shadow_offset_x.abs() + 2.0
             } else {
                 0.0
             };
@@ -264,7 +268,7 @@ impl LayerPass {
                     shadow_opacity as f32,
                     shadow_blur.max(0.001) as f32,
                     shadow_offset as f32,
-                    0.0,
+                    shadow_offset_x as f32,
                 ],
                 uv_rect: [uv.x as f32, uv.y as f32, uv.width as f32, uv.height as f32],
                 frame: [f32::from(layer.frame), frame_pad as f32, 0.0, 0.0],
@@ -303,7 +307,7 @@ impl LayerPass {
                     layer.tilt_x as f32,
                     layer.tilt_y as f32,
                     (layer.perspective * scale) as f32,
-                    0.0,
+                    layer.tilt_z as f32,
                 ],
             };
 

@@ -212,3 +212,73 @@ fn preview_effects_reach_the_compositor() {
         "the blur block must visibly soften its region"
     );
 }
+
+/// Fine checker (2px cells) so background blur has detail to eat at preview size.
+struct FineChecker {
+    pixels: Vec<u8>,
+}
+
+impl FineChecker {
+    fn new() -> Self {
+        let mut pixels = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64 {
+            for x in 0..64 {
+                let value = if (x / 2 + y / 2) % 2 == 0 { 225 } else { 35 };
+                pixels.extend_from_slice(&[value, 255 - value, 90, 255]);
+            }
+        }
+        Self { pixels }
+    }
+}
+
+impl FrameSource for FineChecker {
+    fn frame<'a>(&'a self, _asset: &AssetId, _time: f64) -> Option<FrameRef<'a>> {
+        Some(FrameRef::rgba(&self.pixels, 64, 64))
+    }
+
+    fn frame_key(&self, _asset: &AssetId, _time: f64) -> Option<u64> {
+        Some(11)
+    }
+}
+
+fn red_variance(pixels: &[u8]) -> f64 {
+    let reds: Vec<f64> = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| f64::from(pixel[0]))
+        .collect();
+    let mean = reds.iter().sum::<f64>() / reds.len() as f64;
+    reds.iter().map(|red| (red - mean).powi(2)).sum::<f64>() / reds.len() as f64
+}
+
+#[test]
+fn background_blur_reaches_the_compositor() {
+    let mut project = project();
+    project.tracks.clear();
+    project.background.kind = ezdit_model::BackgroundType::Image;
+    project.background.asset_id = Some(ezdit_model::AssetId::from("background-checker"));
+    let source = FineChecker::new();
+    let mut builder = SceneBuilder::new(WIDTH, HEIGHT);
+    let build = BuildSceneOptions::default();
+
+    let mut variance_for = |blur: f64| {
+        project.background.blur = blur;
+        let scene = builder.build(&project, 0.0, &build);
+        assert_eq!(scene.background.blur, blur);
+        let pixels = render(scene, &source, &RenderOptions::default());
+        red_variance(&pixels)
+    };
+
+    let sharp = variance_for(0.0);
+    let soft = variance_for(35.0);
+    let softer = variance_for(90.0);
+    assert!(
+        soft < sharp * 0.75,
+        "background blur 35 must visibly soften the checker (sharp={sharp:.1}, soft={soft:.1})"
+    );
+    assert!(
+        softer < soft * 0.5,
+        "background blur 90 must soften much more than 35 (soft={soft:.1}, softer={softer:.1})"
+    );
+}

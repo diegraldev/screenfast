@@ -407,6 +407,61 @@ fn cancelled_export_fails_before_writing() {
     assert!(!path.exists());
 }
 
+#[test]
+fn overall_percent_is_monotonic_across_stages() {
+    use crate::ExportPhase;
+    assert_eq!(
+        crate::overall_percent(ExportPhase::Preparing, 0, 100, 0, 0),
+        0.0
+    );
+    let audio_mid = crate::overall_percent(ExportPhase::Audio, 0, 100, 50, 100);
+    assert!((audio_mid - 0.035).abs() < 1e-9, "audio mid {audio_mid}");
+    assert_eq!(
+        crate::overall_percent(ExportPhase::Audio, 0, 100, 100, 100),
+        0.05
+    );
+    let video_start = crate::overall_percent(ExportPhase::Video, 1, 100, 0, 0);
+    assert!(
+        video_start > 0.05 && video_start < 0.06,
+        "video start {video_start}"
+    );
+    let video_mid = crate::overall_percent(ExportPhase::Video, 50, 100, 0, 0);
+    assert!((video_mid - 0.5).abs() < 1e-9, "video mid {video_mid}");
+    assert_eq!(
+        crate::overall_percent(ExportPhase::Video, 100, 100, 0, 0),
+        0.95
+    );
+    assert_eq!(
+        crate::overall_percent(ExportPhase::Finalizing, 100, 100, 0, 0),
+        0.97
+    );
+    assert_eq!(
+        crate::overall_percent(ExportPhase::Done, 100, 100, 0, 0),
+        1.0
+    );
+    // No-audio exports still start video at the 5% boundary.
+    assert_eq!(
+        crate::overall_percent(ExportPhase::Video, 0, 100, 0, 0),
+        0.05
+    );
+    assert_eq!(crate::overall_percent(ExportPhase::Video, 0, 0, 0, 0), 0.05);
+}
+
+#[test]
+fn progress_due_throttles_to_a_smooth_cadence() {
+    // Forced updates (first/last frame) always go through.
+    assert!(crate::progress_due(true, 0, 0.5, 0.5));
+    // Too soon, tiny move: held back.
+    assert!(!crate::progress_due(false, 10, 0.50, 0.501));
+    assert!(!crate::progress_due(false, 32, 0.50, 0.504));
+    // Half a percent after 33 ms: due (~30 Hz ceiling).
+    assert!(crate::progress_due(false, 33, 0.50, 0.505));
+    // Any forward move after 50 ms: due (20 Hz floor while progressing).
+    assert!(crate::progress_due(false, 50, 0.50, 0.501));
+    // No forward move: never due on time alone.
+    assert!(!crate::progress_due(false, 500, 0.50, 0.50));
+}
+
 struct NoFrames;
 
 impl ezdit_render::FrameSource for NoFrames {

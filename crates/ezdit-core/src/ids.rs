@@ -109,6 +109,11 @@ string_id! {
 }
 
 string_id! {
+    /// Identifies a camera fullscreen / spotlight segment on the Effects lane.
+    CameraFocusId
+}
+
+string_id! {
     /// Identifies a keystroke chip on the Keys lane.
     KeystrokeId
 }

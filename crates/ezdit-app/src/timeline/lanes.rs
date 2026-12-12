@@ -276,6 +276,20 @@ pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
                 ));
             }
         }
+        for segment in &app.store.project().camera_focus {
+            if !clip_intersects_range(segment.start, segment.end - segment.start, range) {
+                continue;
+            }
+            blocks.push(segment_view(
+                app,
+                &SegmentRef::CameraFocus(segment.id.clone()),
+                segment.start,
+                segment.end,
+                "Camera Fullscreen".to_owned(),
+                crate::theme::camera_focus_color(),
+                height,
+            ));
+        }
     }
     lane(
         app,
@@ -642,6 +656,18 @@ pub(super) fn add_menu_popover(app: &App) -> Option<El> {
                     |s: &mut App| {
                         s.timeline.add_menu = None;
                         super::add_blur(s);
+                    },
+                ))
+                .child(ui::menu_row(
+                    "timeline/add-menu/camera-focus".to_owned(),
+                    &icons::Maximize,
+                    "Add Camera Fullscreen",
+                    "3.0s",
+                    "",
+                    false,
+                    |s: &mut App| {
+                        s.timeline.add_menu = None;
+                        super::add_camera_focus(s);
                     },
                 )),
         ),

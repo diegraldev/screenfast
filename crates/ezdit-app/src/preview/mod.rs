@@ -115,6 +115,12 @@ impl Preview {
         self.dirty = true;
     }
 
+    /// Wires prepared webcam mattes into the headless/thumbnail feed.
+    pub fn set_matte_source(&mut self, mattes: Option<ezdit_ml::ProjectMattes>) {
+        self.renderer.set_matte_source(mattes);
+        self.dirty = true;
+    }
+
     /// Keeps the local selection in sync with the document store.
     pub fn sync_selection(&mut self, store: &Store) {
         if self.gesture.is_some() {

@@ -4,17 +4,37 @@ use ezdit_model::{Clip, ClipPatch, DeviceFrame, DeviceFrameKind, Shadow, Transfo
 use rune::{El, col};
 
 use super::super::pure::DEFAULT_LAYER_RADIUS;
-use super::super::{Host, Section, widgets};
+use super::super::{Host, Section, Swatch, widgets};
 
 const FRAMES: &[(&str, &str)] = &[
     ("none", "None"),
+    ("macos", "macOS"),
     ("browser", "Browser"),
     ("laptop", "Laptop"),
     ("phone", "Phone"),
 ];
 
+/// Chrome finishes for the frame material: dark graphite, light silver and
+/// neutral stone. The shader derives each frame's material from the chosen
+/// colour's luminance (dark/light/neutral).
+const CHROME: &[Swatch] = &[
+    Swatch {
+        hex: "#0b0f14",
+        name: "Graphite",
+    },
+    Swatch {
+        hex: "#e6e7e9",
+        name: "Silver",
+    },
+    Swatch {
+        hex: "#8e9299",
+        name: "Stone",
+    },
+];
+
 fn frame_kind(value: &str) -> Option<DeviceFrameKind> {
     match value {
+        "macos" => Some(DeviceFrameKind::Macos),
         "browser" => Some(DeviceFrameKind::Browser),
         "laptop" => Some(DeviceFrameKind::Laptop),
         "phone" => Some(DeviceFrameKind::Phone),
@@ -24,9 +44,10 @@ fn frame_kind(value: &str) -> Option<DeviceFrameKind> {
 
 fn selected_frame(clip: &Clip) -> usize {
     match clip.frame.as_ref().map(|frame| frame.kind) {
-        Some(DeviceFrameKind::Browser) => 1,
-        Some(DeviceFrameKind::Laptop) => 2,
-        Some(DeviceFrameKind::Phone) => 3,
+        Some(DeviceFrameKind::Macos) => 1,
+        Some(DeviceFrameKind::Browser) => 2,
+        Some(DeviceFrameKind::Laptop) => 3,
+        Some(DeviceFrameKind::Phone) => 4,
         _ => 0,
     }
 }
@@ -91,6 +112,37 @@ pub fn view<S: Host>(state: &S, clip: &Clip, show_shadow: bool) -> El {
         },
     );
 
+    let chrome_value = frame_color
+        .clone()
+        .unwrap_or_else(|| String::from("#0b0f14"));
+    let chrome_kind = clip.frame.as_ref().map(|frame| frame.kind);
+    let chrome = (current_frame > 0).then(|| {
+        let chrome_id = frame_id.clone();
+        widgets::colors(
+            state,
+            "appearance/frame-color",
+            "Chrome",
+            &chrome_value,
+            CHROME,
+            move |s, hex| {
+                let Some(kind) = chrome_kind else {
+                    return;
+                };
+                s.edit_clip(
+                    "Frame chrome",
+                    &chrome_id,
+                    ClipPatch {
+                        frame: Some(Some(DeviceFrame {
+                            kind,
+                            color: Some(hex.to_owned()),
+                        })),
+                        ..Default::default()
+                    },
+                );
+            },
+        )
+    });
+
     let frame_tabs = widgets::tabs(
         state,
         "appearance/frame",
@@ -144,17 +196,19 @@ pub fn view<S: Host>(state: &S, clip: &Clip, show_shadow: bool) -> El {
             if show_shadow {
                 body = body.child(shadow_slider);
             }
-            body.child(
-                col()
-                    .w_full()
-                    .gap(5.0)
-                    .child(
-                        rune::text("FRAME")
-                            .font(rune::tok::TextStyle::new(9.0, 600.0).tracking(0.8))
-                            .color(crate::theme::palette().faint),
-                    )
-                    .child(frame_tabs),
-            )
+            let mut frame_body = col()
+                .w_full()
+                .gap(5.0)
+                .child(
+                    rune::text("FRAME")
+                        .font(rune::tok::TextStyle::new(9.0, 600.0).tracking(0.8))
+                        .color(crate::theme::palette().faint),
+                )
+                .child(frame_tabs);
+            if let Some(chrome) = chrome {
+                frame_body = frame_body.child(chrome);
+            }
+            body.child(frame_body)
         },
     )
 }

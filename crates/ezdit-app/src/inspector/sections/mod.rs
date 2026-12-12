@@ -7,6 +7,7 @@ pub mod appearance;
 pub mod audio;
 pub mod background;
 pub mod blur;
+pub mod camera_focus_segment;
 pub mod captions;
 pub mod cursor;
 pub mod keys;

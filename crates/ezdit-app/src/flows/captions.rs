@@ -238,9 +238,16 @@ pub fn generate(
             end: word.end + start,
         })
         .collect();
-    let captions = layout_captions(&words, &options.layout);
+    let mut captions = layout_captions(&words, &options.layout);
     if captions.is_empty() {
         return Err(CaptionsError::NoSpeech);
+    }
+    // Generated captions inherit the project-wide default style, if one was
+    // picked globally, instead of falling back to hard-coded defaults.
+    if let Some(default_style) = project.caption_style() {
+        for caption in &mut captions {
+            caption.style = Some(default_style.clone());
+        }
     }
     on_progress(CaptionProgress {
         phase: CaptionPhase::Done,

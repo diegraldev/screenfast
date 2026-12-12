@@ -53,6 +53,9 @@ pub struct ResolvedCaptionStyle {
     /// Karaoke active-word colour override (`None` = theme).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub highlight_color: Option<[f32; 4]>,
+    /// Resolved space-from-border in layout pixels for edge anchors
+    /// (authored margin scaled to this canvas; centre anchors ignore it).
+    pub margin: f64,
 }
 
 fn is_zero(value: &f64) -> bool {
@@ -75,6 +78,7 @@ impl Default for ResolvedCaptionStyle {
             background_opacity: None,
             background_radius: None,
             highlight_color: None,
+            margin: ezdit_model::DEFAULT_CAPTION_MARGIN,
         }
     }
 }
@@ -166,6 +170,9 @@ pub fn resolve_caption_style(
             .filter(|radius| radius.is_finite())
             .map(|radius| radius.clamp(0.0, 4096.0) * px_scale),
         highlight_color: base.highlight_color.as_deref().and_then(parse_hex_color),
+        // Space-from-border is placement, not type size: it scales with the
+        // canvas width only (never the caption scale multiplier).
+        margin: base.margin_value() * width_scale,
     }
 }
 
@@ -481,7 +488,10 @@ fn block_width(lines: &[CaptionLine], style: &ResolvedCaptionStyle, max_width: f
 /// Lays out every active caption into non-overlapping blocks.
 ///
 /// Captions sharing an anchor (`top`, `middle`, `bottom`) stack in start order; the latest caption
-/// never covers an earlier one.
+/// never covers an earlier one. Edge-anchored stacks sit their `margin`
+/// (space-from-border) inside the anchored canvas edge(s); centre-anchored
+/// blocks stay centred. Dragged (placement-override) captions sit exactly
+/// where they were dropped, clamped inside the safe margins.
 #[must_use]
 pub fn layout_caption_blocks(
     captions: &[Caption],
@@ -578,19 +588,35 @@ pub fn layout_caption_blocks(
             .sum::<f64>()
             + gap * (indices.len().saturating_sub(1)) as f64;
 
+        // Space-from-border: the stack edge nearest the anchored border sits
+        // `margin` inside it (top row: first block; bottom row: last block).
+        // The middle row stays centred whatever the margin.
+        let edge_inset_y = match row {
+            0 => blocks[indices[0]].style.margin,
+            2 => indices
+                .last()
+                .map_or(0.0, |&index| blocks[index].style.margin),
+            _ => 0.0,
+        }
+        .clamp(0.0, canvas_height);
+
         let mut y = match row {
-            0 => safe_y,
-            1 => ((canvas_height - total) / 2.0).max(safe_y),
-            _ => (canvas_height - safe_y - total).max(safe_y),
+            0 => edge_inset_y,
+            1 => ((canvas_height - total) / 2.0).max(0.0),
+            _ => (canvas_height - edge_inset_y - total).max(0.0),
         };
 
         for index in indices.iter() {
             let block = &mut blocks[*index];
+            let inset_x = block.style.margin.clamp(0.0, canvas_width);
+            let max_x = (canvas_width - block.width).max(0.0);
             block.x = match block.style.position.align_x() {
-                x if x < 0.25 => safe_x,
-                x if x > 0.75 => (canvas_width - safe_x - block.width).max(safe_x),
-                _ => ((canvas_width - block.width) / 2.0).max(safe_x),
-            };
+                x if x < 0.25 => inset_x,
+                x if x > 0.75 => canvas_width - inset_x - block.width,
+                _ => (canvas_width - block.width) / 2.0,
+            }
+            .max(0.0)
+            .min(max_x);
             block.y = y;
             y += block.height + gap;
         }
@@ -676,5 +702,82 @@ mod tests {
             1,
             "toggle back on: karaoke highlighting resumes"
         );
+    }
+
+    fn layout_one(caption: &Caption) -> CaptionBlock {
+        let measure = |text: &str, style: &ResolvedCaptionStyle| {
+            text.chars().count() as f64 * style.size * 0.5
+        };
+        let options = CaptionLayoutOptions::new(1920.0, 1080.0, &measure);
+        layout_caption_blocks(std::slice::from_ref(caption), &options)
+            .into_iter()
+            .next()
+            .expect("one block")
+    }
+
+    fn with_margin(position: CaptionPosition, margin: Option<f64>) -> Caption {
+        caption(Some(CaptionStyle {
+            position,
+            margin,
+            ..CaptionStyle::default()
+        }))
+    }
+
+    #[test]
+    fn margin_defaults_and_scales_with_canvas_width() {
+        let unstyled = caption(None);
+        assert_eq!(
+            resolve_caption_style(&unstyled, 1920.0, 1.0).margin,
+            48.0,
+            "no authored margin resolves to the 48px default at 1080p"
+        );
+        assert_eq!(resolve_caption_style(&unstyled, 960.0, 1.0).margin, 24.0);
+        let authored = with_margin(CaptionPosition::Bottom, Some(200.0));
+        assert_eq!(
+            resolve_caption_style(&authored, 1920.0, 2.0).margin,
+            200.0,
+            "margin scales with canvas width, not the caption size scale"
+        );
+        let wild = with_margin(CaptionPosition::Bottom, Some(999.0));
+        assert_eq!(resolve_caption_style(&wild, 1920.0, 1.0).margin, 200.0);
+    }
+
+    #[test]
+    fn margin_moves_edge_anchors_and_leaves_centre_alone() {
+        // Bottom-centre: raising the margin lifts the block off the bottom edge.
+        let close = layout_one(&with_margin(CaptionPosition::Bottom, Some(0.0)));
+        let far = layout_one(&with_margin(CaptionPosition::Bottom, Some(200.0)));
+        assert!(
+            (close.y + close.height - 1080.0).abs() < 1e-9,
+            "touching the edge"
+        );
+        assert!(
+            (far.y + far.height - 880.0).abs() < 1e-9,
+            "200px from the edge"
+        );
+        assert_eq!(close.x, far.x, "still horizontally centred");
+
+        // Top-left corner: both insets follow the margin.
+        let corner = layout_one(&with_margin(CaptionPosition::TopLeft, Some(150.0)));
+        assert_eq!(corner.x, 150.0);
+        assert_eq!(corner.y, 150.0);
+
+        // Bottom-right: the far corner keeps the margin on both axes.
+        let corner = layout_one(&with_margin(CaptionPosition::BottomRight, Some(60.0)));
+        assert!((corner.x + corner.width - 1860.0).abs() < 1e-9);
+        assert!((corner.y + corner.height - 1020.0).abs() < 1e-9);
+
+        // Middle-left: margin moves it horizontally only; vertically centred.
+        let middle_left = layout_one(&with_margin(CaptionPosition::MiddleLeft, Some(90.0)));
+        assert_eq!(middle_left.x, 90.0);
+        assert!((middle_left.y + middle_left.height / 2.0 - 540.0).abs() < 1e-9);
+
+        // True centre: identical placement whatever the margin.
+        let centre_small = layout_one(&with_margin(CaptionPosition::Middle, Some(0.0)));
+        let centre_large = layout_one(&with_margin(CaptionPosition::Middle, Some(200.0)));
+        assert_eq!(centre_small.x, centre_large.x);
+        assert_eq!(centre_small.y, centre_large.y);
+        assert!((centre_small.x + centre_small.width / 2.0 - 960.0).abs() < 1e-9);
+        assert!((centre_small.y + centre_small.height / 2.0 - 540.0).abs() < 1e-9);
     }
 }

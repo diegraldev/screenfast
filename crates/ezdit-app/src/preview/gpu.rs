@@ -20,6 +20,7 @@ use ezdit_autoedit::{
 };
 use ezdit_core::{AssetId, ClipId, TelemetryTrack, Viewport};
 use ezdit_media::MediaEngine;
+use ezdit_ml::ProjectMattes;
 use ezdit_model::{Clip, ClipKind, CursorStyle, Project, timeline_to_source};
 use ezdit_render::{
     CaptionTheme, Compositor, FrameSource, OffscreenTarget, Overlays, RenderOptions, RenderTarget,
@@ -36,13 +37,6 @@ use crate::preview::viewport::cap_for_playback;
 
 /// `El::effect` tag of the preview stage's canvas slot.
 pub const PREVIEW_MARK: u32 = 0xE2D1_0001;
-
-/// How long a paused preview keeps redrawing while a decoded frame is
-/// pending. past this the pending flag stops driving `animating()` (and the
-/// scene rebuild gate), so a frame that never lands cannot spin the paused
-/// editor at display rate forever. Mirrors the source-side deadline in
-/// `render.rs`; a seek clears `pending_since` via `render_scene`.
-const PENDING_FRAME_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// One frame's visual inputs, compared to skip redundant GPU passes.
 ///
@@ -65,6 +59,9 @@ struct FrameSignature {
     blackout: i64,
     cursor: u64,
     captions: u64,
+    /// Matte cache revision: a newly prepared segmentation must invalidate
+    /// the cached composite or the paused preview never shows the blur.
+    mattes: u64,
 }
 
 fn mix(mut hash: u64, value: u64) -> u64 {
@@ -324,11 +321,14 @@ pub struct PreviewCompositor {
     signature: Option<FrameSignature>,
     size: (u32, u32),
     playing: bool,
+    /// Whether the frame source still owes a decoded frame for the current scene.
+    ///
+    /// The source owns the pending policy (see `render.rs`): it reports pending until a
+    /// first frame lands or a decode error surfaces, and bounds only the chase for a
+    /// fresher frame once a picture is on screen. This compositor used to impose its own
+    /// 1 s expiry on top, which permanently disarmed the redraw gate for a first frame
+    /// that decoded slower than that — blank at t=0 until Play moved the playhead.
     pending_frames: bool,
-    /// When the current pending wait started; bounds `animating()` while paused.
-    pending_since: Option<std::time::Instant>,
-    /// `(project ptr, time_ms)` the pending wait belongs to; a change rearms it.
-    pending_key: Option<(usize, i64)>,
     drew: bool,
     /// Whether the last `render_scene` actually ran the GPU passes (vs. blitting the cache).
     performed_render: bool,
@@ -365,8 +365,6 @@ impl PreviewCompositor {
             size: (0, 0),
             playing: false,
             pending_frames: false,
-            pending_since: None,
-            pending_key: None,
             drew: false,
             performed_render: false,
             render_scale: 1.0,
@@ -384,8 +382,6 @@ impl PreviewCompositor {
         self.scene_size = (0, 0);
         self.source.clear_frames();
         self.pending_frames = false;
-        self.pending_since = None;
-        self.pending_key = None;
         self.target = None;
         self.blit = None;
         self.bind_group = None;
@@ -438,6 +434,8 @@ impl PreviewCompositor {
         pixels: [u32; 2],
         viewport: Option<Viewport>,
         engine: Option<Arc<MediaEngine>>,
+        mattes: &ProjectMattes,
+        matte_revision: u64,
     ) -> Result<(), String> {
         let (width, height) = (pixels[0].max(1), pixels[1].max(1));
         self.ensure_target(device, width, height)?;
@@ -492,6 +490,19 @@ impl PreviewCompositor {
             tilt_x: self.camera_state.tilt_x,
             tilt_y: self.camera_state.tilt_y,
             perspective: self.camera_state.perspective,
+            tilt_z: self.camera_state.tilt_z,
+            window_offset_x: self.camera_state.window_offset_x,
+            window_offset_y: self.camera_state.window_offset_y,
+            window_lift: self.camera_state.window_lift,
+            shadow_offset_x: self.camera_state.shadow_offset_x,
+            shadow_offset_y: self.camera_state.shadow_offset_y,
+            shadow_lift: self.camera_state.shadow_lift,
+            bg_offset_x: self.camera_state.bg_offset_x,
+            bg_offset_y: self.camera_state.bg_offset_y,
+            bg_scale: self.camera_state.bg_scale,
+            bg_blur_boost: self.camera_state.bg_blur_boost,
+            lens_distortion: self.camera_state.lens_distortion,
+            lens_vignette: self.camera_state.lens_vignette,
         });
         let spotlight =
             (self.camera_state.spotlight.intensity > 0.0).then_some(ZoomSpotlightSample {
@@ -520,6 +531,11 @@ impl PreviewCompositor {
             keystrokes: true,
             overlays: Some(&overlays),
             fps: project.canvas.fps.max(1.0),
+            matte_source: if mattes.is_empty() {
+                None
+            } else {
+                Some(mattes)
+            },
             ..RenderOptions::default()
         };
 
@@ -534,19 +550,9 @@ impl PreviewCompositor {
             .ok_or_else(|| "The preview scene builder is not ready.".to_string())?
             .build(project, time, &build_options);
         self.source.prepare_scene(scene);
+        // The source owns how long a pending frame may drive redraws (first frames wait
+        // until they land or error; stale-frame chases are deadline-bounded there).
         self.pending_frames = self.source.has_pending_frames();
-        if self.pending_frames {
-            let key = (Arc::as_ptr(project) as usize, quantize(time, 1000.0));
-            if self.pending_key != Some(key) {
-                self.pending_key = Some(key);
-                self.pending_since = Some(std::time::Instant::now());
-            } else if self.pending_since.is_none() {
-                self.pending_since = Some(std::time::Instant::now());
-            }
-        } else {
-            self.pending_since = None;
-            self.pending_key = None;
-        }
         self.performed_render = false;
 
         // Full visual-input signature: skip the GPU passes entirely when nothing that
@@ -561,6 +567,7 @@ impl PreviewCompositor {
             height,
             viewport,
             &render_cursor,
+            matte_revision,
         );
         if self.signature == Some(signature) && self.target.is_some() {
             return Ok(());
@@ -594,6 +601,7 @@ impl PreviewCompositor {
         height: u32,
         viewport: Viewport,
         cursor: &Option<RenderCursor>,
+        matte_revision: u64,
     ) -> FrameSignature {
         // Order-independent combine of decoded frame identities.
         let mut frames = 0u64;
@@ -668,16 +676,18 @@ impl PreviewCompositor {
             blackout: quantize(scene.blackout, 1024.0),
             cursor: cursor_hash,
             captions: captions_hash,
+            mattes: matte_revision,
         }
     }
 
-    /// Pending-frame wait still inside its deadline (see
-    /// [`PENDING_FRAME_DEADLINE`]); past it, pending no longer drives redraws.
+    /// Whether a decoded frame is still owed for the current scene.
+    ///
+    /// While true, `render` rebuilds the scene instead of blitting the cached composite
+    /// and `animating()` keeps Rune repainting while paused, so a frame that lands late
+    /// (a slow first decode right after import) paints as soon as it arrives instead of
+    /// waiting for Play to move the playhead.
     fn pending_active(&self) -> bool {
         self.pending_frames
-            && self
-                .pending_since
-                .is_none_or(|since| since.elapsed() < PENDING_FRAME_DEADLINE)
     }
 
     /// Tracks compositor submit cost and steps the adaptive playback scale every 30 frames.
@@ -743,7 +753,7 @@ impl RuneCompositor<App> for PreviewCompositor {
         }
 
         let clear = f.rt.clear_color();
-        let (project, time, playing, render_pixels, viewport, engine) = {
+        let (project, time, playing, render_pixels, viewport, engine, mattes, matte_revision) = {
             let app = &f.rt.state;
             let playing = app.transport.is_playing();
             let time = app.presentation_time();
@@ -773,6 +783,8 @@ impl RuneCompositor<App> for PreviewCompositor {
                 render_pixels,
                 viewport,
                 Some(Arc::clone(&app.media_engine)),
+                app.matte_snapshot.clone(),
+                app.matte_revision,
             )
         };
         self.playing = playing;
@@ -792,6 +804,7 @@ impl RuneCompositor<App> for PreviewCompositor {
                 && stored.time_ms == time_ms
                 && stored.width == render_pixels[0]
                 && stored.height == render_pixels[1]
+                && stored.mattes == matte_revision
                 && stored.viewport
                     == viewport.map(|v| {
                         [
@@ -803,14 +816,19 @@ impl RuneCompositor<App> for PreviewCompositor {
         });
         if !quick_match || self.target.is_none() || self.pending_active() {
             let started = std::time::Instant::now();
-            if let Err(error) =
-                self.render_scene(f.device, &project, time, render_pixels, viewport, engine)
-            {
+            if let Err(error) = self.render_scene(
+                f.device,
+                &project,
+                time,
+                render_pixels,
+                viewport,
+                engine,
+                &mattes,
+                matte_revision,
+            ) {
                 f.rt.state.preview.status = Some(error);
                 self.signature = None;
                 self.pending_frames = false;
-                self.pending_since = None;
-                self.pending_key = None;
                 self.drew = false;
                 f.draw_ui();
                 return;
@@ -1041,7 +1059,7 @@ mod tests {
         app.store.execute(
             "Set background",
             Box::new(|project| {
-                project.background.asset_id = Some(AssetId::from("bg-img-calm-ocean"));
+                project.background.asset_id = Some(AssetId::from("bg-img-sonoma-mesh"));
                 true
             }),
         );
@@ -1201,7 +1219,16 @@ mod tests {
             let mut preview = PreviewCompositor::new();
             preview.compositor = Some(Compositor::new(device.clone(), queue.clone()));
             preview
-                .render_scene(&device, &p, 0.5, [640, 360], None, None)
+                .render_scene(
+                    &device,
+                    &p,
+                    0.5,
+                    [640, 360],
+                    None,
+                    None,
+                    &ProjectMattes::default(),
+                    0,
+                )
                 .expect("render preview scene");
             let target = preview.target.as_ref().expect("target");
             let mut reader = TargetReader::new(&device, target).expect("reader");

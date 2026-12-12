@@ -67,6 +67,15 @@ struct PreviewPump {
     gap_seek_latch: Mutex<Option<(Instant, f64)>>,
     /// A request arrived and the pump has not picked it up yet.
     pending: Mutex<bool>,
+    /// Last decode failure from the pump thread, phrased for the caller.
+    ///
+    /// A failed batch used to vanish into a debug log while `preview_frame` kept returning
+    /// `Ok(None)`, so a first frame that could never decode (damaged file, dead decoder)
+    /// looked identical to one still in flight — the preview waited forever on a picture
+    /// that was never coming. The pump now records the failure and `preview_frame`
+    /// surfaces it once no cached frame covers the playhead; a changed playhead request
+    /// clears it and retries.
+    decode_error: Mutex<Option<String>>,
     wake: Condvar,
     stopped: AtomicBool,
     /// How far ahead of the playhead to decode.
@@ -168,6 +177,7 @@ impl PreviewPump {
             reset_cursor: AtomicBool::new(false),
             gap_seek_latch: Mutex::new(None),
             pending: Mutex::new(false),
+            decode_error: Mutex::new(None),
             wake: Condvar::new(),
             stopped: AtomicBool::new(false),
             lead_secs,
@@ -221,6 +231,10 @@ impl PreviewPump {
                                     error = %error,
                                     "preview frame decode failed"
                                 );
+                                // Record the failure so `preview_frame` can surface it
+                                // instead of reporting "still pending" forever. Cleared
+                                // when a changed playhead request retries the decode.
+                                *shared.decode_error.lock() = Some(error.to_string());
                                 break;
                             }
                         };
@@ -275,6 +289,11 @@ impl PreviewPump {
         let changed = seeked_back || current.is_none_or(|prev| (next - prev).abs() > 1e-6);
         *current = Some(next);
         drop(current);
+        if changed {
+            // A moved playhead is a fresh request: forget the last decode failure so the
+            // pump retries instead of the preview staying pinned to a stale error.
+            *self.decode_error.lock() = None;
+        }
         // Keep the cache informed on every tick (covering pause, where the
         // playhead repeats): the window slides with the playhead, so frames
         // the pump is about to decode are protected before the next insert.
@@ -283,6 +302,11 @@ impl PreviewPump {
             *self.pending.lock() = true;
             self.wake.notify_one();
         }
+    }
+
+    /// The last decode failure recorded by the pump thread, when one is latched.
+    fn decode_error(&self) -> Option<String> {
+        self.decode_error.lock().clone()
     }
 
     /// Registers this pump's protected cache window for `playhead`.
@@ -315,6 +339,9 @@ impl PreviewPump {
         }
         *self.last_playhead.lock() = Some(playhead);
         *self.horizon.lock() = Some(playhead + self.lead_secs);
+        // An explicit rescue is a retry: clear any recorded failure so this attempt is
+        // judged on its own outcome.
+        *self.decode_error.lock() = None;
         self.register_protected(playhead);
         self.reset_cursor.store(true, Ordering::Relaxed);
         *self.pending.lock() = true;
@@ -589,6 +616,17 @@ impl MediaEngine {
                 pump.request_seek(target);
             }
             _ => {}
+        }
+        if cached.is_none()
+            && let Some(message) = pump.decode_error()
+        {
+            // The pump tried to decode this playhead and failed, and there is no cached
+            // picture to fall back on: surface the failure instead of reporting a perpetual
+            // `Ok(None)` that the preview reads as "first frame still in flight".
+            return Err(MediaError::Decode {
+                time: target,
+                message,
+            });
         }
         Ok(cached.map(|(frame, _exact)| self.lease_of(frame, target)))
     }
@@ -1071,6 +1109,143 @@ mod tests {
             "seek-back frame {} must replace the paused frame {}",
             landed.timestamp,
             paused.timestamp
+        );
+    }
+
+    #[test]
+    fn preview_serves_the_first_frame_at_zero_and_the_last_at_duration() {
+        // Regression tests for the two blank-preview instants: a paused playhead at t=0
+        // (right after import, before Play) must receive the first frame, and a playhead
+        // parked at exactly the source duration must hold the last frame — seeking at or
+        // past EOF must clamp to the final decodable frame, never to nothing.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/test-media/video.mp4");
+        let engine = MediaEngine::new(MediaEngineOptions {
+            max_frame_bytes: 32 * 1024 * 1024,
+            max_frame_entries: 32,
+            look_ahead_frames: 8,
+        });
+        let (id, meta) = engine.import(&path).expect("fixture imports");
+        assert!(meta.duration > 0.9, "fixture duration {}", meta.duration);
+
+        // t = 0 while paused: poll like the paused preview does until the pump lands.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let first = loop {
+            match engine.preview_frame(&id, 0.0) {
+                Ok(Some(lease)) if lease.exact && lease.timestamp < 0.05 => break lease,
+                other => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no first frame at t=0 within 10s (got {other:?})"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        assert_eq!(first.timestamp, 0.0, "the frame at t=0 is the first frame");
+
+        // t == duration (the parked end-of-playback instant): the last frame must hold.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let last = loop {
+            match engine.preview_frame(&id, meta.duration) {
+                Ok(Some(lease)) if lease.timestamp > meta.duration - 0.25 => break lease,
+                other => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no last frame at t=duration within 10s (got {other:?})"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        assert!(
+            last.timestamp < meta.duration,
+            "last frame {} starts before the duration {}",
+            last.timestamp,
+            meta.duration
+        );
+
+        // The blocking exact path clamps the same way, at and past the end.
+        let exact_end = engine
+            .get_frame(&id, meta.duration)
+            .expect("exact frame at t=duration");
+        assert!(
+            exact_end.timestamp > meta.duration - 0.25,
+            "exact last frame at {}",
+            exact_end.timestamp
+        );
+        let past_end = engine
+            .get_frame(&id, meta.duration + 5.0)
+            .expect("exact frame past the end clamps to the last frame");
+        assert!(
+            past_end.timestamp > meta.duration - 0.25,
+            "past-the-end frame at {}",
+            past_end.timestamp
+        );
+    }
+
+    #[test]
+    fn preview_frame_surfaces_a_decode_failure_instead_of_pending_forever() {
+        // A registered asset whose file cannot be decoded must surface an error, not an
+        // endless Ok(None): the paused preview treats Ok(None) as "first frame still in
+        // flight" and would wait (and redraw) forever on a picture that never arrives.
+        let path = std::env::temp_dir().join(format!(
+            "ezdit-garbage-{}.bin",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&path, b"not media at all").expect("garbage fixture");
+        let engine = MediaEngine::new(MediaEngineOptions::default());
+        let id = AssetId::from("garbage-asset");
+        engine
+            .register(
+                id.clone(),
+                &path,
+                AssetMetadata {
+                    kind: MediaKind::Video,
+                    duration: 1.0,
+                    width: 160,
+                    height: 90,
+                    fps: Some(10.0),
+                    video_codec: Some("h264".to_owned()),
+                    audio_codec: None,
+                    has_video: true,
+                    has_audio: false,
+                    rotation: 0,
+                    sample_rate: None,
+                    channels: None,
+                    bitrate: None,
+                    file_size: 16,
+                    mime_type: "video/mp4".to_owned(),
+                },
+            )
+            .expect("register garbage");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let surfaced = loop {
+            match engine.preview_frame(&id, 0.0) {
+                Err(error) => break error.to_string(),
+                Ok(Some(lease)) => {
+                    let _ = std::fs::remove_file(&path);
+                    panic!(
+                        "garbage unexpectedly decoded a frame at {}",
+                        lease.timestamp
+                    );
+                }
+                Ok(None) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "decode failure never surfaced within 10s (stuck at Ok(None))"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            !surfaced.is_empty(),
+            "the surfaced decode failure is phrased for a status line"
         );
     }
 

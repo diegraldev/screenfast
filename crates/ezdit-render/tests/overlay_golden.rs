@@ -58,6 +58,10 @@ fn scene(width: u32, height: u32) -> Scene {
             asset_id: None,
             source_time: 0.0,
             blur: 0.0,
+            parallax_x: 0.0,
+            parallax_y: 0.0,
+            parallax_scale: 1.0,
+            blur_boost: 0.0,
         },
         layers: Vec::new(),
         layer_count: 0,
@@ -66,6 +70,7 @@ fn scene(width: u32, height: u32) -> Scene {
         cursor_enabled: false,
         camera: ezdit_scene::Camera::centered(f64::from(width), f64::from(height)),
         spotlight: SceneSpotlight::default(),
+        lens: ezdit_scene::SceneLens::default(),
     }
 }
 

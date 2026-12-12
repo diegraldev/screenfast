@@ -447,6 +447,7 @@ mod tests {
             cursor_enabled: false,
             camera: Camera::identity(),
             spotlight: Default::default(),
+            lens: Default::default(),
         };
         let requests = collect_scene_requests(&scene);
         assert_eq!(requests.len(), 1);

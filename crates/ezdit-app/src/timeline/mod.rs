@@ -294,7 +294,8 @@ pub fn content_height(app: &App) -> f64 {
 fn lane_layout(project: &Project, lanes: TimelineLaneVisibility, timeline_h: f32) -> TrackLayout {
     let density = timeline_density(f64::from(timeline_h) - TIMELINE_TOOLBAR_HEIGHT - RULER_HEIGHT);
     let has_effects = project.zooms.as_deref().is_some_and(|z| !z.is_empty())
-        || project.blurs.as_deref().is_some_and(|b| !b.is_empty());
+        || project.blurs.as_deref().is_some_and(|b| !b.is_empty())
+        || !project.camera_focus.is_empty();
     let has_text = !project.captions.is_empty()
         || project
             .keystrokes
@@ -450,6 +451,7 @@ fn sync_inspector_selection(app: &mut App) {
     app.inspector_ui.selected_zoom = None;
     app.inspector_ui.selected_caption = None;
     app.inspector_ui.selected_keystroke = None;
+    app.inspector_ui.selected_camera_focus = None;
     app.inspector_ui.selected_blur = app.timeline.selected_blur.clone();
     app.preview.selected_blur = app.timeline.selected_blur.clone();
     if app.timeline.selected_blur.is_some() {
@@ -465,6 +467,10 @@ fn sync_inspector_selection(app: &mut App) {
         }
         Some(TimelineSelection::Keystroke(id)) => {
             app.inspector_ui.selected_keystroke = Some(ezdit_model::KeystrokeId::from(id.as_str()));
+        }
+        Some(TimelineSelection::CameraFocus(id)) => {
+            app.inspector_ui.selected_camera_focus =
+                Some(ezdit_model::CameraFocusId::from(id.as_str()));
         }
         Some(TimelineSelection::Clip(_)) | None => {}
     }
@@ -1007,6 +1013,15 @@ pub(crate) fn add_zoom(app: &mut App) {
     commit(app, "Add zoom", next);
     app.timeline
         .select_segment(&SegmentRef::Zoom(id), &mut app.store);
+    sync_inspector_selection(app);
+}
+
+pub(crate) fn add_camera_focus(app: &mut App) {
+    let time = app.transport.time();
+    let (next, id) = edit::insert_camera_focus_at(app.store.project(), time);
+    commit(app, "Add camera fullscreen", next);
+    app.timeline
+        .select_segment(&SegmentRef::CameraFocus(id), &mut app.store);
     sync_inspector_selection(app);
 }
 
@@ -2192,6 +2207,67 @@ mod tests {
             "blur block moved: {before_start} -> {after_start}"
         );
         assert_eq!(rt.state.store.history_len(), 1);
+    }
+
+    #[test]
+    fn camera_focus_blocks_render_select_drag_and_delete_on_effects_lane() {
+        let mut rt = runtime(1440.0, 900.0);
+        tall_timeline(&mut rt);
+        rt.update(|s, _| {
+            let project = edit::add_camera_focus_at(s.store.project(), 2.0);
+            s.store = ezdit_model::Store::new(project);
+        });
+        rt.frame(0.05);
+
+        let segment_id = rt.state.store.project().camera_focus[0].id.clone();
+        let key = format!("timeline/segment/camera-focus/{segment_id}");
+        let (effects_rect, _) = rt
+            .presented("timeline/lane/effects")
+            .expect("effects lane is laid out");
+        let (rect, _) = rt.presented(&key).expect("camera focus block is laid out");
+        assert!(
+            rect[1] >= effects_rect[1] && rect[1] + rect[3] <= effects_rect[1] + effects_rect[3],
+            "camera focus block ({rect:?}) sits inside the effects lane ({effects_rect:?})"
+        );
+
+        // The Effects '+' menu offers camera fullscreen too.
+        press(&mut rt, "timeline/lane/effects/add");
+        assert!(rt.presented("timeline/add-menu/camera-focus").is_some());
+        rt.pointer_down(10.0, 10.0);
+        rt.pointer_up(10.0, 10.0);
+        rt.frame(0.05);
+        assert!(rt.state.timeline.add_menu.is_none());
+
+        // Clicking selects it in the timeline and the inspector, exclusively.
+        click(&mut rt, &key);
+        assert_eq!(
+            rt.state.timeline.selection,
+            Some(TimelineSelection::CameraFocus(segment_id.to_string()))
+        );
+        assert_eq!(
+            rt.state.inspector_ui.selected_camera_focus.as_ref(),
+            Some(&segment_id)
+        );
+        assert!(rt.state.inspector_ui.selected_zoom.is_none());
+        assert!(rt.state.inspector_ui.selected_blur.is_none());
+        assert!(rt.state.store.selected_clip().is_none());
+
+        // Dragging the body moves the whole segment in one undo entry.
+        let before = rt.state.store.project().camera_focus[0].start;
+        drag(&mut rt, &key, 40.0, 0.0);
+        let after = rt.state.store.project().camera_focus[0].start;
+        assert!(after > before + 0.1, "segment moved: {before} -> {after}");
+        assert_eq!(
+            rt.state.store.project().camera_focus[0].end - after,
+            3.0,
+            "moving keeps the segment length"
+        );
+        assert_eq!(rt.state.store.history_len(), 1);
+
+        // Delete removes it (the Delete-key path runs through `delete_selected`).
+        delete_selected(&mut rt.state);
+        assert!(rt.state.store.project().camera_focus.is_empty());
+        assert_eq!(rt.state.store.history_len(), 2);
     }
 
     #[test]

@@ -84,6 +84,19 @@ pub fn camera_at(plan: &ZoomPlan, time: f64, out: &mut CameraState) {
         tilt_x: 0.0,
         tilt_y: 0.0,
         perspective: 0.0,
+        tilt_z: 0.0,
+        window_offset_x: 0.0,
+        window_offset_y: 0.0,
+        window_lift: 0.0,
+        shadow_offset_x: 0.0,
+        shadow_offset_y: 0.0,
+        shadow_lift: 0.0,
+        bg_offset_x: 0.0,
+        bg_offset_y: 0.0,
+        bg_scale: 1.0,
+        bg_blur_boost: 0.0,
+        lens_distortion: 0.0,
+        lens_vignette: 0.0,
     };
     if !time.is_finite() {
         return;
@@ -179,6 +192,19 @@ pub fn camera_at(plan: &ZoomPlan, time: f64, out: &mut CameraState) {
     out.tilt_x = tilt.pitch;
     out.tilt_y = tilt.yaw;
     out.perspective = tilt.perspective;
+    out.tilt_z = tilt.roll;
+    out.window_offset_x = tilt.window_offset_x;
+    out.window_offset_y = tilt.window_offset_y;
+    out.window_lift = tilt.window_lift;
+    out.shadow_offset_x = tilt.shadow_offset_x;
+    out.shadow_offset_y = tilt.shadow_offset_y;
+    out.shadow_lift = tilt.shadow_lift;
+    out.bg_offset_x = tilt.bg_offset_x;
+    out.bg_offset_y = tilt.bg_offset_y;
+    out.bg_scale = tilt.bg_scale;
+    out.bg_blur_boost = tilt.bg_blur_boost;
+    out.lens_distortion = tilt.lens_distortion;
+    out.lens_vignette = tilt.lens_vignette;
 
     if let Some(spotlight) = segment.spotlight.as_ref()
         && spotlight.enabled
@@ -391,6 +417,72 @@ mod tests {
         assert_eq!(
             (state.tilt_x, state.tilt_y, state.perspective),
             (0.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn every_effect_produces_distinct_camera_dynamics() {
+        use ezdit_model::ZoomEffect;
+        let mut states = Vec::new();
+        for effect in ZoomEffect::ALL {
+            let plan = plan_with(vec![segment_with(Some(effect))], ZoomEffect::Classic);
+            let mut state = CameraState::default();
+            camera_at(&plan, 2.0, &mut state);
+            assert!(state.scale > 1.9, "{effect:?} fully zoomed: {state:?}");
+            states.push((effect, state));
+        }
+        let get = |effect: ZoomEffect| {
+            states
+                .iter()
+                .find(|(candidate, _)| *candidate == effect)
+                .map(|(_, state)| *state)
+                .expect("sampled every effect")
+        };
+        // Classic stays perfectly flat at full zoom.
+        let classic = get(ZoomEffect::Classic);
+        assert_eq!(
+            (classic.tilt_x, classic.tilt_y, classic.tilt_z),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(classic.bg_scale, 1.0);
+        assert_eq!(classic.lens_distortion, 0.0);
+        // Parallax owns the deepest background counter-pan + blur in the set.
+        let parallax = get(ZoomEffect::Dynamic3d);
+        // Focus sits left of centre (x=0.25): the window leans left, the
+        // background counter-pans right, and the far plane scales + blurs.
+        assert!(parallax.bg_offset_x > 0.02 && parallax.window_offset_x < -0.01);
+        assert!(parallax.bg_scale > 1.05 && parallax.bg_blur_boost > 0.4);
+        assert!(parallax.tilt_z.abs() > 0.03);
+        // Stage owns the strongest pitch at this off-centre focus.
+        let stage = get(ZoomEffect::Tilt3d);
+        assert!(stage.tilt_x.abs() > parallax.tilt_x.abs());
+        assert!((stage.perspective - 2.1).abs() < 1e-9);
+        // Dolly cranes: window drifts up, background trails down.
+        let dolly = get(ZoomEffect::Dolly);
+        assert!(dolly.window_offset_y < -0.01 && dolly.bg_offset_y > 0.0);
+        // Lens is the only optical state.
+        let lens = get(ZoomEffect::Lens);
+        assert!(lens.lens_distortion > 0.15 && lens.lens_vignette > 0.4);
+        for (effect, state) in &states {
+            if *effect != ZoomEffect::Lens {
+                assert_eq!(state.lens_distortion, 0.0, "{effect:?} must not distort");
+            }
+            if *effect != ZoomEffect::Classic {
+                assert!(state.perspective > 0.0, "{effect:?} must tilt: {state:?}");
+            }
+        }
+        // Float sways: same segment, different instant, different pose.
+        let plan = plan_with(
+            vec![segment_with(Some(ZoomEffect::Float))],
+            ZoomEffect::Classic,
+        );
+        let mut state = CameraState::default();
+        camera_at(&plan, 2.0, &mut state);
+        let (x1, y1, z1) = (state.tilt_x, state.tilt_y, state.tilt_z);
+        camera_at(&plan, 2.9, &mut state);
+        assert!(
+            (x1 - state.tilt_x).abs() + (y1 - state.tilt_y).abs() + (z1 - state.tilt_z).abs()
+                > 0.01
         );
     }
 

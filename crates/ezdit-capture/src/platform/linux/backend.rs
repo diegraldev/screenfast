@@ -116,31 +116,28 @@ impl Default for LinuxCaptureBackend {
 
 impl CaptureBackend for LinuxCaptureBackend {
     fn surfaces(&self) -> Result<Vec<CaptureSurfaceInfo>, CaptureError> {
-        // The portal owns the real list, but it only returns it *after* the user picks. Offering
-        // the two source kinds here lets the recorder UI ask "monitor or window?" before the
-        // system dialog opens.
-        Ok(vec![
-            CaptureSurfaceInfo {
-                id: "portal:monitor".to_owned(),
-                name: "Pick a monitor in the system screen picker".to_owned(),
-                kind: CaptureSurface::Monitor,
-                width: 0,
-                height: 0,
-            },
-            CaptureSurfaceInfo {
-                id: "portal:window".to_owned(),
-                name: "Pick a window in the system screen picker".to_owned(),
-                kind: CaptureSurface::Window,
-                width: 0,
-                height: 0,
-            },
-        ])
+        // One automatic source: the portal owns the real choice, so the recorder UI never asks
+        // "monitor or window?" up front. Starting a take opens the system screen-sharing dialog,
+        // which lets the user pick either, every time.
+        Ok(vec![CaptureSurfaceInfo {
+            id: "portal:any".to_owned(),
+            name: "Share a screen or window (system picker)".to_owned(),
+            kind: CaptureSurface::Monitor,
+            width: 0,
+            height: 0,
+        }])
     }
 
     fn prepare(&mut self, request: &CaptureRequest) -> Result<(), CaptureError> {
-        if self.screen.is_some() {
-            return Ok(());
+        // Never reuse a previous take's stream: stopping it joins the PipeWire thread, which
+        // closes the portal session, so the next take asks the portal for a fresh stream and the
+        // system dialog shows again. Silently keeping the old stream (the previous behaviour)
+        // skipped `portal::open` entirely on a second recording.
+        if let Some(mut previous) = self.screen.take() {
+            info!("closing the previous screen capture stream before preparing a new take");
+            previous.stop();
         }
+        self.screen_sink = None;
         self.cursor.reset();
         self.system_audio_device = request
             .system_audio_device_id
@@ -269,7 +266,11 @@ fn shared_sink(shared: &Arc<Mutex<FrameSink>>) -> FrameSink {
     })
 }
 
-/// Maps a saved surface id onto the portal source the user asked for.
+/// Maps a saved surface id onto the portal source for this take.
+///
+/// The recorder UI offers a single automatic source (`portal:any`), so the system dialog always
+/// decides. The legacy monitor/window ids are still honoured for ids saved by older builds, but
+/// nothing new produces them.
 fn portal_source(surface_id: Option<&str>) -> PortalSource {
     match surface_id.map(str::trim) {
         Some("portal:window") => PortalSource::Window,
@@ -284,6 +285,7 @@ mod tests {
 
     #[test]
     fn saved_surface_ids_choose_the_portal_source() {
+        assert_eq!(portal_source(Some("portal:any")), PortalSource::Any);
         assert_eq!(portal_source(Some("portal:monitor")), PortalSource::Monitor);
         assert_eq!(portal_source(Some("portal:window")), PortalSource::Window);
         assert_eq!(portal_source(Some("legacy-monitor-id")), PortalSource::Any);
@@ -291,11 +293,11 @@ mod tests {
     }
 
     #[test]
-    fn surfaces_offer_monitor_and_window_choices() {
+    fn surfaces_offer_one_automatic_source() {
         let backend = LinuxCaptureBackend::new();
         let surfaces = backend.surfaces().expect("surfaces are static");
-        assert_eq!(surfaces.len(), 2);
-        assert_eq!(surfaces[0].kind, CaptureSurface::Monitor);
-        assert_eq!(surfaces[1].kind, CaptureSurface::Window);
+        assert_eq!(surfaces.len(), 1, "the system dialog is the only picker");
+        assert_eq!(surfaces[0].id, "portal:any");
+        assert_eq!(portal_source(Some(&surfaces[0].id)), PortalSource::Any);
     }
 }

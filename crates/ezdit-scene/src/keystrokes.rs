@@ -26,6 +26,9 @@ pub struct ResolvedKeystrokeStyle {
     pub position: KeystrokePosition,
     pub size: f64,
     pub opacity: f64,
+    /// Resolved space-from-border in layout pixels for edge anchors
+    /// (authored margin scaled to this canvas; centre anchors ignore it).
+    pub margin: f64,
 }
 
 fn serialize_position<S>(position: &KeystrokePosition, serializer: S) -> Result<S::Ok, S::Error>
@@ -80,10 +83,14 @@ pub fn resolve_keystroke_style(
     let position = style.map_or(KeystrokePosition::BottomLeft, |style| style.position);
     let size = style.map_or(30.0, |style| style.size);
     let opacity = style.map_or(DEFAULT_KEYSTROKE_OPACITY, |style| style.opacity);
+    let margin = style.map_or(ezdit_model::DEFAULT_KEYSTROKE_MARGIN, |style| {
+        style.margin_value()
+    });
     ResolvedKeystrokeStyle {
         position,
         size: (crate::math::clamp(size, 10.0, 120.0) * scale).max(6.0),
         opacity: crate::math::clamp(opacity, 0.0, 1.0),
+        margin: margin * scale,
     }
 }
 
@@ -329,9 +336,15 @@ pub fn layout_keystroke_chips<'a>(
     let at_top = align_y < 0.25;
     let at_middle = (align_y - 0.5).abs() < 0.01;
 
-    // Middle anchors centre the whole stack vertically.
+    // Middle anchors centre the whole stack vertically (margin is an
+    // edge-anchor concept and never un-centres the middle row).
     let stack_total = recent.len() as f64 * height + recent.len().saturating_sub(1) as f64 * gap;
-    let middle_start = ((canvas_height - stack_total) / 2.0).max(margin_y);
+    let middle_start = ((canvas_height - stack_total) / 2.0).max(0.0);
+    // Space-from-border for edge anchors, clamped inside the canvas. The
+    // proportional `margin_x`/`margin_y` options still bound dragged
+    // (placement-override) chips above.
+    let edge_x = style.margin.clamp(0.0, canvas_width);
+    let edge_y = style.margin.clamp(0.0, canvas_height);
 
     let mut chips = Vec::with_capacity(recent.len());
     for (index, block) in recent.iter().rev().enumerate() {
@@ -377,20 +390,23 @@ pub fn layout_keystroke_chips<'a>(
             measure,
         );
         let width = max_chip_width.min(measure(&text) + padding_x * 2.0);
+        let max_x = (canvas_width - width).max(0.0);
         let x = if centred {
             (canvas_width - width) / 2.0
         } else if align_right {
-            canvas_width - margin_x - width
+            canvas_width - edge_x - width
         } else {
-            margin_x
-        };
+            edge_x
+        }
+        .max(0.0)
+        .min(max_x);
         let offset = index as f64 * (height + gap);
         let y = if at_top {
-            margin_y + offset
+            edge_y + offset
         } else if at_middle {
             middle_start + offset
         } else {
-            canvas_height - margin_y - height - offset
+            (canvas_height - edge_y - height - offset).max(0.0)
         };
         chips.push(KeystrokeChipLayout {
             block,
@@ -461,6 +477,88 @@ mod tests {
         assert_eq!(
             format_keystroke_text("⌘⇧P", KeyLabelOs::Windows),
             "Win+Shift+P"
+        );
+    }
+
+    fn chip(id: &str, start: f64) -> KeystrokeChip {
+        KeystrokeChip {
+            id: ezdit_model::KeystrokeId::from(id),
+            start,
+            end: start + 0.5,
+            text: "Enter".to_owned(),
+            kind: ezdit_model::KeystrokeKind::Key,
+            keys: vec!["Enter".to_owned()],
+            modifiers: Default::default(),
+            key_count: 1,
+            extra: Default::default(),
+        }
+    }
+
+    fn layout<'a>(
+        style: &ResolvedKeystrokeStyle,
+        chips: &'a [KeystrokeChip],
+    ) -> Vec<KeystrokeChipLayout<'a>> {
+        let measure = |text: &str| text.chars().count() as f64 * style.size * 0.62;
+        let options = KeystrokeLayoutOptions::new(1920.0, 1080.0, &measure);
+        layout_keystroke_chips(chips, style, &options)
+    }
+
+    #[test]
+    fn margin_defaults_scales_and_moves_edge_anchors() {
+        // No overlay style: the 32px keystroke default at 1080p.
+        let fallback = resolve_keystroke_style(None, 1920.0);
+        assert_eq!(fallback.margin, 32.0);
+        assert_eq!(resolve_keystroke_style(None, 960.0).margin, 16.0);
+
+        let style_with = |position: KeystrokePosition, margin: Option<f64>| {
+            resolve_keystroke_style(
+                Some(&KeystrokeOverlayStyle {
+                    enabled: true,
+                    position,
+                    size: 30.0,
+                    opacity: 0.92,
+                    margin,
+                }),
+                1920.0,
+            )
+        };
+
+        // Bottom-left: both axes sit `margin` inside their edges.
+        let chips = [chip("a", 0.0)];
+        let near = layout(
+            &style_with(KeystrokePosition::BottomLeft, Some(0.0)),
+            &chips,
+        );
+        assert_eq!(near[0].x, 0.0);
+        assert!((near[0].y + near[0].height - 1080.0).abs() < 1e-9);
+        let far = layout(
+            &style_with(KeystrokePosition::BottomLeft, Some(200.0)),
+            &chips,
+        );
+        assert_eq!(far[0].x, 200.0);
+        assert!((far[0].y + far[0].height - 880.0).abs() < 1e-9);
+
+        // Top-right mirrors both axes.
+        let corner = layout(&style_with(KeystrokePosition::TopRight, Some(50.0)), &chips);
+        assert!((corner[0].x + corner[0].width - 1870.0).abs() < 1e-9);
+        assert_eq!(corner[0].y, 50.0);
+
+        // Centre never moves with the margin.
+        let centre_a = layout(
+            &style_with(KeystrokePosition::MiddleCenter, Some(0.0)),
+            &chips,
+        );
+        let centre_b = layout(
+            &style_with(KeystrokePosition::MiddleCenter, Some(200.0)),
+            &chips,
+        );
+        assert_eq!(centre_a[0].x, centre_b[0].x);
+        assert_eq!(centre_a[0].y, centre_b[0].y);
+
+        // Out-of-range authored margins clamp on resolve.
+        assert_eq!(
+            style_with(KeystrokePosition::BottomLeft, Some(999.0)).margin,
+            200.0
         );
     }
 

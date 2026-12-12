@@ -509,6 +509,7 @@ mod tests {
             cursor_enabled: true,
             camera: ezdit_scene::Camera::centered(1920.0, 1080.0),
             spotlight: ezdit_scene::SceneSpotlight::default(),
+            lens: ezdit_scene::SceneLens::default(),
         };
         let cursor = RenderCursor {
             x: 0.5,
@@ -555,6 +556,7 @@ mod tests {
             cursor_enabled: true,
             camera: ezdit_scene::Camera::centered(100.0, 100.0),
             spotlight: ezdit_scene::SceneSpotlight::default(),
+            lens: ezdit_scene::SceneLens::default(),
         };
         scene.camera.scale = 2.0;
         scene.camera.center_x = 50.0;

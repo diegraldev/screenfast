@@ -251,6 +251,7 @@ fn demo_project() -> Project {
         captions: Vec::new(),
         zooms: Some(Vec::new()),
         blurs: None,
+        camera_focus: Vec::new(),
         keystrokes: None,
         keystroke_style: None,
         assets: None,
@@ -694,6 +695,7 @@ fn keystroke_style(position: ezdit_model::KeystrokePosition) -> ezdit_model::Key
         position,
         size: 30.0,
         opacity: 0.92,
+        margin: None,
     }
 }
 

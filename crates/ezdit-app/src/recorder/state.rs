@@ -25,38 +25,12 @@ fn default_frame_rate() -> u32 {
     60
 }
 
-/// Which kind of surface the picker shows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SourceTab {
-    /// Whole monitors.
-    #[default]
-    Screen,
-    /// Individual application windows.
-    Window,
-}
+/// One screen-capture source reported by the backend.
+///
+/// The recorder UI does not offer a manual screen-vs-window choice: capture is automatic and,
+/// where the OS provides a picker (Linux portals), the system dialog decides at record time.
+/// This entry only carries the backend id/kind through to `ezdit-capture`.
 
-impl SourceTab {
-    /// Both tabs, in display order.
-    pub const ALL: [Self; 2] = [Self::Screen, Self::Window];
-
-    /// Tab label.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Screen => "Screens",
-            Self::Window => "Windows",
-        }
-    }
-
-    /// The capture surface this tab produces.
-    pub fn surface(self) -> CaptureSurface {
-        match self {
-            Self::Screen => CaptureSurface::Monitor,
-            Self::Window => CaptureSurface::Window,
-        }
-    }
-}
-
-/// One pickable screen or window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurfaceItem {
     /// Stable backend id.
@@ -69,8 +43,8 @@ pub struct SurfaceItem {
     pub width: u32,
     /// Native height in pixels.
     pub height: u32,
-    /// Whether the picker lists it under Screens or Windows.
-    pub tab: SourceTab,
+    /// Whether this entry describes a monitor or a window.
+    pub kind: CaptureSurface,
 }
 
 impl SurfaceItem {
@@ -88,7 +62,7 @@ impl SurfaceItem {
             app: String::new(),
             width,
             height,
-            tab: SourceTab::Screen,
+            kind: CaptureSurface::Monitor,
         }
     }
 
@@ -107,7 +81,7 @@ impl SurfaceItem {
             app: app.into(),
             width,
             height,
-            tab: SourceTab::Window,
+            kind: CaptureSurface::Window,
         }
     }
 
@@ -676,8 +650,6 @@ pub fn qr_modules(payload: &str) -> Vec<Vec<bool>> {
 #[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
-    /// Switch the picker tab.
-    SetTab(SourceTab),
     /// Pick a surface by id.
     SelectSurface(String),
     /// Ask the capture backend to refresh surfaces and devices.
@@ -750,8 +722,6 @@ pub enum Msg {
 
 /// The recorder setup panel, countdown and HUD state.
 pub struct Recorder {
-    /// The picker tab.
-    pub tab: SourceTab,
     /// Surfaces reported by the backend.
     pub surfaces: Vec<SurfaceItem>,
     /// Devices reported by the backend.
@@ -804,7 +774,6 @@ impl Recorder {
     pub fn new(preferences: RecorderPreferences, platform: Platform) -> Self {
         let hud_mode = hud_mode(platform, preferences.floating_hud);
         Self {
-            tab: SourceTab::Screen,
             surfaces: Vec::new(),
             devices: Devices::default(),
             phone_camera: None,
@@ -866,15 +835,6 @@ impl Recorder {
         self.phase == RecorderPhase::Paused
     }
 
-    /// Surfaces for the active tab.
-    #[must_use]
-    pub fn visible_surfaces(&self) -> Vec<&SurfaceItem> {
-        self.surfaces
-            .iter()
-            .filter(|surface| surface.tab == self.tab)
-            .collect()
-    }
-
     /// The selected surface, when it still exists.
     #[must_use]
     pub fn surface(&self) -> Option<&SurfaceItem> {
@@ -883,9 +843,13 @@ impl Recorder {
     }
 
     /// Whether the start button can begin a take.
+    ///
+    /// Screen capture is automatic — no surface needs to be picked in ezdit first — so a missing
+    /// or not-yet-loaded catalog never blocks starting. With no selected surface the backend
+    /// makes its own automatic choice (the Linux portal dialog, or the primary display).
     #[must_use]
     pub fn can_start(&self) -> bool {
-        !self.starting && !self.is_active() && self.surface().is_some()
+        !self.starting && !self.is_active()
     }
 
     /// The countdown label: the seconds remaining, or `GO` at zero.
@@ -965,7 +929,7 @@ impl Recorder {
             telemetry: self.preferences.telemetry
                 || self.preferences.keys.overlay
                 || self.preferences.keys.sfx,
-            prefer_surface: Some(self.tab.surface()),
+            prefer_surface: self.surface().map(|surface| surface.kind),
             surface_id: self.selected_surface.clone(),
             frame_rate: Some(f64::from(self.preferences.frame_rate)),
             countdown_seconds: Some(f64::from(self.preferences.countdown)),
@@ -997,18 +961,6 @@ impl Recorder {
     /// `RefreshSources` imply.
     pub fn apply(&mut self, msg: Msg) {
         match msg {
-            Msg::SetTab(tab) => {
-                self.tab = tab;
-                self.open_select = None;
-                let selection_matches = self.surface().is_some_and(|surface| surface.tab == tab);
-                if !selection_matches {
-                    self.selected_surface = self
-                        .surfaces
-                        .iter()
-                        .find(|surface| surface.tab == tab)
-                        .map(|surface| surface.id.clone());
-                }
-            }
             Msg::SelectSurface(id) => {
                 self.selected_surface = Some(id);
                 self.starting = false;
@@ -1022,10 +974,7 @@ impl Recorder {
                     .as_deref()
                     .is_some_and(|id| surfaces.iter().any(|surface| surface.id == id));
                 if !selected {
-                    self.selected_surface = surfaces
-                        .iter()
-                        .find(|surface| surface.tab == self.tab)
-                        .map(|surface| surface.id.clone());
+                    self.selected_surface = surfaces.first().map(|surface| surface.id.clone());
                 }
                 self.thumbnails
                     .retain(|id, _| surfaces.iter().any(|surface| &surface.id == id));
@@ -1163,16 +1112,17 @@ mod tests {
     }
 
     #[test]
-    fn selecting_a_tab_filters_surfaces() {
-        let mut recorder = recorder();
-        assert_eq!(recorder.visible_surfaces().len(), 1);
-        assert_eq!(recorder.selected_surface.as_deref(), Some("screen:1"));
-        recorder.apply(Msg::SetTab(SourceTab::Window));
-        assert_eq!(recorder.visible_surfaces().len(), 1);
+    fn surfaces_are_not_split_into_screen_and_window_tabs() {
+        let recorder = recorder();
         assert_eq!(
-            recorder.visible_surfaces()[0].title,
-            "Editor",
-            "window tab lists windows"
+            recorder.surfaces.len(),
+            2,
+            "all reported surfaces stay listed"
+        );
+        assert_eq!(recorder.selected_surface.as_deref(), Some("screen:1"));
+        assert_eq!(
+            recorder.recording_options().prefer_surface,
+            Some(CaptureSurface::Monitor)
         );
     }
 
@@ -1308,9 +1258,12 @@ mod tests {
     }
 
     #[test]
-    fn start_requires_a_surface() {
+    fn start_is_automatic_without_a_picked_surface() {
         let mut recorder = Recorder::new(RecorderPreferences::default(), Platform::LinuxX11);
-        assert!(!recorder.can_start());
+        // No in-app picker: starting never waits for a surface selection. The backend makes the
+        // automatic choice (Linux portal dialog / primary display) when the take begins.
+        assert!(recorder.can_start());
+        assert_eq!(recorder.recording_options().surface_id, None);
         recorder.apply(Msg::SetSurfaces(vec![SurfaceItem::screen(
             "screen:1",
             "Display 1",
@@ -1318,6 +1271,11 @@ mod tests {
             1080,
         )]));
         assert!(recorder.can_start());
+        recorder.apply(Msg::Start);
+        assert!(
+            !recorder.can_start(),
+            "a start in flight blocks a second one"
+        );
     }
 
     #[test]

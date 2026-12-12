@@ -47,7 +47,8 @@ pub use matte_cache::{
     matte_sample_index, plan_matte_samples, prepare_matte_cache,
 };
 pub use models::{
-    DownloadProgress, DownloadedModel, MODELS, ModelFileSpec, ModelKind, ModelManager, ModelSpec,
+    DownloadProgress, DownloadedModel, MATTE_MODEL_BASE, MATTE_MODEL_ID, MODELS, ModelFileSpec,
+    ModelKind, ModelManager, ModelSpec,
 };
 pub use transcript::{
     RawTranscriptChunk, estimate_word_duration, is_speech_word, merge_overlap_words,

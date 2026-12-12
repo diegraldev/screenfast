@@ -253,6 +253,18 @@ fn run_export(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
         },
     ));
     super::text::register_project_assets(&engine, &ctx);
+    // Webcam background blur: prepare offline mattes on this thread (the CLI
+    // has no UI thread to protect, but segmentation still stays off the
+    // encode path). A missing model fails the export loudly here instead of
+    // silently writing a sharp webcam.
+    let matte_source = crate::engines::export_matte_source(
+        &engine,
+        &ctx.project,
+        &ctx.app_data.join("models"),
+        &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        |_| {},
+    )
+    .map_err(|e| error(format!("Background blur: {e}")))?;
     let media = crate::engines::EngineExportMedia::new(engine);
     let callbacks = ezdit_export::ExportCallbacks {
         on_progress: None,
@@ -262,7 +274,11 @@ fn run_export(globals: &Globals, args: &Args) -> Result<Outcome, CliError> {
     let options = ezdit_export::ExportOptions {
         settings,
         media: &media,
-        matte_source: None,
+        matte_source: if matte_source.is_empty() {
+            None
+        } else {
+            Some(&matte_source)
+        },
         cursor: None,
         cancel: None,
         scratch_dir: None,

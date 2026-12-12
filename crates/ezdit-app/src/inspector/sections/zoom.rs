@@ -7,10 +7,11 @@ use super::super::{Host, Section, widgets};
 
 const EFFECTS: &[(&str, &str)] = &[
     ("classic", "Classic"),
-    ("tilt-3d", "Tilt 3D"),
-    ("dynamic-3d", "Dynamic 3D"),
+    ("tilt-3d", "3D Stage"),
+    ("dynamic-3d", "Parallax"),
     ("dolly", "Dolly"),
     ("float", "Float"),
+    ("lens", "Lens Focus"),
 ];
 
 /// Builds the general zoom defaults card.
@@ -115,7 +116,9 @@ pub fn general<S: Host>(state: &S) -> El {
             ))
             .child(widgets::note(
                 "Defaults for every new zoom segment. Select a segment on the timeline to override \
-                 its 3D effect. Tilted effects ease back to flat at 1×.",
+                 its zoom effect — 3D Stage orbits, Parallax counter-pans the background, Dolly \
+                 cranes, Float sways handheld and Lens Focus warps optically. All ease back to \
+                 flat at 1×.",
             ))
     })
 }

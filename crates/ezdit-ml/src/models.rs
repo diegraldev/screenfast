@@ -18,6 +18,16 @@ use crate::{MlError, ModelStatus};
 /// Base URL of the whisper.cpp GGML model mirror.
 pub const WHISPER_MODEL_BASE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 
+/// Registry id of the webcam matte model: the MediaPipe selfie segmenter
+/// converted to ONNX by the ONNX Community (Apache-2.0). Input is
+/// `[1, 3, 256, 256]` float RGB in `0..1`; output is a single-channel
+/// person-alpha mask `[1, 1, 256, 256]`.
+pub const MATTE_MODEL_ID: &str = "mediapipe-selfie-segmentation";
+
+/// Base URL of the matte model file (the `onnx/` folder of its Hugging Face repo).
+pub const MATTE_MODEL_BASE: &str =
+    "https://huggingface.co/onnx-community/mediapipe_selfie_segmentation/resolve/main/onnx";
+
 /// What a model is used for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +63,17 @@ pub struct ModelSpec {
 
 /// Every model ezdit can install. Individual cards may not use every entry yet.
 pub const MODELS: &[ModelSpec] = &[
+    ModelSpec {
+        id: MATTE_MODEL_ID,
+        label: "Webcam background blur",
+        kind: ModelKind::Matte,
+        base_url: MATTE_MODEL_BASE,
+        files: &[ModelFileSpec {
+            path: "model.onnx",
+            bytes: 462_352,
+            sha256: "3241ac4ad8aa35bdaf33946776db29f7c283a413aa0b0dacb9483594b4531aad",
+        }],
+    },
     ModelSpec {
         id: "whisper-tiny",
         label: "Whisper tiny",
@@ -473,6 +494,37 @@ mod tests {
 
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn matte_model_is_registered_and_resolvable() {
+        let spec = model_spec(MATTE_MODEL_ID).expect("matte spec registered");
+        assert_eq!(spec.kind, ModelKind::Matte);
+        assert_eq!(spec.files.len(), 1);
+        assert_eq!(spec.files[0].path, "model.onnx");
+        assert_eq!(spec.files[0].bytes, 462_352);
+        assert_eq!(
+            model_spec("model.onnx").map(|spec| spec.id),
+            Some(MATTE_MODEL_ID)
+        );
+
+        let dir = tempdir().expect("temp dir");
+        let manager = ModelManager::new(dir.path());
+        assert_eq!(manager.status(MATTE_MODEL_ID), ModelStatus::Missing);
+        assert!(matches!(
+            manager.model_path(MATTE_MODEL_ID),
+            Err(MlError::ModelMissing { .. })
+        ));
+
+        // A file of the exact pinned size is Ready and resolves to its path.
+        let final_path = dir.path().join("model.onnx");
+        let file = File::create(&final_path).expect("create");
+        file.set_len(462_352).expect("set len");
+        assert_eq!(manager.status(MATTE_MODEL_ID), ModelStatus::Ready);
+        assert_eq!(
+            manager.model_path(MATTE_MODEL_ID).expect("path"),
+            final_path
+        );
+    }
 
     #[test]
     fn registry_lookup_supports_ids_and_file_names() {

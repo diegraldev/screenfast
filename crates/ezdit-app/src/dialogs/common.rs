@@ -111,30 +111,40 @@ pub fn dot(tone: Color) -> El {
 }
 
 /// A progress bar with a value label. `ratio` is clamped to `0..=1`.
+///
+/// The fill rides a short spring so updates arriving at ~20 Hz (export) or on
+/// yt-dlp percentage steps read as continuous motion; the label shows tenths
+/// of a percent so the number itself does not appear to jump.
 pub fn progress_bar(id: &'static str, label: impl Into<String>, ratio: f64) -> El {
     let p = palette();
-    let ratio = ratio.clamp(0.0, 1.0) as f32;
-    let percent = (ratio * 100.0).round() as u32;
+    let ratio = ratio.clamp(0.0, 1.0);
+    let percent_text = if ratio >= 0.9995 {
+        "100%".to_owned()
+    } else {
+        format!("{:.1}%", ratio * 100.0)
+    };
     col()
         .key(id)
         .role("progressbar")
         .label(label)
-        .range_value(f64::from(percent), 0.0, 100.0)
+        .range_value(ratio * 100.0, 0.0, 100.0)
         .w_full()
         .gap(6.0)
         .child(
             row().w_full().justify_between().child(
-                text(format!("{percent}%"))
+                text(percent_text)
                     .font(TextStyle::new(12.0, 500.0).mono())
                     .color(p.ink),
             ),
         )
         .child(
-            el().w_full()
-                .h(4.0)
-                .radius(2.0)
-                .fill(p.raised)
-                .child(el().w_frac(ratio).h(4.0).radius(2.0).fill(p.steel)),
+            el().w_full().h(4.0).radius(2.0).fill(p.raised).child(
+                el().w_frac(ratio as f32)
+                    .h(4.0)
+                    .radius(2.0)
+                    .fill(p.steel)
+                    .motion(crate::theme::motion::CONTROL),
+            ),
         )
 }
 

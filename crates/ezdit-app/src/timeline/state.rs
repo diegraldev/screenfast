@@ -12,7 +12,9 @@ use ezdit_editor::{
     TimeRange, TimelineLaneVisibility, TimelineSelection, anchored_scroll_left,
     clamp_pixels_per_second, time_at_cursor, time_to_x, visible_time_range,
 };
-use ezdit_model::{BlurBlockId, CaptionId, ClipId, KeystrokeId, Project, TrackId, ZoomId};
+use ezdit_model::{
+    BlurBlockId, CameraFocusId, CaptionId, ClipId, KeystrokeId, Project, TrackId, ZoomId,
+};
 use rune::Live;
 
 use super::geometry::{
@@ -52,6 +54,8 @@ pub enum SegmentRef {
     Keystroke(KeystrokeId),
     /// A blur / redaction block.
     Blur(BlurBlockId),
+    /// A camera fullscreen / spotlight segment.
+    CameraFocus(CameraFocusId),
 }
 
 impl SegmentRef {
@@ -63,6 +67,7 @@ impl SegmentRef {
             Self::Caption(_) => "caption",
             Self::Keystroke(_) => "keystroke",
             Self::Blur(_) => "blur",
+            Self::CameraFocus(_) => "camera-focus",
         }
     }
 
@@ -74,6 +79,7 @@ impl SegmentRef {
             Self::Caption(id) => id.as_str(),
             Self::Keystroke(id) => id.as_str(),
             Self::Blur(id) => id.as_str(),
+            Self::CameraFocus(id) => id.as_str(),
         }
     }
 
@@ -85,6 +91,7 @@ impl SegmentRef {
             Self::Caption(id) => TimelineSelection::Caption(id.to_string()),
             Self::Keystroke(id) => TimelineSelection::Keystroke(id.to_string()),
             Self::Blur(id) => TimelineSelection::Caption(id.to_string()),
+            Self::CameraFocus(id) => TimelineSelection::CameraFocus(id.to_string()),
         }
     }
 }

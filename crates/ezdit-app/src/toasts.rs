@@ -128,18 +128,22 @@ impl Toasts {
         self.items.is_empty()
     }
 
-    /// Renders the stack. `None` when there is nothing to show.
+    /// Renders the stack pinned above the bottom status area. `None` when
+    /// there is nothing to show.
     pub fn view<S: 'static>(&self, on_dismiss: fn(&mut S, u64)) -> Option<El> {
+        self.stack(on_dismiss)
+            .map(|stack| stack.pin(None, None, Some(12.0), Some(metrics_bottom())))
+    }
+
+    /// Renders the unpinned stack, for stacking under other bottom-right
+    /// cards (the YouTube floating progress card) in one pinned column.
+    /// `None` when there is nothing to show.
+    pub fn stack<S: 'static>(&self, on_dismiss: fn(&mut S, u64)) -> Option<El> {
         if self.items.is_empty() {
             return None;
         }
         let p = palette();
-        let mut stack = col()
-            .key("toasts")
-            .pin(None, None, Some(12.0), Some(metrics_bottom()))
-            .w(320.0)
-            .gap(8.0)
-            .items_end();
+        let mut stack = col().key("toasts").w(320.0).gap(8.0).items_end();
         for toast in &self.items {
             let tone = toast.tone;
             let mut card = row()

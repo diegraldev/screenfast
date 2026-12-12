@@ -288,15 +288,53 @@ pub enum Phase {
     Error,
 }
 
+/// The export worker's current stage, shown as the exporting body's title.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stage {
+    /// Probing codecs and preparing.
+    #[default]
+    Preparing,
+    /// Mixing the audio track.
+    Audio,
+    /// Rendering and encoding video frames.
+    Video,
+    /// Muxing and moving the file into place.
+    Finalizing,
+    /// Finished.
+    Done,
+}
+
+impl Stage {
+    /// Human label for the progress header.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preparing => "Preparing export",
+            Self::Audio => "Mixing audio",
+            Self::Video => "Rendering video",
+            Self::Finalizing => "Finalising file",
+            Self::Done => "Export complete",
+        }
+    }
+}
+
 /// Progress reported by the export worker.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Progress {
-    /// Completed fraction, `0..=1`.
+    /// Whole-export completed fraction, `0..=1` (weighted across stages:
+    /// audio is a small early slice, video frames the bulk, finalising the
+    /// tail — see `ezdit_export`'s overall-percent mapping).
     pub ratio: f64,
     /// Estimated seconds remaining; `None` while estimating.
     pub eta: Option<f64>,
     /// Frames written so far.
     pub done_frames: u64,
+    /// Total frames in the export; `0` until the worker reports it.
+    pub total_frames: u64,
+    /// Smoothed encode rate in frames per second (video stage only).
+    pub fps: f64,
+    /// Worker stage for the current update.
+    pub stage: Stage,
 }
 
 /// A finished export.
@@ -472,11 +510,22 @@ impl ExportState {
             }
             Msg::Cancel => self.reset(),
             Msg::ExportAnother => self.reset(),
-            Msg::Tick { ratio, eta, done } => {
+            Msg::Tick {
+                ratio,
+                eta,
+                done,
+                total,
+                fps,
+                stage,
+            } => {
                 self.progress = Progress {
-                    ratio: ratio.clamp(0.0, 1.0),
+                    // Never let a retry/fallback restart move the bar back.
+                    ratio: self.progress.ratio.max(ratio.clamp(0.0, 1.0)),
                     eta,
                     done_frames: done,
+                    total_frames: total,
+                    fps,
+                    stage: stage.unwrap_or(self.progress.stage),
                 };
             }
             Msg::Complete(summary) => {
@@ -527,12 +576,18 @@ pub enum Msg {
     Retry,
     /// Worker progress.
     Tick {
-        /// Completed fraction.
+        /// Whole-export completed fraction.
         ratio: f64,
         /// Seconds remaining.
         eta: Option<f64>,
         /// Frames written.
         done: u64,
+        /// Total frames in the export.
+        total: u64,
+        /// Smoothed encode rate, frames per second.
+        fps: f64,
+        /// Worker stage.
+        stage: Option<Stage>,
     },
     /// Worker success.
     Complete(Summary),
@@ -849,8 +904,17 @@ fn setup_body<S: 'static>(
 
 fn exporting_body(state: &ExportState) -> El {
     let p = palette();
-    let frames = state.frames().max(1);
+    let frames = if state.progress.total_frames > 0 {
+        state.progress.total_frames
+    } else {
+        state.frames().max(1)
+    };
     let done = state.progress.done_frames.min(frames);
+    let fps_text = if state.progress.stage == Stage::Video && state.progress.fps > 0.0 {
+        format!("{:.0} fps", state.progress.fps)
+    } else {
+        String::new()
+    };
     col()
         .w_full()
         .gap(14.0)
@@ -863,9 +927,9 @@ fn exporting_body(state: &ExportState) -> El {
                 .child(common::dot(p.steel))
                 .child(
                     text(format!(
-                        "Encoding {} · {} fps · {}",
+                        "{} · Encoding {} · {}",
+                        state.progress.stage.label(),
                         state.preset.label(),
-                        state.preset.fps(),
                         state.codec.label()
                     ))
                     .font(TextStyle::new(11.5, 480.0))
@@ -885,6 +949,11 @@ fn exporting_body(state: &ExportState) -> El {
                 .child(
                     text(common::eta(state.progress.eta))
                         .font(TextStyle::new(10.5, 430.0))
+                        .color(p.faint),
+                )
+                .child(
+                    text(fps_text)
+                        .font(TextStyle::new(10.5, 450.0).mono())
                         .color(p.faint),
                 )
                 .child(
@@ -1293,6 +1362,9 @@ mod tests {
                 ratio: 0.4,
                 eta: Some(12.0),
                 done: 1488,
+                total: 3720,
+                fps: 124.0,
+                stage: Some(Stage::Video),
             });
         });
         rt.frame(0.3);

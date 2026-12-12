@@ -68,14 +68,24 @@ pub enum WorkerEvent {
     },
     /// Assets from an opened project were registered with the media engine.
     AssetsRegistered(usize),
-    /// Live `yt-dlp` progress for the YouTube import dialog.
+    /// Live `yt-dlp` progress for the YouTube floating card/dialog.
     YoutubeProgress {
         /// YouTube run it belongs to.
         generation: u64,
-        /// Completed fraction, when `yt-dlp` reports one.
+        /// Overall completed fraction (segment-aware, monotonic).
         ratio: Option<f64>,
         /// Current step label.
         message: String,
+        /// Current stage.
+        stage: crate::dialogs::youtube::Stage,
+        /// Download speed, bytes per second.
+        speed_bps: Option<f64>,
+        /// Estimated seconds for the whole download.
+        eta_seconds: Option<f64>,
+        /// Bytes downloaded across streams seen so far.
+        downloaded_bytes: Option<u64>,
+        /// Bytes expected across streams seen so far.
+        total_bytes: Option<u64>,
     },
     /// The YouTube download landed in the project; the dialog closes and the
     /// following [`WorkerEvent::Imported`] applies the media.
@@ -116,12 +126,18 @@ pub enum WorkerEvent {
     ExportProgress {
         /// Export run it belongs to.
         generation: u64,
-        /// Completed fraction.
+        /// Whole-export completed fraction.
         ratio: f64,
         /// Seconds remaining, when estimable.
         eta: Option<f64>,
         /// Frames encoded so far.
         done: u64,
+        /// Total frames in the export.
+        total: u64,
+        /// Smoothed encode rate, frames per second.
+        fps: f64,
+        /// Worker stage.
+        phase: Option<ezdit_export::ExportPhase>,
     },
     /// Export finished.
     ExportDone {
@@ -178,6 +194,27 @@ pub enum WorkerEvent {
         engine: Option<Box<PlaybackEngine>>,
         /// User-readable failure otherwise.
         error: Option<String>,
+    },
+    /// Live webcam matte model download progress.
+    MatteModelProgress {
+        /// Download run it belongs to.
+        generation: u64,
+        /// Completed fraction, `0..=1`.
+        ratio: f64,
+    },
+    /// The webcam matte model download finished and verified.
+    MatteModelDone {
+        /// Download run it belongs to.
+        generation: u64,
+        /// Installed bytes.
+        bytes: u64,
+    },
+    /// The webcam matte model download failed or was cancelled, user-readable.
+    MatteModelFailed {
+        /// Download run it belongs to.
+        generation: u64,
+        /// User-readable message.
+        message: String,
     },
 }
 
@@ -551,13 +588,17 @@ pub(crate) fn download_youtube(
 
     let mut tail: Vec<String> = Vec::new();
     let mut printed_path: Option<String> = None;
-    let mut last_percent: f64 = -1.0;
-    let mut last_message = String::new();
+    // Segment-aware aggregation (overall ratio, stage, speed, ETA) plus
+    // coalescing: at most ~25 Hz, immediately on a stage/step change.
+    let mut tracker = crate::dialogs::youtube::YoutubeProgressTracker::new(mode);
+    let mut last_sent: Option<crate::dialogs::youtube::ProgressUpdate> = None;
+    let mut last_sent_at = std::time::Instant::now();
     // Blocks on the pipe readers; a cancel kills the child from the watcher thread,
     // which closes the pipes and ends this loop at once.
     while let Ok(line) = line_rx.recv() {
         let trimmed = line.trim().to_owned();
-        if !trimmed.is_empty() {
+        let is_template = trimmed.starts_with("EZYT|") || trimmed.starts_with("download:EZYT|");
+        if !trimmed.is_empty() && !is_template {
             if !trimmed.starts_with('[') && trimmed.contains('/') {
                 printed_path = Some(trimmed.clone());
             }
@@ -566,22 +607,28 @@ pub(crate) fn download_youtube(
                 tail.remove(0);
             }
         }
-        let percent = crate::dialogs::youtube::parse_download_percent(&line);
-        let message = crate::dialogs::youtube::progress_message(&line);
-        let step_changed = match percent {
-            Some(value) => (value - last_percent).abs() >= 0.01 || message != last_message,
-            None => message != last_message,
+        let update = tracker.observe(&line);
+        let due = match &last_sent {
+            None => true,
+            Some(previous) => crate::dialogs::youtube::should_emit_progress(
+                previous,
+                &update,
+                last_sent_at.elapsed().as_secs_f64(),
+            ),
         };
-        if step_changed {
-            if let Some(value) = percent {
-                last_percent = value;
-            }
-            last_message.clone_from(&message);
+        if due {
+            last_sent_at = std::time::Instant::now();
+            last_sent = Some(update.clone());
             if let Some(events) = events {
                 let _ = events.send(WorkerEvent::YoutubeProgress {
                     generation,
-                    ratio: percent,
-                    message,
+                    ratio: update.ratio,
+                    message: update.message,
+                    stage: update.stage,
+                    speed_bps: update.speed_bps,
+                    eta_seconds: update.eta_seconds,
+                    downloaded_bytes: update.downloaded_bytes,
+                    total_bytes: update.total_bytes,
                 });
             }
         }
@@ -698,8 +745,15 @@ pub fn spawn_youtube_download(
                             let imported = imported_media(asset_id, &path, &metadata);
                             let _ = events.send(WorkerEvent::YoutubeProgress {
                                 generation,
-                                ratio: Some(1.0),
-                                message: "Importing…".to_owned(),
+                                ratio: Some(0.97),
+                                message: crate::dialogs::youtube::Stage::Importing
+                                    .label()
+                                    .to_owned(),
+                                stage: crate::dialogs::youtube::Stage::Importing,
+                                speed_bps: None,
+                                eta_seconds: None,
+                                downloaded_bytes: None,
+                                total_bytes: None,
                             });
                             let _ = events.send(WorkerEvent::YoutubeDone { generation });
                             let _ = events.send(WorkerEvent::Imported {
@@ -899,6 +953,50 @@ pub fn spawn_export_probe(
     })
 }
 
+/// Downloads the webcam matte model on a worker, reporting progress.
+///
+/// The download is sha256-verified by [`ezdit_ml::ModelManager`] before it is
+/// promoted; `cancel` aborts between network chunks and keeps the `.part`
+/// file for a later resume.
+pub fn spawn_matte_model_download(
+    events: Sender<WorkerEvent>,
+    generation: u64,
+    models_dir: PathBuf,
+    cancel: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    spawn_thread("ezdit-matte-download", move || {
+        let manager = ezdit_ml::ModelManager::new(models_dir);
+        let progress_events = events.clone();
+        let result = manager.download(ezdit_ml::MATTE_MODEL_ID, &cancel, |progress| {
+            let _ = progress_events.send(WorkerEvent::MatteModelProgress {
+                generation,
+                ratio: progress.progress,
+            });
+        });
+        match result {
+            Ok(done) => {
+                let _ = events.send(WorkerEvent::MatteModelDone {
+                    generation,
+                    bytes: done.bytes,
+                });
+            }
+            Err(ezdit_ml::MlError::Cancelled) => {
+                let _ = events.send(WorkerEvent::MatteModelFailed {
+                    generation,
+                    message: "Webcam model download cancelled.".to_owned(),
+                });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "webcam matte model download failed");
+                let _ = events.send(WorkerEvent::MatteModelFailed {
+                    generation,
+                    message: error.to_string(),
+                });
+            }
+        }
+    })
+}
+
 /// Runs one export on a worker, reporting live progress.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_export(
@@ -908,6 +1006,7 @@ pub fn spawn_export(
     project: Project,
     settings: ExportSettings,
     cancel: CancelToken,
+    models_dir: PathBuf,
 ) -> Option<std::thread::JoinHandle<()>> {
     spawn_thread("ezdit-export", move || {
         let mut settings = settings;
@@ -945,14 +1044,49 @@ pub fn spawn_export(
             });
             return;
         }
+        // Prepare webcam background-blur mattes on this worker (segmentation
+        // and decode must never touch the UI thread). A missing model or a
+        // decode failure aborts the export loudly instead of silently
+        // exporting a sharp webcam the user asked to blur.
+        let matte_cancel = Arc::new(AtomicBool::new(false));
+        let matte_source = {
+            let progress_cancel = Arc::clone(&matte_cancel);
+            let export_cancel = cancel.clone();
+            match crate::engines::export_matte_source(
+                &engine,
+                &project,
+                &models_dir,
+                &matte_cancel,
+                move |_progress| {
+                    if export_cancel.is_cancelled() {
+                        progress_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+            ) {
+                Ok(source) => source,
+                Err(error) => {
+                    tracing::warn!(%error, "export matte preparation failed");
+                    let _ = events.send(WorkerEvent::ExportFailed {
+                        generation,
+                        message: format!("Background blur: {error}"),
+                    });
+                    return;
+                }
+            }
+        };
         let media = EngineExportMedia::new(engine);
         let progress_events = events.clone();
+        // `ezdit_export` already throttles snapshots to ~20-30 Hz; forwarding
+        // is then a single bounded channel send per snapshot, never per frame.
         let on_progress = move |progress: &ExportProgress| {
             let _ = progress_events.send(WorkerEvent::ExportProgress {
                 generation,
                 ratio: progress.percent,
                 eta: progress.eta_seconds,
                 done: progress.frame,
+                total: progress.frames,
+                fps: progress.fps,
+                phase: progress.phase,
             });
         };
         let callbacks = ExportCallbacks {
@@ -963,7 +1097,11 @@ pub fn spawn_export(
         let options = ExportOptions {
             settings,
             media: &media,
-            matte_source: None,
+            matte_source: if matte_source.is_empty() {
+                None
+            } else {
+                Some(&matte_source)
+            },
             cursor: None,
             cancel: Some(&cancel),
             scratch_dir: None,

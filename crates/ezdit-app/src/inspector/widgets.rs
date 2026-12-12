@@ -428,6 +428,88 @@ pub fn colors<S: Host>(
         .child(row_el)
 }
 
+/// Parses a `#rrggbb` hex colour into RGB channels (black when malformed).
+fn parse_hex_rgb(hex: &str) -> [u8; 3] {
+    let hex = hex.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return [0, 0, 0];
+    }
+    let mut rgb = [0_u8; 3];
+    for (channel, pair) in rgb.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        let pair = std::str::from_utf8(pair).unwrap_or_default();
+        *channel = u8::from_str_radix(pair, 16).unwrap_or_default();
+    }
+    rgb
+}
+
+/// A colour editor: current swatch + `#rrggbb` readout, then one scrubbable
+/// `R`/`G`/`B` slider (0–255) per channel. Each channel drag is one gesture
+/// (one undo entry) via [`scrub`]; `set` receives the full RGB triple.
+pub fn rgb<S: Host>(
+    state: &S,
+    id: &'static str,
+    label: &'static str,
+    value: &str,
+    set: impl Fn(&mut S, [u8; 3]) + 'static,
+) -> El {
+    let p = palette();
+    let set = Rc::new(set);
+    let [r, g, b] = parse_hex_rgb(value);
+    let hex = format!("#{r:02x}{g:02x}{b:02x}");
+    let swatch = rune::color::hex(&hex).unwrap_or_default();
+    let mut group = col().w_full().gap(4.0).child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(
+                text(label)
+                    .font(TextStyle::new(10.5, 440.0))
+                    .color(p.faint)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                el().size(26.0, 14.0)
+                    .radius(3.0)
+                    .fill(swatch)
+                    .border(1.0, p.line_strong),
+            )
+            .child(
+                text(hex)
+                    .font(TextStyle::new(9.5, 440.0).mono())
+                    .color(p.ghost)
+                    .truncate(),
+            ),
+    );
+    for (channel, name) in [(r, "R"), (g, "G"), (b, "B")] {
+        let index = match name {
+            "R" => 0,
+            "G" => 1,
+            _ => 2,
+        };
+        let apply = Rc::clone(&set);
+        let base = [r, g, b];
+        group = group.child(scrub(
+            state,
+            format!("{id}/{}", name.to_lowercase()),
+            name,
+            f64::from(channel),
+            0.0,
+            255.0,
+            1.0,
+            "",
+            move |s: &mut S, next| {
+                let mut rgb = base;
+                rgb[index] = next.round().clamp(0.0, 255.0) as u8;
+                apply(s, rgb);
+            },
+        ));
+    }
+    group
+}
+
 /// A small informational note.
 pub fn note(message: impl Into<String>) -> El {
     let p = palette();

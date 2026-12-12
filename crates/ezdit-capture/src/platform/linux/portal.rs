@@ -43,7 +43,9 @@ pub(crate) struct PortalStream {
     pub(crate) size: (i32, i32),
     pub(crate) fd: OwnedFd,
     pub(crate) cursor_mode: CursorMetadataMode,
-    // Dropping either of these closes the remote node, so the capture thread keeps them alive.
+    // Kept alive for the whole take and explicitly closed by the capture thread afterwards:
+    // dropping them alone does not end the session server-side (ashpd caches the D-Bus
+    // connection process-wide), which would leave a live session behind for the next take.
     pub(crate) _proxy: Screencast,
     pub(crate) _session: Session<Screencast>,
 }

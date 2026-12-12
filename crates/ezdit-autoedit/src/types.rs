@@ -83,8 +83,12 @@ pub struct CameraSpotlightState {
     pub feather: f64,
 }
 
+fn default_bg_scale() -> f64 {
+    1.0
+}
+
 /// Full camera sample, including pan velocity and spotlight, for one frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CameraState {
     /// Zoom factor.
@@ -114,10 +118,83 @@ pub struct CameraState {
     /// Perspective distance as a multiple of the layer's long side; `0` = flat.
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub perspective: f64,
+    /// Z-roll in radians (applied in-plane before pitch/yaw); `0` = flat.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub tilt_z: f64,
+    /// Window shift toward the focus as a fraction of the canvas size.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub window_offset_x: f64,
+    /// Vertical window shift as a fraction of the canvas height.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub window_offset_y: f64,
+    /// Window depth lift in `0..=1`.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub window_lift: f64,
+    /// Drop-shadow shift opposite the tilt, as a fraction of the layer's short side.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub shadow_offset_x: f64,
+    /// Vertical drop-shadow shift, as a fraction of the layer's short side.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub shadow_offset_y: f64,
+    /// Shadow depth boost in `0..=1`.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub shadow_lift: f64,
+    /// Background counter-parallax offset in UV units.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub bg_offset_x: f64,
+    /// Vertical background counter-parallax offset in UV units.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub bg_offset_y: f64,
+    /// Background plane scale; `1` = identity.
+    #[serde(default = "default_bg_scale", skip_serializing_if = "is_one_f64")]
+    pub bg_scale: f64,
+    /// Depth-of-field blur boost in `0..=1` for the background plane.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub bg_blur_boost: f64,
+    /// Optical barrel distortion coefficient; `0` = straight (Lens effect only).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub lens_distortion: f64,
+    /// Soft focus vignette strength in `0..=1` (Lens effect only).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub lens_vignette: f64,
+}
+
+impl Default for CameraState {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            cx: 0.5,
+            cy: 0.5,
+            velocity: 0.0,
+            spotlight: CameraSpotlightState::default(),
+            effect: ZoomEffect::Classic,
+            weight: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            perspective: 0.0,
+            tilt_z: 0.0,
+            window_offset_x: 0.0,
+            window_offset_y: 0.0,
+            window_lift: 0.0,
+            shadow_offset_x: 0.0,
+            shadow_offset_y: 0.0,
+            shadow_lift: 0.0,
+            bg_offset_x: 0.0,
+            bg_offset_y: 0.0,
+            bg_scale: 1.0,
+            bg_blur_boost: 0.0,
+            lens_distortion: 0.0,
+            lens_vignette: 0.0,
+        }
+    }
 }
 
 fn is_zero_f64(value: &f64) -> bool {
     *value == 0.0
+}
+
+fn is_one_f64(value: &f64) -> bool {
+    *value == 1.0
 }
 
 /// The full result of auto-zoom planning.

@@ -16,7 +16,8 @@ pub mod transport;
 pub use error::{Result, UserError};
 pub use geometry::{Point, Rect, Size, Viewport};
 pub use ids::{
-    AssetId, BlurBlockId, CaptionId, ClipId, KeystrokeId, MediaAssetId, ProjectId, TrackId, ZoomId,
+    AssetId, BlurBlockId, CameraFocusId, CaptionId, ClipId, KeystrokeId, MediaAssetId, ProjectId,
+    TrackId, ZoomId,
 };
 pub use telemetry::{
     CursorShape, KeyLabelOs, KeyModifiers, MouseButton, TelemetryEvent, TelemetryRect,

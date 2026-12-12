@@ -1,20 +1,19 @@
-//! Recorder setup: the unified source picker and recording options card.
+//! Recorder setup: the automatic share-screen panel and recording options card.
 //!
-//! The picker is a two-column tile grid fed by [`crate::recorder::state::Recorder`]. Live
-//! thumbnails use Rune [`NativeSurface`](rune::NativeSurface)s the shell pushes frames into; a
-//! surface without a frame shows a labelled placeholder rather than a black hole. All capture
+//! There is no in-app screen-vs-window picker: screen capture is automatic, and where the OS
+//! offers a picker dialog (the Linux portal) it decides at record time. All capture
 //! devices, frame rate, countdown, telemetry and HUD options live directly inside the setup card.
 
 use std::rc::Rc;
 
 use rune::tok::TextStyle;
-use rune::{Align, Color, El, Side, SurfaceFit, col, el, icon, row, text};
+use rune::{Align, Color, El, Side, col, el, icon, row, text};
 
 use crate::recorder::state::PhoneCameraUi;
 
 use crate::icons;
 use crate::recorder::onboarding::{self, Onboarding, Permission};
-use crate::recorder::state::{COUNTDOWNS, FRAME_RATES, Msg, Recorder, SourceTab};
+use crate::recorder::state::{COUNTDOWNS, FRAME_RATES, Msg, Platform, Recorder};
 use crate::theme::{motion, palette};
 use crate::ui::{self, Size, Variant};
 
@@ -22,11 +21,6 @@ type Handler<S> = Rc<dyn Fn(&mut S, Msg) + 'static>;
 
 fn handler<S: 'static>(on: impl Fn(&mut S, Msg) + 'static) -> Handler<S> {
     Rc::new(on)
-}
-
-fn send<S: 'static>(handler: &Handler<S>, msg: Msg) -> impl Fn(&mut S) + 'static {
-    let handler = Rc::clone(handler);
-    move |state| handler(state, msg.clone())
 }
 
 /// A soft explanatory note.
@@ -191,173 +185,66 @@ fn apply_choice(rows: &[(String, String)], index: usize) -> crate::recorder::sta
     }
 }
 
-/// One pickable surface as a tile.
-fn tile<S: 'static>(
+/// The single automatic screen-share entry: no in-app screen-vs-window choice.
+///
+/// Capture is automatic. On Linux, starting the take opens the desktop's screen-sharing
+/// dialog, which lets the user pick a window or a whole display; on other platforms the
+/// backend captures its automatic primary display. Camera, microphone and system-audio
+/// choices stay in the setup card below.
+pub fn share_screen_panel<S: 'static>(
     recorder: &Recorder,
-    surface: &crate::recorder::state::SurfaceItem,
-    emit: &Handler<S>,
+    on: impl Fn(&mut S, Msg) + 'static,
 ) -> El {
     let p = palette();
-    let selected = recorder.selected_surface.as_deref() == Some(surface.id.as_str());
-    let preview = if let Some(thumb) = recorder.thumbnails.get(&surface.id) {
-        el().w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .radius(5.0)
-            .clip_rounded(5.0)
-            .native_surface(&thumb.surface, SurfaceFit::Fill)
-    } else {
-        el().w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .radius(5.0)
-            .items_center()
-            .justify_center()
-            .gap(4.0)
-            .fill(p.sunken)
-            .child(
-                icon(
-                    if surface.tab == SourceTab::Screen {
-                        &icons::Monitor
-                    } else {
-                        &icons::Video
-                    },
-                    18.0,
-                )
-                .color(p.ghost),
-            )
-            .child(
-                text("No preview")
-                    .font(TextStyle::new(9.5, 440.0))
-                    .color(p.ghost),
-            )
-    };
-    col()
-        .key(format!("recorder/surface/{}", surface.id))
-        .role("option")
-        .label(surface.title.clone())
-        .checked(selected)
-        .focusable(true)
-        .w(190.0)
-        .h(124.0)
-        .padding(6.0)
-        .gap(5.0)
-        .radius(8.0)
-        .fill(if selected {
-            p.steel_soft
-        } else {
-            p.panel_raised
-        })
-        .border(
-            if selected { 2.0 } else { 1.0 },
-            if selected { p.steel } else { p.line },
-        )
-        .hover_border(p.line_control)
-        .motion(motion::CONTROL)
-        .on_press(send(emit, Msg::SelectSurface(surface.id.clone())))
-        .child(preview)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(6.0)
-                .child(
-                    text(surface.title.clone())
-                        .font(TextStyle::new(10.5, 520.0))
-                        .color(if selected { p.ink } else { p.muted })
-                        .truncate(),
-                )
-                .child(if selected {
-                    icon(&icons::Check, 12.0).color(p.steel)
-                } else {
-                    el().w(12.0)
-                }),
-        )
-        .child(
-            text(if surface.app.is_empty() {
-                surface.dimensions()
-            } else {
-                format!("{} · {}", surface.app, surface.dimensions())
-            })
-            .font(TextStyle::new(9.5, 420.0))
-            .color(p.faint)
-            .truncate(),
-        )
-}
-
-/// The screens/windows grid with live thumbnails and a refresh action.
-pub fn source_grid<S: 'static>(recorder: &Recorder, on: impl Fn(&mut S, Msg) + 'static) -> El {
-    let p = palette();
     let on = handler(on);
-    let tabs = ui::segmented(
-        &["Screens", "Windows"],
-        match recorder.tab {
-            SourceTab::Screen => 0,
-            SourceTab::Window => 1,
-        },
-        {
-            let on = Rc::clone(&on);
-            move |state, index| {
-                on(
-                    state,
-                    Msg::SetTab(if index == 0 {
-                        SourceTab::Screen
-                    } else {
-                        SourceTab::Window
-                    }),
-                );
-            }
-        },
-    );
+    let detail = if matches!(
+        recorder.platform,
+        Platform::LinuxX11 | Platform::LinuxWayland
+    ) {
+        "When you start recording, your desktop's screen-sharing dialog lets you choose a window or a whole screen."
+    } else {
+        "Your primary display is captured automatically when you start recording."
+    };
     let refresh = ui::icon_button(&icons::Loader, "Refresh sources", Size::Sm, {
         let on = Rc::clone(&on);
         move |state| on(state, Msg::RefreshSources)
     });
-    let mut grid = col().w_full().gap(8.0).child(
-        row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .child(tabs)
-            .child(refresh),
-    );
-    let surfaces = recorder.visible_surfaces();
-    if surfaces.is_empty() {
-        grid = grid.child(
-            col()
-                .w_full()
-                .h(150.0)
+    row()
+        .key("recorder/share-screen")
+        .w_full()
+        .padding(10.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(p.surface)
+        .border(1.0, p.line)
+        .items_center()
+        .child(
+            el().w(36.0)
+                .h(36.0)
+                .radius(8.0)
+                .fill(p.sunken)
                 .items_center()
                 .justify_center()
-                .gap(5.0)
-                .radius(8.0)
-                .fill(p.surface)
-                .border(1.0, p.line)
+                .child(icon(&icons::Monitor, 18.0).color(p.muted)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
                 .child(
-                    text(match recorder.tab {
-                        SourceTab::Screen => "No screens found",
-                        SourceTab::Window => "No windows found",
-                    })
-                    .font(TextStyle::new(11.5, 520.0))
-                    .color(p.muted),
+                    text("Share screen")
+                        .font(TextStyle::new(11.5, 560.0))
+                        .color(p.ink),
                 )
                 .child(
-                    text("Pick a source, then start.")
+                    text(detail)
                         .font(TextStyle::new(10.0, 420.0))
-                        .color(p.faint),
+                        .color(p.faint)
+                        .wrap(),
                 ),
-        );
-    } else {
-        for pair in surfaces.chunks(2) {
-            let mut strip = row().w_full().gap(8.0);
-            for surface in pair {
-                strip = strip.child(tile(recorder, surface, &on));
-            }
-            grid = grid.child(strip);
-        }
-    }
-    grid
+        )
+        .child(refresh)
 }
 
 /// A segmented control with explicit key prefix so multiple segmented groups never collide.
@@ -519,10 +406,13 @@ pub fn setup<S: 'static>(
 ) -> El {
     let p = palette();
     let on = handler(on);
-    let mut body = col().w_full().gap(10.0).child(source_grid(recorder, {
-        let on = Rc::clone(&on);
-        move |state, msg| on(state, msg)
-    }));
+    let mut body = col()
+        .w_full()
+        .gap(10.0)
+        .child(share_screen_panel(recorder, {
+            let on = Rc::clone(&on);
+            move |state, msg| on(state, msg)
+        }));
     if let Some(cards) = onboarding::view(
         onboarding,
         recorder.platform,
@@ -861,7 +751,11 @@ mod tests {
     fn setup_lists_sources_devices_and_all_options() {
         let rt = runtime();
         assert!(rt.find("recorder/setup").is_some());
-        assert!(rt.find("recorder/surface/screen:1").is_some());
+        assert!(rt.find("recorder/share-screen").is_some());
+        assert!(
+            rt.find("segment/0").is_none() && rt.find("segment/1").is_none(),
+            "no in-app Screens/Windows picker tabs"
+        );
         assert!(rt.find("recorder/camera").is_some());
         assert!(rt.find("recorder/microphone").is_some());
         assert!(rt.find("recorder/system-audio").is_some());
@@ -980,13 +874,13 @@ mod tests {
     }
 
     #[test]
-    fn setup_card_shows_tiles_and_empty_windows_tab() {
+    fn setup_card_shows_one_automatic_share_screen_panel() {
         let mut recorder = Recorder::new(RecorderPreferences::default(), Platform::LinuxX11);
         recorder.apply(Msg::SetSurfaces(vec![SurfaceItem::screen(
-            "screen:1",
-            "Display 1",
-            1920,
-            1080,
+            "portal:any",
+            "Share a screen or window (system picker)",
+            0,
+            0,
         )]));
         let onboarding = Onboarding::for_platform(Platform::Windows);
         struct SetupHost {
@@ -1012,16 +906,21 @@ mod tests {
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        assert!(rt.find("recorder/surface/screen:1").is_some());
-        assert!(rt.find("recorder/start").is_some());
-        tap(&mut rt, "segment/1");
-        assert!(rt.find("recorder/surface/screen:1").is_none());
+        assert!(rt.find("recorder/share-screen").is_some());
+        assert!(
+            rt.find("recorder/surface/portal:any").is_none(),
+            "surfaces are not picked in-app"
+        );
+        assert!(rt.find("segment/0").is_none() && rt.find("segment/1").is_none());
         assert!(rt.find("recorder/start").is_some());
         assert!(rt.find("recorder/camera").is_some());
+        // Starting needs no surface pick: the system dialog decides when the take begins.
+        tap(&mut rt, "recorder/start");
+        assert!(rt.state.recorder.starting);
     }
 
     #[test]
-    fn setup_card_marks_the_default_surface() {
+    fn setup_card_selects_the_reported_surface_automatically() {
         let mut recorder = Recorder::new(RecorderPreferences::default(), Platform::LinuxX11);
         recorder.apply(Msg::SetSurfaces(vec![SurfaceItem::screen(
             "screen:1",

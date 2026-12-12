@@ -8,22 +8,26 @@
       "defaults": {
         "position": "bottom-left",
         "size": 30,
-        "opacity": 0.92
+        "opacity": 0.92,
+        "margin": 32
       },
       "custom": {
         "position": "top-right",
         "size": 48,
-        "opacity": 0.5
+        "opacity": 0.5,
+        "margin": 32
       },
       "clamped": {
         "position": "bottom-left",
         "size": 10,
-        "opacity": 1
+        "opacity": 1,
+        "margin": 32
       },
       "scaled": {
         "position": "bottom-left",
         "size": 60,
-        "opacity": 0.9
+        "opacity": 0.9,
+        "margin": 64
       },
       "font": "500 30px \"Geist Mono\", ui-monospace, \"SF Mono\", SFMono-Regular, Menlo, monospace",
       "fontStack": "\"Geist Mono\", ui-monospace, \"SF Mono\", SFMono-Regular, Menlo, monospace",

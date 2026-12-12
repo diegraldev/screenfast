@@ -5,8 +5,8 @@
 //! passes share the scene's y-down pixel space; the final present pass performs the single flip
 //! the compositor has always applied.
 
-use ezdit_scene::SceneSpotlight;
 use ezdit_scene::math::MotionBlurSample;
+use ezdit_scene::{SceneLens, SceneSpotlight};
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -15,6 +15,8 @@ struct PostUniform {
     velocity: [f32; 4],
     spotlight: [f32; 4],
     meta: [f32; 4],
+    /// Lens: barrel distortion, vignette strength, centre x/y in device px.
+    lens: [f32; 4],
 }
 
 impl Default for PostUniform {
@@ -23,6 +25,7 @@ impl Default for PostUniform {
             velocity: [0.0; 4],
             spotlight: [0.0; 4],
             meta: [0.0; 4],
+            lens: [0.0; 4],
         }
     }
 }
@@ -50,6 +53,14 @@ pub struct PostParams {
     pub spotlight_dim: f32,
     /// Whether the spotlight is active.
     pub spotlight_enabled: bool,
+    /// Optical barrel distortion coefficient; `0` = straight.
+    pub lens_distortion: f32,
+    /// Soft focus vignette strength in `0..=1`.
+    pub lens_vignette: f32,
+    /// Lens centre in device pixels (near the zoom focus).
+    pub lens_x: f32,
+    /// Lens centre in device pixels.
+    pub lens_y: f32,
 }
 
 impl PostParams {
@@ -80,6 +91,33 @@ impl PostParams {
         self.spotlight_enabled = spotlight.enabled && spotlight.dim > 0.001 && radius > 0.5;
     }
 
+    /// Writes the optical lens part of the frame from scene geometry and the viewport.
+    ///
+    /// Non-finite channels collapse to inactive, so a stray camera value can never
+    /// warp the frame; at zero distortion/vignette the pass is a plain copy.
+    pub fn write_lens(&mut self, lens: &SceneLens, offset_x: f64, offset_y: f64, scale: f64) {
+        let distortion = if lens.distortion.is_finite() {
+            lens.distortion.clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
+        let vignette = if lens.vignette.is_finite() {
+            lens.vignette.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.lens_distortion = distortion as f32;
+        self.lens_vignette = vignette as f32;
+        self.lens_x = (offset_x + lens.center_x * scale) as f32;
+        self.lens_y = (offset_y + lens.center_y * scale) as f32;
+    }
+
+    /// `true` when the lens warp would change any pixel.
+    #[must_use]
+    pub fn lens_active(&self) -> bool {
+        self.lens_distortion.abs() > 0.001 || self.lens_vignette > 0.001
+    }
+
     fn uniform(&self) -> PostUniform {
         PostUniform {
             velocity: [self.velocity_u, self.velocity_v, self.width, self.height],
@@ -94,6 +132,12 @@ impl PostParams {
                 if self.spotlight_enabled { 1.0 } else { 0.0 },
                 0.0,
                 0.0,
+            ],
+            lens: [
+                self.lens_distortion,
+                self.lens_vignette,
+                self.lens_x,
+                self.lens_y,
             ],
         }
     }
@@ -269,6 +313,48 @@ mod tests {
         };
         params.write_spotlight(&dim_off, 0.0, 0.0, 1.0);
         assert!(!params.spotlight_enabled);
+    }
+
+    #[test]
+    fn lens_distortion_is_distinct_and_inactive_at_zero() {
+        let mut params = PostParams::default();
+        assert!(!params.lens_active());
+        params.write_lens(
+            &SceneLens {
+                distortion: 0.22,
+                vignette: 0.55,
+                center_x: 960.0,
+                center_y: 540.0,
+            },
+            10.0,
+            20.0,
+            0.5,
+        );
+        assert!(params.lens_active());
+        assert!((params.lens_distortion - 0.22).abs() < 1e-6);
+        assert!((params.lens_vignette - 0.55).abs() < 1e-6);
+        // Centre maps through the viewport like the spotlight centre.
+        assert!((params.lens_x - 490.0).abs() < 1e-3);
+        assert!((params.lens_y - 290.0).abs() < 1e-3);
+        let uniform = params.uniform();
+        assert!((uniform.lens[0] - 0.22).abs() < 1e-6);
+        assert!((uniform.lens[1] - 0.55).abs() < 1e-6);
+
+        // Non-finite channels collapse to inactive rather than warping the frame.
+        params.write_lens(
+            &SceneLens {
+                distortion: f64::NAN,
+                vignette: f64::INFINITY,
+                center_x: 0.0,
+                center_y: 0.0,
+            },
+            0.0,
+            0.0,
+            1.0,
+        );
+        assert!(!params.lens_active());
+        assert_eq!(params.lens_distortion, 0.0);
+        assert_eq!(params.lens_vignette, 0.0);
     }
 
     #[test]
