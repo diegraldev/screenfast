@@ -26,6 +26,7 @@ pub(crate) struct KeystrokePass {
     cached_scale: f64,
     cached_size: f64,
     cached_opacity: f64,
+    cached_margin: f64,
     cached_position: String,
     cached_width: u32,
     cached_height: u32,
@@ -42,6 +43,17 @@ pub fn chip_fingerprint(chip: &KeystrokeChip) -> u64 {
     chip.text.hash(&mut hasher);
     chip.keys.hash(&mut hasher);
     std::mem::discriminant(&chip.kind).hash(&mut hasher);
+    // A preview-drag placement override moves/scales the chip without
+    // touching its identity fields.
+    match chip.placement() {
+        Some(placement) => {
+            1_u8.hash(&mut hasher);
+            placement.x.to_bits().hash(&mut hasher);
+            placement.y.to_bits().hash(&mut hasher);
+            placement.scale.to_bits().hash(&mut hasher);
+        }
+        None => 0_u8.hash(&mut hasher),
+    }
     hasher.finish()
 }
 
@@ -61,6 +73,7 @@ impl KeystrokePass {
             cached_scale: f64::NAN,
             cached_size: f64::NAN,
             cached_opacity: f64::NAN,
+            cached_margin: f64::NAN,
             cached_position: String::new(),
             cached_width: 0,
             cached_height: 0,
@@ -75,6 +88,7 @@ impl KeystrokePass {
         (width as u32, height as u32)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn changed(
         &self,
         width: u32,
@@ -82,14 +96,18 @@ impl KeystrokePass {
         scale: f64,
         size: f64,
         opacity: f64,
+        margin: f64,
         position: &str,
     ) -> bool {
         if width != self.cached_width || height != self.cached_height {
             return true;
         }
+        // `margin` (space-from-border) moves edge-anchored chips without
+        // changing size/opacity/position, so it is part of the cache key.
         if scale != self.cached_scale
             || size != self.cached_size
             || opacity != self.cached_opacity
+            || margin != self.cached_margin
             || position != self.cached_position
         {
             return true;
@@ -207,6 +225,7 @@ impl KeystrokePass {
             scale,
             style.size,
             style.opacity,
+            style.margin,
             ezdit_scene::keystrokes::keystroke_position_str(style.position),
         ) {
             self.rasterise(&style, scale, width, height, chips, time);
@@ -216,6 +235,7 @@ impl KeystrokePass {
             self.cached_scale = scale;
             self.cached_size = style.size;
             self.cached_opacity = style.opacity;
+            self.cached_margin = style.margin;
             self.cached_position =
                 ezdit_scene::keystrokes::keystroke_position_str(style.position).to_owned();
             self.cached_width = width;
@@ -263,6 +283,21 @@ mod tests {
         let second = chip("a", 0.0, 1.0, "Ctrl");
         assert_ne!(chip_fingerprint(&first), chip_fingerprint(&second));
         assert_eq!(chip_fingerprint(&first), chip_fingerprint(&first.clone()));
+    }
+
+    #[test]
+    fn chip_fingerprints_change_with_placement() {
+        // A preview-drag placement moves/scales the chip without touching its
+        // identity fields, so it must bust the chip texture cache.
+        let plain = chip("a", 0.0, 1.0, "Cmd");
+        let placed = plain
+            .clone()
+            .with_placement(Some(ezdit_model::TextPlacement {
+                x: 0.75,
+                y: 0.25,
+                scale: 1.5,
+            }));
+        assert_ne!(chip_fingerprint(&plain), chip_fingerprint(&placed));
     }
 
     #[test]

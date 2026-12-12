@@ -98,6 +98,12 @@ pub struct SfxPlanOptions {
     pub click_gain: f64,
     /// Master typing gain, `0..1`.
     pub typing_gain: f64,
+    /// Whether typing bursts are planned at all. Clicks are unaffected.
+    ///
+    /// Off by default: a typing bed under every keystroke burst is a
+    /// taste choice, not a default recording should impose. Callers that
+    /// want it (an explicit user opt-in) set this to `true`.
+    pub include_typing: bool,
 }
 
 impl Default for SfxPlanOptions {
@@ -113,6 +119,7 @@ impl Default for SfxPlanOptions {
             max_bursts: 160,
             click_gain: SFX_DEFAULT_GAIN,
             typing_gain: SFX_DEFAULT_GAIN,
+            include_typing: false,
         }
     }
 }
@@ -188,9 +195,10 @@ fn offset_hash(time: f64) -> f64 {
 /// Plans click and typing SFX from telemetry.
 ///
 /// Mouse: one hit per `down` event; a second press of the same button inside `click_min_gap` is
-/// treated as a double-fire and dropped. Keyboard: any non-modifier key-down counts as a
-/// keystroke; consecutive keys within `typing_merge_gap` and `typing_max_duration` become one
-/// burst.
+/// treated as a double-fire and dropped. Keyboard (only when
+/// [`SfxPlanOptions::include_typing`] is set; it is off by default): any non-modifier key-down
+/// counts as a keystroke; consecutive keys within `typing_merge_gap` and
+/// `typing_max_duration` become one burst.
 #[must_use]
 pub fn plan_sfx(track: &TelemetryTrack, options: &SfxPlanOptions) -> SfxPlan {
     let click_min_gap = options.click_min_gap.max(0.01);
@@ -271,6 +279,10 @@ pub fn plan_sfx(track: &TelemetryTrack, options: &SfxPlanOptions) -> SfxPlan {
         }
         // Shortcuts are navigation, not typing.
         if modifiers.ctrl || modifiers.meta || modifiers.alt {
+            continue;
+        }
+        // Typing beds are opt-in (off by default); clicks above still plan.
+        if !options.include_typing {
             continue;
         }
 
@@ -809,7 +821,14 @@ mod tests {
             &expected["clicks"],
             "clicks",
         );
-        let typed = plan_sfx(&typing, &SfxPlanOptions::default());
+        // The fixture's typed/split cases describe the typing planner itself,
+        // which is now opt-in: enable it explicitly rather than changing the
+        // golden (the default-off behaviour is asserted separately below).
+        let typing_options = SfxPlanOptions {
+            include_typing: true,
+            ..SfxPlanOptions::default()
+        };
+        let typed = plan_sfx(&typing, &typing_options);
         assert_json_close(
             &serde_json::to_value(&typed).expect("serialises"),
             &expected["typed"],
@@ -833,11 +852,38 @@ mod tests {
             },
             other => other.clone(),
         }));
-        let split = plan_sfx(&track(split_events), &SfxPlanOptions::default());
+        let split = plan_sfx(&track(split_events), &typing_options);
         assert_json_close(
             &serde_json::to_value(&split).expect("serialises"),
             &expected["split"],
             "split",
+        );
+    }
+
+    #[test]
+    fn typing_sfx_is_off_by_default_but_clicks_stay_and_typing_can_be_enabled() {
+        assert!(!SfxPlanOptions::default().include_typing);
+        let mut events = click_events();
+        events.extend(typed_events());
+        let combined = track(events);
+
+        let default_plan = plan_sfx(&combined, &SfxPlanOptions::default());
+        assert!(!default_plan.clicks.is_empty(), "click SFX stays on");
+        assert!(
+            default_plan.bursts.is_empty(),
+            "typing beds are off by default: {:?}",
+            default_plan.bursts
+        );
+
+        let enabled = SfxPlanOptions {
+            include_typing: true,
+            ..SfxPlanOptions::default()
+        };
+        let typing_plan = plan_sfx(&combined, &enabled);
+        assert_eq!(typing_plan.clicks, default_plan.clicks);
+        assert!(
+            !typing_plan.bursts.is_empty(),
+            "opt-in restores typing beds"
         );
     }
 

@@ -96,6 +96,7 @@ pub fn header(app: &App) -> El {
                 .label("Project menu")
                 .has_popup(rune::HasPopup::Menu)
                 .focusable(true)
+                .min_w(0.0)
                 .h(26.0)
                 .px(6.0)
                 .gap(5.0)
@@ -108,6 +109,7 @@ pub fn header(app: &App) -> El {
                     text(project.name.clone())
                         .font(TextStyle::new(12.5, 480.0))
                         .color(p.muted)
+                        .max_w(240.0)
                         .truncate(),
                 )
                 .child(icon(&icons::ChevronDown, 12.0).color(p.faint)),
@@ -124,7 +126,9 @@ pub fn header(app: &App) -> El {
                 .child(
                     text(app.save_label.clone())
                         .font(TextStyle::new(10.5, 460.0))
-                        .color(p.faint),
+                        .color(p.faint)
+                        .max_w(180.0)
+                        .truncate(),
                 ),
         )
         .child(divider())
@@ -299,7 +303,8 @@ fn rail_item(tab: LeftTab, active: bool) -> El {
         .child(
             text(tab.label())
                 .font(TextStyle::new(9.5, 560.0))
-                .color(if active { p.ink } else { p.faint }),
+                .color(if active { p.ink } else { p.faint })
+                .truncate(),
         )
 }
 
@@ -415,7 +420,8 @@ fn view_pill(
         .child(
             text(label)
                 .font(TextStyle::new(9.5, 520.0))
-                .color(if active { p.steel_bright } else { p.faint }),
+                .color(if active { p.steel_bright } else { p.faint })
+                .truncate(),
         )
 }
 

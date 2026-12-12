@@ -183,6 +183,7 @@ fn recorded(kind: AssetKind, id: &str) -> RecordedAsset {
         duration: 6.0,
         width: matches!(kind, AssetKind::Screen | AssetKind::Webcam).then_some(1920),
         height: matches!(kind, AssetKind::Screen | AssetKind::Webcam).then_some(1080),
+        has_audio: false,
     }
 }
 

@@ -1284,6 +1284,49 @@ mod tests {
     }
 
     #[test]
+    fn sequential_export_rate_requests_decode_forward_without_seeks() {
+        // The export pattern: exact requests at 60 fps over a 10 fps source,
+        // with a cache too small to hold the repeats. Every request must be
+        // served exactly, timestamps must never go backwards, and the shared
+        // decoder may seek only to position itself for the first frame —
+        // repeats and forward steps decode sequentially, never re-seek.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/test-media/video.mp4");
+        let engine = MediaEngine::new(MediaEngineOptions {
+            max_frame_bytes: 8 * 1024 * 1024,
+            max_frame_entries: 2,
+            look_ahead_frames: 0,
+        });
+        let (id, meta) = engine.import(&path).expect("fixture imports");
+        assert!(meta.duration > 0.9, "fixture duration {}", meta.duration);
+
+        let mut last_timestamp = 0.0_f64;
+        for index in 0..60_u64 {
+            let target = index as f64 / 60.0;
+            if target >= meta.duration {
+                break;
+            }
+            let lease = engine
+                .get_frame(&id, target)
+                .unwrap_or_else(|error| panic!("frame at {target}: {error}"));
+            assert!(lease.exact, "request at {target} must be exact");
+            assert!(
+                lease.timestamp + 1e-9 >= last_timestamp,
+                "timestamps go backwards at {target}: {} after {last_timestamp}",
+                lease.timestamp
+            );
+            last_timestamp = lease.timestamp;
+        }
+
+        let entry = engine.entry(&id).expect("entry");
+        let worker = engine.worker(&id, &entry).expect("worker");
+        assert_eq!(
+            worker.seek_count(),
+            1,
+            "sequential export requests seek only for the first frame"
+        );
+    }
+
+    #[test]
     #[ignore = "real 1080p60 benchmark against /tmp/test_1080p60.mp4"]
     fn bench_1080p60_preview_playback() {
         let path = Path::new("/tmp/test_1080p60.mp4");

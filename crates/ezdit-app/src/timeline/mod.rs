@@ -17,6 +17,7 @@ mod paint;
 mod state;
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use ezdit_editor::timeline_math::{RULER_HEIGHT, SNAP_THRESHOLD_PX, TIMELINE_TOOLBAR_HEIGHT};
 use ezdit_editor::{
@@ -173,9 +174,6 @@ fn body(app: &App) -> El {
             continue;
         }
         children.push(lanes::track_lane(app, row, scroll_top));
-    }
-    if visible(layout.divider_top, metrics.divider) {
-        children.push(lanes::divider_lane(app, &layout, scroll_top));
     }
     if visible(layout.bottom_top, metrics.bottom_strip) {
         children.push(lanes::strip_lane(
@@ -403,6 +401,7 @@ pub fn can_split(app: &App) -> bool {
 #[must_use]
 pub fn can_delete(app: &App) -> bool {
     !app.timeline.selected_clips.is_empty()
+        || !app.timeline.selected_segments.is_empty()
         || app.timeline.selected_blur.is_some()
         || app.timeline.selection.is_some()
 }
@@ -423,10 +422,13 @@ pub fn split_at_playhead(app: &mut App) {
 
 /// Deletes every selected clip and lane block, all in one undo entry.
 pub fn delete_selected(app: &mut App) {
-    if !app.timeline.selected_clips.is_empty() {
+    // A marquee multi-selection can hold clips and lane blocks (effects/text)
+    // together; they delete as one project edit, hence one undo entry.
+    if !app.timeline.selected_clips.is_empty() || !app.timeline.selected_segments.is_empty() {
         let ids: Vec<ClipId> = app.timeline.selected_clips.iter().cloned().collect();
-        let next = edit::delete_clips(app.store.project(), &ids);
-        commit(app, "Delete clips", next);
+        let segments: Vec<SegmentRef> = app.timeline.selected_segments.iter().cloned().collect();
+        let next = edit::delete_items(app.store.project(), &ids, &segments);
+        commit(app, "Delete selection", next);
         app.timeline.clear_selection(&mut app.store);
         sync_inspector_selection(app);
         return;
@@ -472,7 +474,7 @@ fn sync_inspector_selection(app: &mut App) {
             app.inspector_ui.selected_camera_focus =
                 Some(ezdit_model::CameraFocusId::from(id.as_str()));
         }
-        Some(TimelineSelection::Clip(_)) | None => {}
+        Some(TimelineSelection::Clip(_)) | Some(TimelineSelection::Blur(_)) | None => {}
     }
     app.focus_left_tab();
 }
@@ -512,15 +514,15 @@ fn lanes_drag(app: &mut App, d: &mut rune::Drag, tx: &mut rune::Tx) {
         Phase::Down => {
             let x = f64::from(d.x);
             let y = f64::from(d.y);
-            // The label column never starts a box.
+            // The label column never starts a box; every other empty space in
+            // the lanes body does — effects/TEXT/strip lanes, empty space
+            // below the tracks and timestamps past the project duration
+            // included. A press on a clip or lane block belongs to that
+            // block's own gesture instead.
             if x < state::LABEL_WIDTH {
                 return;
             }
-            if !row_at(app, y) {
-                return;
-            }
-            // A press on a clip belongs to that clip's own gesture.
-            if clip_at(app, x, y) {
+            if clip_at(app, x, y) || segment_at(app, x, y) {
                 return;
             }
             let mods = tx.mods();
@@ -580,15 +582,78 @@ fn row_for<'a>(
         })
 }
 
-/// Whether `y` (lane coordinates) falls inside a track row.
-fn row_at(app: &App, y: f64) -> bool {
+/// Whether a lane block (zoom, blur, camera focus, caption or keystroke)
+/// covers `(x, y)` in lane coordinates. Presses there belong to the block's
+/// own move/trim gesture, so they must not start a marquee.
+fn segment_at(app: &App, x: f64, y: f64) -> bool {
     let project = app.store.project();
     let layout = lane_layout(project, app.timeline.lanes, app.timeline_h);
     let scroll = lane_scroll(app, &layout);
-    layout.rows.iter().any(|row| {
-        let top = row.top - scroll;
-        y >= top && y < top + row.height
-    })
+    let block_hit = |start: f64, end: f64| {
+        let (offset, width) = block_span(app, start, end);
+        let left = state::LABEL_WIDTH + f64::from(offset);
+        x >= left && x <= left + f64::from(width)
+    };
+
+    // Effects lane blocks fill their lane (3pt inset, like clip blocks).
+    let effects_top = layout.effects_top - scroll;
+    if !layout.effects_collapsed
+        && y >= effects_top + 2.0
+        && y < effects_top + layout.effects_height - 2.0
+    {
+        let zooms = project.zooms.as_deref().unwrap_or_default();
+        if zooms.iter().any(|zoom| block_hit(zoom.start, zoom.end)) {
+            return true;
+        }
+        let blurs = project.blurs.as_deref().unwrap_or_default();
+        if blurs
+            .iter()
+            .any(|blur| block_hit(blur.start, blur.start + blur.duration))
+        {
+            return true;
+        }
+        if project
+            .camera_focus
+            .iter()
+            .any(|segment| block_hit(segment.start, segment.end))
+        {
+            return true;
+        }
+    }
+
+    // Unified TEXT lane pills sit in packed sub-rows inside the lane.
+    let text_height = text_lane_height_for(project, &layout);
+    let text_top = layout.captions_top - scroll;
+    if !layout.captions_collapsed && y >= text_top && y < text_top + text_height {
+        let (rows, row_count) = geometry::pack_text_rows(&text_spans(project));
+        for (index, caption) in project.captions.iter().enumerate() {
+            let (pill_y, pill_h) = geometry::text_pill_rect(rows[index], row_count, text_height);
+            if y >= text_top + pill_y
+                && y < text_top + pill_y + pill_h
+                && block_hit(caption.start, caption.end)
+            {
+                return true;
+            }
+        }
+        let keystroke_offset = project.captions.len();
+        for (index, chip) in project
+            .keystrokes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            let (pill_y, pill_h) =
+                geometry::text_pill_rect(rows[keystroke_offset + index], row_count, text_height);
+            if y >= text_top + pill_y
+                && y < text_top + pill_y + pill_h
+                && block_hit(chip.start, chip.end)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether a clip block covers `(x, y)` in lane coordinates.
@@ -615,7 +680,9 @@ fn clip_at(app: &App, x: f64, y: f64) -> bool {
     false
 }
 
-/// Selects every clip whose time span and track row intersect the live box.
+/// Selects every item whose time span and lane intersect the live box: clips on
+/// the video/audio tracks, effects blocks (zoom, blur, camera focus) on the
+/// effects lane, and text blocks (captions, keystrokes) on the text lane.
 fn marquee_select(app: &mut App) {
     let Some(marquee) = app.timeline.marquee.clone() else {
         return;
@@ -632,6 +699,7 @@ fn marquee_select(app: &mut App) {
         end: a.max(b),
     };
     let mut ids = Vec::new();
+    let mut segments: Vec<SegmentRef> = Vec::new();
     {
         let project = app.store.project();
         let layout = lane_layout(project, app.timeline.lanes, app.timeline_h);
@@ -650,8 +718,70 @@ fn marquee_select(app: &mut App) {
                 }
             }
         }
+        // Effects lane: zoom, blur and camera-focus blocks fill the lane, so a
+        // vertical overlap with the lane catches every block in the time range.
+        if !layout.effects_collapsed {
+            let top = layout.effects_top - scroll;
+            if !(top + layout.effects_height < y0 || top > y1) {
+                for zoom in project.zooms.as_deref().unwrap_or_default() {
+                    if clip_intersects_range(zoom.start, zoom.end - zoom.start, range) {
+                        segments.push(SegmentRef::Zoom(zoom.id.clone()));
+                    }
+                }
+                for blur in project.blurs.as_deref().unwrap_or_default() {
+                    if clip_intersects_range(blur.start, blur.duration, range) {
+                        segments.push(SegmentRef::Blur(blur.id.clone()));
+                    }
+                }
+                for segment in &project.camera_focus {
+                    if clip_intersects_range(segment.start, segment.end - segment.start, range) {
+                        segments.push(SegmentRef::CameraFocus(segment.id.clone()));
+                    }
+                }
+            }
+        }
+        // Text lane: captions and keystrokes sit in packed sub-rows, so each
+        // pill is tested against the box individually, like `segment_at`.
+        if !layout.captions_collapsed {
+            let text_height = text_lane_height_for(project, &layout);
+            let text_top = layout.captions_top - scroll;
+            if !(text_top + text_height < y0 || text_top > y1) {
+                let (rows, row_count) = geometry::pack_text_rows(&text_spans(project));
+                let pill_intersects = |pill_top: f64, pill_height: f64| {
+                    !(pill_top + pill_height < y0 || pill_top > y1)
+                };
+                for (index, caption) in project.captions.iter().enumerate() {
+                    let (pill_y, pill_h) =
+                        geometry::text_pill_rect(rows[index], row_count, text_height);
+                    if pill_intersects(text_top + pill_y, pill_h)
+                        && clip_intersects_range(caption.start, caption.end - caption.start, range)
+                    {
+                        segments.push(SegmentRef::Caption(caption.id.clone()));
+                    }
+                }
+                let keystroke_offset = project.captions.len();
+                for (index, chip) in project
+                    .keystrokes
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .enumerate()
+                {
+                    let (pill_y, pill_h) = geometry::text_pill_rect(
+                        rows[keystroke_offset + index],
+                        row_count,
+                        text_height,
+                    );
+                    if pill_intersects(text_top + pill_y, pill_h)
+                        && clip_intersects_range(chip.start, chip.end - chip.start, range)
+                    {
+                        segments.push(SegmentRef::Keystroke(chip.id.clone()));
+                    }
+                }
+            }
+        }
     }
-    app.timeline.apply_marquee(ids, &mut app.store);
+    app.timeline.apply_marquee(ids, segments, &mut app.store);
     sync_inspector_selection(app);
 }
 
@@ -1128,6 +1258,7 @@ pub fn tile_label(label: &str) -> El {
     text(label.to_owned())
         .font(TextStyle::new(9.5, 600.0).tracking(0.8))
         .color(palette().faint)
+        .truncate()
 }
 
 /// A small labelled lane action (plus, add track) used by the lane headers.
@@ -1186,6 +1317,55 @@ fn fade_pin(clip_id: &ClipId, edge: Edge, center_x: f32, accent: Color, strong: 
         )
 }
 
+/// The embedded-audio peaks for a clip tile, sliced to the clip's source
+/// window, plus the translucent tint to paint them with.
+///
+/// Only clips whose asset carries audio (`has_audio`) get a graph — screen
+/// and webcam recordings with muxed system/mic audio included — and only
+/// once the waveform worker in `App` has produced peaks. A muted clip (or a
+/// muted track) dims the graph further.
+fn embedded_waveform(app: &App, track: &Track, clip: &Clip) -> Option<(Arc<Vec<f64>>, Color)> {
+    if clip.kind == ezdit_model::ClipKind::Image {
+        return None;
+    }
+    let media_id = clip.media_id.as_ref()?;
+    let project = app.store.project();
+    let asset = project
+        .assets
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find(|asset| &asset.id == media_id)?;
+    if !asset.metadata.has_audio {
+        return None;
+    }
+    let peaks = app.waveform_peaks(media_id)?;
+    if peaks.is_empty() {
+        return None;
+    }
+    let sliced: Arc<Vec<f64>> = if asset.metadata.duration.is_finite()
+        && asset.metadata.duration > 0.0
+    {
+        let from = (clip.source_in.max(0.0) / asset.metadata.duration * peaks.len() as f64).floor()
+            as usize;
+        let to = (((clip.source_in + clip.duration).max(clip.source_in) / asset.metadata.duration)
+            * peaks.len() as f64)
+            .ceil() as usize;
+        let from = from.min(peaks.len());
+        let to = to.clamp(from + 1, peaks.len());
+        Arc::new(peaks[from..to].to_vec())
+    } else {
+        peaks
+    };
+    if sliced.is_empty() {
+        return None;
+    }
+    let (_, accent) = track_colors(project, track);
+    let muted = clip.muted || track.muted;
+    let color = accent.alpha(if muted { 0.22 } else { 0.55 });
+    Some((sliced, color))
+}
+
 /// A clip on a track: a clean solid block with a subtle border, name and duration.
 pub(crate) fn clip_view(app: &App, track: &Track, clip: &Clip, height: f64) -> El {
     let p = palette();
@@ -1220,6 +1400,7 @@ pub(crate) fn clip_view(app: &App, track: &Track, clip: &Clip, height: f64) -> E
         .child(
             row()
                 .absolute(8.0, 0.0)
+                .w((width - 12.0).max(0.0))
                 .h_full()
                 .gap(4.0)
                 .items_center()
@@ -1235,14 +1416,34 @@ pub(crate) fn clip_view(app: &App, track: &Track, clip: &Clip, height: f64) -> E
                     text(clip.name.clone())
                         .font(TextStyle::new(9.5, 520.0))
                         .color(p.ink)
+                        .grow(1.0)
+                        .min_w(0.0)
                         .truncate(),
                 )
                 .child(
                     text(duration_label)
                         .font(TextStyle::new(8.5, 460.0).mono())
-                        .color(p.muted),
+                        .color(p.muted)
+                        .truncate(),
                 ),
         );
+    // Embedded-audio waveform along the bottom ~42% of the tile, so speech
+    // and sound inside a screen/webcam recording stay visible without a
+    // separate audio lane. It paints under the name row and the pins.
+    if let Some((peaks, waveform_color)) = embedded_waveform(app, track, clip) {
+        let strip_height = (body_height as f32 * 0.42).max(4.0);
+        let strip_top = (body_height as f32 - strip_height).max(0.0);
+        let waveform_key = format!("timeline/clip/{}/waveform", clip.id);
+        block = block.child(
+            rune::canvas_with(move |size, _| {
+                paint::waveform_shape(size[0], size[1], &peaks, waveform_color)
+            })
+            .key(waveform_key)
+            .absolute(0.0, strip_top)
+            .w_full()
+            .h(strip_height),
+        );
+    }
     // Fade envelope + draggable pins (video and audio clips). The pin hitbox is only the
     // pin circle at the top corners, so trimming and moving the clip stay effortless.
     let (fade_in_s, fade_out_s) = edit::clip_fades(clip);
@@ -1602,6 +1803,153 @@ mod tests {
         assert_eq!(rt.state.store.history_len(), 0, "selection is not an edit");
     }
 
+    /// Starts a rubber-band drag at absolute `(x, y)`, moves it over the screen
+    /// track's clips and releases, returning whether the box painted mid-drag.
+    fn marquee_drag_from(rt: &mut Runtime<App>, start_x: f32, start_y: f32) {
+        let screen = rt
+            .presented("timeline/track/track-screen")
+            .expect("screen row")
+            .0;
+        let webcam = rt
+            .presented("timeline/track/track-webcam")
+            .expect("webcam row")
+            .0;
+        let narration = rt
+            .presented("timeline/track/track-narration")
+            .expect("narration row")
+            .0;
+        let lanes = rt.presented("timeline/lanes").expect("lanes").0;
+        let end_x = lanes[0] + 320.0;
+        // End on the far side of the track stack so the box always spans
+        // every clip row, wherever it started.
+        let screen_center = screen[1] + screen[3] * 0.5;
+        let far = if start_y <= screen_center {
+            narration
+        } else {
+            webcam
+        };
+        let end_y = far[1] + far[3] * 0.5;
+        rt.pointer_down(start_x, start_y);
+        rt.frame(0.02);
+        assert!(
+            rt.find("timeline/marquee").is_some(),
+            "marquee starts at ({start_x}, {start_y})"
+        );
+        rt.pointer_move(end_x, end_y);
+        rt.frame(0.05);
+        assert!(
+            rt.find("timeline/marquee").is_some(),
+            "marquee keeps painting while dragging from ({start_x}, {start_y})"
+        );
+        rt.pointer_up(end_x, end_y);
+        rt.frame(0.1);
+    }
+
+    #[test]
+    fn marquee_starts_on_empty_space_in_every_lane() {
+        let mut rt = runtime(1440.0, 900.0);
+        zoom_out_for_marquee(&mut rt);
+        rt.update(|s, _| {
+            let mut project = edit::add_zoom_at(s.store.project(), 1.0);
+            project = edit::add_blur_at(&project, 4.0);
+            project = edit::add_caption_at(&project, 1.0);
+            project = edit::add_keystroke_at(&project, 3.0);
+            s.store = ezdit_model::Store::new(project);
+        });
+        rt.frame(0.05);
+
+        let lanes = rt.presented("timeline/lanes").expect("lanes").0;
+        // Empty lane space far right of every clip: past the project duration
+        // at this zoom, so the press also proves the box activates there.
+        let start_x = lanes[0] + lanes[2] - 30.0;
+        let start_time = rt.state.timeline.time_at(f64::from(start_x - lanes[0]));
+        assert!(
+            start_time > rt.state.store.project().duration(),
+            "press starts past the project duration: t={start_time}"
+        );
+
+        for lane_key in [
+            "timeline/lane/effects",
+            "timeline/strip/video",
+            "timeline/track/track-webcam",
+            "timeline/track/track-screen",
+            "timeline/strip/audio",
+            "timeline/track/track-narration",
+            "timeline/lane/text",
+        ] {
+            let lane = rt.presented(lane_key).expect("lane is laid out").0;
+            marquee_drag_from(&mut rt, start_x, lane[1] + lane[3] * 0.5);
+            assert!(
+                rt.state
+                    .timeline
+                    .selected_clips
+                    .contains(&ClipId::from("clip-screen")),
+                "drag from {lane_key} selects the clips it covers"
+            );
+            // A box starting on the screen row itself and sweeping down
+            // cannot also reach the webcam row above it; every other start
+            // lane sweeps across both.
+            if lane_key != "timeline/track/track-screen" {
+                assert!(
+                    rt.state
+                        .timeline
+                        .selected_clips
+                        .contains(&ClipId::from("clip-webcam")),
+                    "drag from {lane_key} selects every covered row"
+                );
+            }
+        }
+
+        // Empty space below the last lane (inside the lanes body) also starts
+        // the box and still catches the clips it sweeps over.
+        let text = rt.presented("timeline/lane/text").expect("TEXT lane").0;
+        let below_y = text[1] + text[3] + 8.0;
+        assert!(
+            below_y < lanes[1] + lanes[3] - 2.0,
+            "test viewport leaves empty space below the TEXT lane"
+        );
+        marquee_drag_from(&mut rt, start_x, below_y);
+        assert!(
+            rt.state
+                .timeline
+                .selected_clips
+                .contains(&ClipId::from("clip-screen")),
+            "drag from below the tracks selects the clips it covers"
+        );
+    }
+
+    #[test]
+    fn marquee_does_not_start_on_segment_blocks() {
+        let mut rt = runtime(1440.0, 900.0);
+        tall_timeline(&mut rt);
+        rt.update(|s, _| {
+            let mut project = edit::add_zoom_at(s.store.project(), 1.0);
+            project = edit::add_caption_at(&project, 1.0);
+            s.store = ezdit_model::Store::new(project);
+        });
+        rt.frame(0.05);
+
+        let zoom_id = rt.state.store.project().zooms.as_deref().expect("zooms")[0]
+            .id
+            .clone();
+        let caption_id = rt.state.store.project().captions[0].id.clone();
+        for element in [
+            format!("timeline/segment/zoom/{zoom_id}"),
+            format!("timeline/segment/caption/{caption_id}"),
+        ] {
+            let (rect, _) = rt.presented(&element).expect("segment is laid out");
+            let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+            rt.pointer_down(x, y);
+            rt.frame(0.02);
+            assert!(
+                rt.find("timeline/marquee").is_none(),
+                "pressing {element} starts its own drag, not a marquee"
+            );
+            rt.pointer_up(x, y);
+            rt.frame(0.05);
+        }
+    }
+
     #[test]
     fn dragging_a_multi_selection_moves_every_clip_in_one_entry() {
         let mut rt = runtime(1440.0, 900.0);
@@ -1712,6 +2060,160 @@ mod tests {
                 "{id} comes back on undo"
             );
         }
+    }
+
+    #[test]
+    fn marquee_spanning_every_lane_selects_all_items_and_delete_removes_them_in_one_undo_step() {
+        let mut rt = runtime(1440.0, 900.0);
+        zoom_out_for_marquee(&mut rt);
+        rt.update(|s, _| {
+            let mut project = edit::add_zoom_at(s.store.project(), 1.0);
+            project = edit::add_blur_at(&project, 4.0);
+            project = edit::add_camera_focus_at(&project, 2.0);
+            project = edit::add_caption_at(&project, 1.0);
+            project = edit::add_keystroke_at(&project, 3.0);
+            s.store = ezdit_model::Store::new(project);
+        });
+        rt.frame(0.05);
+
+        let zoom_id = rt.state.store.project().zooms.as_deref().expect("zooms")[0]
+            .id
+            .clone();
+        let blur_id = rt.state.store.project().blurs.as_deref().expect("blurs")[0]
+            .id
+            .clone();
+        let focus_id = rt.state.store.project().camera_focus[0].id.clone();
+        let caption_id = rt.state.store.project().captions[0].id.clone();
+        let keystroke_id = rt
+            .state
+            .store
+            .project()
+            .keystrokes
+            .as_deref()
+            .expect("keystrokes")[0]
+            .id
+            .clone();
+        let segments = [
+            SegmentRef::Zoom(zoom_id),
+            SegmentRef::Blur(blur_id),
+            SegmentRef::CameraFocus(focus_id),
+            SegmentRef::Caption(caption_id),
+            SegmentRef::Keystroke(keystroke_id),
+        ];
+
+        // Start on empty effects-lane space far right of every block and sweep
+        // down to the text lane, so the box spans Effects, Video, Audio and Text.
+        let effects = rt
+            .presented("timeline/lane/effects")
+            .expect("effects lane")
+            .0;
+        let text = rt.presented("timeline/lane/text").expect("text lane").0;
+        let lanes = rt.presented("timeline/lanes").expect("lanes").0;
+        let start_x = lanes[0] + lanes[2] - 30.0;
+        let start_y = effects[1] + effects[3] * 0.5;
+        let end_x = lanes[0] + (state::LABEL_WIDTH + 14.0) as f32;
+        let end_y = text[1] + text[3] * 0.5;
+        rt.pointer_down(start_x, start_y);
+        rt.frame(0.02);
+        assert!(
+            rt.find("timeline/marquee").is_some(),
+            "marquee starts on empty effects-lane space"
+        );
+        rt.pointer_move(end_x, end_y);
+        rt.frame(0.05);
+
+        // Mid-drag, every intersecting item already highlights as selected.
+        for id in ["clip-webcam", "clip-screen", "clip-narration"] {
+            assert!(
+                rt.state.timeline.clip_is_selected(&ClipId::from(id)),
+                "{id} is selected mid-drag"
+            );
+        }
+        for segment in &segments {
+            assert!(
+                rt.state.timeline.segment_is_selected(segment),
+                "{segment:?} is selected mid-drag"
+            );
+            assert!(
+                rt.state.timeline.selected_segments.contains(segment),
+                "{segment:?} is in the marquee segment selection"
+            );
+        }
+        assert!(can_delete(&rt.state), "Delete is enabled for the selection");
+
+        rt.pointer_up(end_x, end_y);
+        rt.frame(0.1);
+        assert!(rt.find("timeline/marquee").is_none(), "box gone on release");
+        assert_eq!(
+            rt.state.timeline.selected_clips.len(),
+            3,
+            "all clips stay selected"
+        );
+        assert_eq!(
+            rt.state.timeline.selected_segments.len(),
+            5,
+            "zoom, blur, camera focus, caption and keystroke stay selected"
+        );
+        let history = rt.state.store.history_len();
+        assert_eq!(history, 0, "selection alone is not an edit");
+
+        // One Delete removes clips and blocks of every lane in a single undo step.
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Delete,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.1);
+        for id in ["clip-webcam", "clip-screen", "clip-narration"] {
+            assert!(
+                rt.state
+                    .store
+                    .project()
+                    .find_clip(&ClipId::from(id))
+                    .is_none(),
+                "{id} was deleted"
+            );
+        }
+        let project = rt.state.store.project();
+        assert!(
+            project.zooms.as_deref().unwrap_or_default().is_empty(),
+            "zoom deleted"
+        );
+        assert!(
+            project.blurs.as_deref().unwrap_or_default().is_empty(),
+            "blur deleted"
+        );
+        assert!(project.camera_focus.is_empty(), "camera focus deleted");
+        assert!(project.captions.is_empty(), "caption deleted");
+        assert!(
+            project.keystrokes.as_deref().unwrap_or_default().is_empty(),
+            "keystroke deleted"
+        );
+        assert_eq!(
+            rt.state.store.history_len(),
+            history + 1,
+            "one undo entry for the whole marquee delete"
+        );
+        assert!(rt.state.timeline.selected_clips.is_empty());
+        assert!(rt.state.timeline.selected_segments.is_empty());
+
+        rt.state.undo();
+        rt.frame(0.15);
+        for id in ["clip-webcam", "clip-screen", "clip-narration"] {
+            assert!(
+                rt.state
+                    .store
+                    .project()
+                    .find_clip(&ClipId::from(id))
+                    .is_some(),
+                "{id} comes back on undo"
+            );
+        }
+        let project = rt.state.store.project();
+        assert_eq!(project.zooms.as_deref().unwrap_or_default().len(), 1);
+        assert_eq!(project.blurs.as_deref().unwrap_or_default().len(), 1);
+        assert_eq!(project.camera_focus.len(), 1);
+        assert_eq!(project.captions.len(), 1);
+        assert_eq!(project.keystrokes.as_deref().unwrap_or_default().len(), 1);
     }
 
     #[test]
@@ -2259,7 +2761,7 @@ mod tests {
         assert!(after > before + 0.1, "segment moved: {before} -> {after}");
         assert_eq!(
             rt.state.store.project().camera_focus[0].end - after,
-            3.0,
+            4.0,
             "moving keeps the segment length"
         );
         assert_eq!(rt.state.store.history_len(), 1);
@@ -2672,6 +3174,64 @@ mod tests {
         assert!(
             rt.presented("timeline/clip/clip-screen/fade-out").is_some(),
             "fade-out pin renders too"
+        );
+    }
+
+    #[test]
+    fn video_clip_with_embedded_audio_paints_waveform_in_bottom_strip() {
+        use ezdit_model::{AssetId, AssetMetadata, MediaKind, ProjectAsset};
+
+        let mut rt = runtime(1440.0, 900.0);
+        tall_timeline(&mut rt);
+        rt.update(|s, _| {
+            let mut project = s.store.project().clone();
+            for track in &mut project.tracks {
+                for clip in &mut track.clips {
+                    if clip.id == ClipId::from("clip-screen") {
+                        clip.media_id = Some(AssetId::from("rec-screen"));
+                    }
+                }
+            }
+            let mut metadata = AssetMetadata::image(1920, 1080, "video/mp4");
+            metadata.kind = MediaKind::Video;
+            metadata.has_audio = true;
+            metadata.duration = 27.0;
+            metadata.audio_codec = Some("aac".to_owned());
+            project.assets = Some(vec![ProjectAsset {
+                id: AssetId::from("rec-screen"),
+                name: "rec-screen.mp4".to_owned(),
+                rel_path: None,
+                abs_path: None,
+                fingerprint: String::new(),
+                metadata,
+                extra: Default::default(),
+            }]);
+            s.store = ezdit_model::Store::new(project);
+            s.insert_waveform_peaks_for_test(
+                AssetId::from("rec-screen"),
+                (0..270).map(|i| ((i % 27) as f64) / 27.0).collect(),
+            );
+        });
+        rt.frame(0.05);
+
+        let key = "timeline/clip/clip-screen/waveform";
+        assert!(
+            rt.find(key).is_some(),
+            "embedded waveform paints on the screen clip"
+        );
+        let (clip_rect, _) = rt.presented("timeline/clip/clip-screen").expect("clip");
+        let (wave_rect, _) = rt.presented(key).expect("waveform strip");
+        assert!(
+            wave_rect[1] >= clip_rect[1] + clip_rect[3] * 0.5,
+            "waveform sits in the bottom band: {wave_rect:?} in {clip_rect:?}"
+        );
+        assert!(
+            (wave_rect[1] + wave_rect[3] - (clip_rect[1] + clip_rect[3])).abs() < 2.0,
+            "waveform strip ends at the clip's bottom edge: {wave_rect:?} vs {clip_rect:?}"
+        );
+        assert!(
+            rt.find("timeline/clip/clip-webcam/waveform").is_none(),
+            "a clip without an audio-carrying asset gets no waveform"
         );
     }
 

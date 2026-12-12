@@ -385,6 +385,8 @@ pub struct ExportState {
     pub has_captions: bool,
     /// Whether to also write a `<stem>.srt` sidecar next to the video.
     pub export_captions: bool,
+    /// Whether the Advanced disclosure (codec, quality, folder) is expanded.
+    pub advanced_open: bool,
 }
 
 impl ExportState {
@@ -405,6 +407,7 @@ impl ExportState {
             error: None,
             has_captions: false,
             export_captions: true,
+            advanced_open: false,
         }
     }
 
@@ -448,6 +451,7 @@ impl ExportState {
         self.progress = Progress::default();
         self.result = None;
         self.error = None;
+        self.advanced_open = false;
     }
 
     /// Output dimensions for the current preset.
@@ -496,6 +500,7 @@ impl ExportState {
                     self.export_captions = on;
                 }
             }
+            Msg::ToggleAdvanced => self.advanced_open = !self.advanced_open,
             Msg::SelectQuality(quality) => self.quality = quality,
             Msg::SelectCodec(codec) => {
                 if self.capabilities.supports(codec) {
@@ -558,6 +563,8 @@ pub enum Msg {
     SelectPreset(Preset),
     /// Pick a quality.
     SelectQuality(Quality),
+    /// Expand or collapse the Advanced disclosure.
+    ToggleAdvanced,
     /// Toggle the `.srt` captions sidecar (ignored when the project has no captions).
     ToggleCaptions(bool),
     /// Pick an encoder; ignored when the probe did not find it.
@@ -676,20 +683,22 @@ fn setup_body<S: 'static>(
         presets = presets.child(preset_row);
     }
 
+    // Permanently-disabled codec tiles are hidden entirely: one-click export
+    // only ever offers codecs this device can actually encode.
     let mut codecs = row().w_full().gap(6.0);
+    let mut supported_codecs = 0usize;
     for codec in Codec::ALL {
-        let supported = state.capabilities.supports(codec);
+        if !state.capabilities.supports(codec) {
+            continue;
+        }
+        supported_codecs += 1;
         let handler = on.clone();
         codecs = codecs.child(common::option_tile(
             format!("export/codec/{}", codec.id()),
             codec.label(),
-            if supported {
-                "Available"
-            } else {
-                "Unavailable on this device"
-            },
+            "Available",
             codec == state.codec,
-            supported,
+            true,
             move |s| handler(s, Msg::SelectCodec(codec)),
         ));
     }
@@ -766,29 +775,9 @@ fn setup_body<S: 'static>(
                 .on_edit(edit),
         );
 
-    let captions_toggle = on.clone();
-    let captions_row = if state.is_gif() {
-        text("GIF exports have no caption track — export MP4 for an .srt sidecar.")
-            .font(TextStyle::new(10.0, 430.0))
-            .color(p.faint)
-            .wrap()
-    } else if state.has_captions {
-        keyed(
-            "export/captions",
-            ui::toggle(
-                "Export captions (.srt)",
-                state.export_captions,
-                move |s, on| captions_toggle(s, Msg::ToggleCaptions(on)),
-            ),
-        )
-    } else {
-        text("No captions yet — add captions to export an .srt sidecar.")
-            .font(TextStyle::new(10.0, 430.0))
-            .color(p.faint)
-            .wrap()
-    };
-
-    col()
+    // One-click by default: preset chips and the big Export button. Codec,
+    // quality and folder live under Advanced.
+    let mut body = col()
         .w_full()
         .gap(12.0)
         .child(
@@ -832,74 +821,94 @@ fn setup_body<S: 'static>(
                 ),
         )
         .child(common::section("Preset"))
-        .child(presets)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(common::section("Encoder"))
-                .child(
-                    text(if state.is_gif() {
-                        "Software · palette GIF".to_owned()
-                    } else {
-                        state.capabilities.badge().to_owned()
-                    })
-                    .font(TextStyle::new(9.5, 430.0))
-                    .color(p.faint),
-                ),
-        )
-        .child(if state.is_gif() {
-            common::note(
-                "Animated GIF: adaptive palette, Bayer dithering and an infinite loop. \
-                 Capped at 720p and 15 fps, with no audio track.",
-            )
-        } else {
-            codecs
-        })
-        .child(
-            row()
+        .child(presets);
+
+    let advanced_toggle = on.clone();
+    body = body.child(ui::section_header(
+        "export/advanced",
+        "Advanced",
+        state.advanced_open,
+        move |s| advanced_toggle(s, Msg::ToggleAdvanced),
+    ));
+    if state.advanced_open {
+        body = body.child(
+            col()
                 .w_full()
                 .gap(12.0)
-                .items_end()
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(6.0)
-                        .child(common::section("Quality"))
-                        .child(quality)
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(common::section("Encoder"))
                         .child(
-                            text(state.quality.hint())
-                                .font(TextStyle::new(10.0, 430.0))
-                                .color(p.faint),
+                            text(if state.is_gif() {
+                                "Software · palette GIF".to_owned()
+                            } else {
+                                state.capabilities.badge().to_owned()
+                            })
+                            .font(TextStyle::new(9.5, 430.0))
+                            .color(p.faint)
+                            .truncate(),
                         ),
                 )
+                .child(if state.is_gif() {
+                    common::note(
+                        "Animated GIF: adaptive palette, Bayer dithering and an infinite loop. \
+                         Capped at 720p and 15 fps, with no audio track.",
+                    )
+                } else if supported_codecs == 0 {
+                    common::note("No video encoder available on this device.")
+                } else {
+                    codecs
+                })
                 .child(
-                    col()
-                        .w(120.0)
-                        .gap(4.0)
-                        .child(common::section("Estimated size"))
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .items_end()
                         .child(
-                            text(format!("~{}", common::bytes(state.estimate_bytes())))
-                                .font(TextStyle::new(13.0, 500.0).mono())
-                                .color(p.ink),
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .child(common::section("Quality"))
+                                .child(quality)
+                                .child(
+                                    text(state.quality.hint())
+                                        .font(TextStyle::new(10.0, 430.0))
+                                        .color(p.faint)
+                                        .wrap(),
+                                ),
+                        )
+                        .child(
+                            col()
+                                .w(120.0)
+                                .gap(4.0)
+                                .child(common::section("Estimated size"))
+                                .child(
+                                    text(format!("~{}", common::bytes(state.estimate_bytes())))
+                                        .font(TextStyle::new(13.0, 500.0).mono())
+                                        .color(p.ink)
+                                        .truncate(),
+                                ),
                         ),
-                ),
-        )
-        .child(captions_row)
-        .child(common::field("File name", filename))
-        .child(common::field("Output folder", path_row))
-        .child(common::stat_row(vec![
-            common::stat("Duration", common::clock(state.duration)),
-            common::stat("Frames", state.frames().to_string()),
-            common::stat("Resolution", format!("{width}×{height}")),
-            common::stat("Range", "SDR · Rec.709"),
-        ]))
-        .child(common::note(
-            "A deterministic offline render: every frame is composited at its exact timestamp. \
-             Cancelling leaves the project untouched.",
-        ))
+                )
+                .child(common::field("File name", filename))
+                .child(common::field("Output folder", path_row))
+                .child(common::stat_row(vec![
+                    common::stat("Duration", common::clock(state.duration)),
+                    common::stat("Frames", state.frames().to_string()),
+                    common::stat("Resolution", format!("{width}×{height}")),
+                    common::stat("Range", "SDR · Rec.709"),
+                ]))
+                .child(common::note(
+                    "A deterministic offline render: every frame is composited at its exact \
+                     timestamp. Cancelling leaves the project untouched.",
+                )),
+        );
+    }
+    body
 }
 
 fn exporting_body(state: &ExportState) -> El {
@@ -1081,7 +1090,7 @@ fn footer<S: 'static>(
                     &crate::icons::Download,
                     start_label,
                     Variant::Primary,
-                    Size::Sm,
+                    Size::Lg,
                     move |s| start(s, Msg::Start),
                 ),
             )),
@@ -1277,15 +1286,29 @@ mod tests {
             "export/preset/720p",
             "export/preset/archive",
             "export/preset/gif",
+            "export/start",
+            "export/advanced",
+        ] {
+            assert!(rt.find(key).is_some(), "{key} is laid out");
+        }
+        // One-click by default: codec, quality and folder sit under Advanced,
+        // and codecs this device cannot encode are not rendered at all.
+        assert!(rt.find("export/codec/h264").is_none());
+        assert!(rt.find("export/filename").is_none());
+        tap(&mut rt, "export/advanced");
+        assert!(rt.state.export.advanced_open);
+        for key in [
             "export/codec/h264",
             "export/codec/hevc",
-            "export/codec/av1",
-            "export/start",
             "export/filename",
             "export/choose",
         ] {
             assert!(rt.find(key).is_some(), "{key} is laid out");
         }
+        assert!(
+            rt.find("export/codec/av1").is_none(),
+            "unsupported codecs are hidden, not rendered disabled"
+        );
 
         tap(&mut rt, "export/preset/vertical");
         assert_eq!(rt.state.export.preset, Preset::Vertical);
@@ -1296,8 +1319,6 @@ mod tests {
         tap(&mut rt, "export/preset/720p");
         assert_eq!(rt.state.export.size(), (1280, 720));
 
-        tap(&mut rt, "export/codec/av1");
-        assert_eq!(rt.state.export.codec, Codec::H264, "the probe rejected AV1");
         tap(&mut rt, "export/codec/hevc");
         assert_eq!(rt.state.export.codec, Codec::Hevc);
 
@@ -1324,29 +1345,18 @@ mod tests {
     }
 
     #[test]
-    fn captions_toggle_only_when_the_project_has_captions() {
+    fn export_dialog_has_no_srt_sidecar_toggle() {
         let mut rt = runtime();
-        // No captions: no toggle, and the message cannot switch it on.
         assert!(rt.find("export/captions").is_none());
-        rt.state.export.apply(Msg::ToggleCaptions(true));
-        assert!(!rt.state.export.wants_subtitles());
 
         rt.update(|s, _| s.export.set_has_captions(true));
         rt.frame(0.2);
-        assert!(rt.find("export/captions").is_some(), "toggle is laid out");
-        assert!(rt.find("toggle/Export captions (.srt)").is_some());
-        // Default is on once captions exist.
-        assert!(rt.state.export.export_captions);
-        assert!(rt.state.export.wants_subtitles());
-
-        tap(&mut rt, "toggle/Export captions (.srt)");
-        assert!(!rt.state.export.export_captions);
-        assert!(!rt.state.export.wants_subtitles());
-
-        // GIF exports never want a sidecar.
-        rt.state.export.apply(Msg::ToggleCaptions(true));
-        rt.state.export.apply(Msg::SelectPreset(Preset::Gif));
-        assert!(!rt.state.export.wants_subtitles());
+        tap(&mut rt, "export/advanced");
+        assert!(
+            rt.find("export/captions").is_none(),
+            "captions are burned into video; no .srt sidecar toggle is offered"
+        );
+        assert!(rt.find("toggle/Export captions (.srt)").is_none());
     }
 
     #[test]

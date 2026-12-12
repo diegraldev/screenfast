@@ -1,10 +1,12 @@
-//! Camera fullscreen segment card: timing and transition length for the
-//! selected Effects-lane camera focus block.
+//! Camera fullscreen cards: adding a segment at the playhead from the
+//! general Effects tab, and the transition length for the selected
+//! Effects-lane camera focus block. Timing belongs to the timeline block:
+//! drag it or its edges there.
 
 use ezdit_model::{CameraFocusId, CameraFocusPatch, CameraFocusSegment};
-use rune::{El, col, row};
+use rune::{El, col};
 
-use super::super::{Host, Section, widgets};
+use super::super::{ContextPanel, Host, Section, widgets};
 
 fn update<S: Host>(
     state: &mut S,
@@ -15,57 +17,40 @@ fn update<S: Host>(
     state.edit_camera_focus(label, id, patch);
 }
 
+/// Builds the general card on the Effects tab: adds a 4.0s camera
+/// fullscreen segment at the playhead and opens its contextual card.
+pub fn general<S: Host>(state: &S) -> El {
+    let playhead = state.playhead();
+
+    let add = move |s: &mut S| {
+        let segment = super::super::pure::create_camera_focus_segment(playhead);
+        let id = segment.id.clone();
+        s.add_camera_focus("Add camera fullscreen", segment);
+        s.ui_mut().selected_camera_focus = Some(id.clone());
+        s.ui_mut().open_context(ContextPanel::CameraFocus(id));
+    };
+
+    widgets::section(state, Section::CameraFocusSegment, None, None, move || {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(widgets::action(
+                state,
+                "Camera Fullscreen",
+                crate::ui::Variant::Secondary,
+                add,
+            ))
+            .child(widgets::note(
+                "Adds a 4-second segment at the playhead: the camera glides out of its \
+                 picture-in-picture corner to fill the screen and back. Select the segment \
+                 on the timeline to retime or adjust its transition.",
+            ))
+    })
+}
+
 /// Builds the contextual card for one camera fullscreen segment.
 pub fn view<S: Host>(state: &S, segment: &CameraFocusSegment) -> El {
-    let p = crate::theme::palette();
-    let fps = state.project().canvas.fps;
-    let timeline = state.project().duration().max(segment.end).max(0.1);
     let id = segment.id.clone();
-
-    let start_id = id.clone();
-    let start = widgets::scrub(
-        state,
-        "camera-focus/start",
-        "Start",
-        segment.start,
-        0.0,
-        (segment.end - 0.1).max(0.0),
-        0.05,
-        "s",
-        move |s, value| {
-            update(
-                s,
-                &start_id,
-                "Camera focus start",
-                CameraFocusPatch {
-                    start: Some(value),
-                    ..CameraFocusPatch::default()
-                },
-            );
-        },
-    );
-    let end_id = id.clone();
-    let end = widgets::scrub(
-        state,
-        "camera-focus/end",
-        "End",
-        segment.end,
-        (segment.start + 0.1).min(timeline),
-        timeline,
-        0.05,
-        "s",
-        move |s, value| {
-            update(
-                s,
-                &end_id,
-                "Camera focus end",
-                CameraFocusPatch {
-                    end: Some(value),
-                    ..CameraFocusPatch::default()
-                },
-            );
-        },
-    );
 
     let transition_id = id.clone();
     let transition = widgets::slider(
@@ -73,8 +58,8 @@ pub fn view<S: Host>(state: &S, segment: &CameraFocusSegment) -> El {
         "camera-focus/transition",
         "Transition",
         (segment.transition_in * 1000.0) as f32,
-        0.0,
-        2000.0,
+        150.0,
+        3000.0,
         "ms",
         false,
         move |s, value| {
@@ -101,25 +86,6 @@ pub fn view<S: Host>(state: &S, segment: &CameraFocusSegment) -> El {
         s.ui_mut().close_context();
     };
 
-    let range = row()
-        .w_full()
-        .h(24.0)
-        .px(6.0)
-        .items_center()
-        .justify_between()
-        .radius(5.0)
-        .fill(p.sunken)
-        .child(
-            rune::text("Range")
-                .font(rune::tok::TextStyle::new(10.0, 440.0))
-                .color(p.faint),
-        )
-        .child(super::super::meta(format!(
-            "{} → {}",
-            crate::shell::timecode(segment.start, fps),
-            crate::shell::timecode(segment.end, fps)
-        )));
-
     widgets::section(
         state,
         Section::CameraFocusSegment,
@@ -128,12 +94,12 @@ pub fn view<S: Host>(state: &S, segment: &CameraFocusSegment) -> El {
         move || {
             col()
                 .gap(8.0)
-                .child(range)
-                .child(widgets::pair(start, end))
                 .child(transition)
                 .child(widgets::note(
-                    "The camera glides from its picture-in-picture corner to fullscreen \
-                     and back over this segment, while the screen shrinks and fades behind it.",
+                    "The camera glides from its picture-in-picture corner into the \
+                     screen's exact rectangle (margins and corner radius included) \
+                     and back over this segment, while the screen shrinks and fades behind it. \
+                     Drag the block on the timeline to move or retime it.",
                 ))
                 .child(widgets::action(
                     state,

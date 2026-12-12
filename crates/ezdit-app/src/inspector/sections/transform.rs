@@ -1,8 +1,8 @@
-//! Transform card: opacity and rotation only.
+//! Transform card: opacity only.
 //!
-//! Position and size are edited by dragging/resizing the layer directly on the
-//! preview canvas (Shift locks the aspect ratio), so this card deliberately has
-//! no numeric X/Y/Width/Height/Scale controls.
+//! Position, size and rotation are edited by dragging/resizing/rotating the
+//! layer directly on the preview canvas (Shift locks the aspect ratio), so
+//! this card deliberately has no numeric controls for them.
 
 use ezdit_model::{Clip, TransformPatch};
 use rune::{El, col};
@@ -35,28 +35,6 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
             );
         },
     );
-    let rotation_id = target.clone();
-    let rotation = widgets::scrub(
-        state,
-        "transform/rotation",
-        "Rotate",
-        transform.rotation,
-        -180.0,
-        180.0,
-        1.0,
-        "°",
-        move |s, value| {
-            s.edit_transform(
-                "Rotate",
-                &rotation_id,
-                TransformPatch {
-                    rotation: Some(value),
-                    ..Default::default()
-                },
-            );
-        },
-    );
-
     let reset_id = target;
     let reset = Box::new(move |s: &mut S| {
         s.edit_transform(
@@ -76,13 +54,10 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
         None,
         Some(("Reset transform", reset)),
         move || {
-            col()
-                .gap(6.0)
-                .child(widgets::pair(opacity, rotation))
-                .child(widgets::note(
-                    "Drag the layer on the preview to move it; drag a corner to resize \
+            col().gap(6.0).child(opacity).child(widgets::note(
+                "Drag the layer on the preview to move it; drag a corner to resize \
                      (hold Shift to keep its aspect ratio).",
-                ))
+            ))
         },
     )
 }

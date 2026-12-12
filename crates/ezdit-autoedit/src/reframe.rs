@@ -348,6 +348,139 @@ pub fn sample_reframe(keyframes: &[ReframeKeyframe], t: f64) -> ReframeKeyframe 
     }
 }
 
+/// Aspect-fits a `source_width` × `source_height` rect inside a canvas and
+/// centres it: the largest rect with the source's aspect ratio that fits
+/// entirely within `canvas_width` × `canvas_height`.
+///
+/// This is the clean "contain" fit used when the canvas aspect changes: a
+/// 1920×1080 screen recording centred in a 1080×1920 canvas becomes
+/// 1080×607.5 at `(0, 656.25)` — fully visible, undistorted.
+#[must_use]
+pub fn fit_bounds_inside(
+    Bounds {
+        w: source_width,
+        h: source_height,
+        ..
+    }: Bounds,
+    canvas_width: f64,
+    canvas_height: f64,
+) -> Bounds {
+    let canvas_width = if canvas_width.is_finite() && canvas_width > 0.0 {
+        canvas_width
+    } else {
+        1920.0
+    };
+    let canvas_height = if canvas_height.is_finite() && canvas_height > 0.0 {
+        canvas_height
+    } else {
+        1080.0
+    };
+    let width = if source_width.is_finite() && source_width > 0.0 {
+        source_width
+    } else {
+        canvas_width
+    };
+    let height = if source_height.is_finite() && source_height > 0.0 {
+        source_height
+    } else {
+        canvas_height
+    };
+    let scale = (canvas_width / width).min(canvas_height / height);
+    let fitted_width = width * scale;
+    let fitted_height = height * scale;
+    Bounds {
+        x: (canvas_width - fitted_width) / 2.0,
+        y: (canvas_height - fitted_height) / 2.0,
+        w: fitted_width,
+        h: fitted_height,
+    }
+}
+
+/// Reframes one placed clip rect for a new canvas size.
+///
+/// `current` is the clip's rect in the *old* canvas (`old_width` ×
+/// `old_height`, project pixels). The result always lies entirely inside the
+/// new canvas and preserves the clip's aspect ratio:
+///
+/// - Primary layers (`picture_in_picture == false`, e.g. the screen take)
+///   are aspect-fitted and centred via [`fit_bounds_inside`], so switching
+///   16:9 → 9:16 proportions the whole picture instead of spilling over the
+///   new edges.
+/// - Picture-in-picture layers (e.g. the webcam bubble) keep their relative
+///   position: their size scales by the uniform canvas scale
+///   `min(new/old)` so they stay proportionally the same on screen, and
+///   their right/bottom edges keep the same normalized position in the new
+///   canvas (a bottom-right bubble stays bottom-right), clamped inside.
+#[must_use]
+pub fn reframe_bounds_for_canvas(
+    current: Bounds,
+    old_width: f64,
+    old_height: f64,
+    new_width: f64,
+    new_height: f64,
+    picture_in_picture: bool,
+) -> Bounds {
+    let old_width = if old_width.is_finite() && old_width > 0.0 {
+        old_width
+    } else {
+        new_width
+    };
+    let old_height = if old_height.is_finite() && old_height > 0.0 {
+        old_height
+    } else {
+        new_height
+    };
+    let new_width = if new_width.is_finite() && new_width > 0.0 {
+        new_width
+    } else {
+        old_width
+    };
+    let new_height = if new_height.is_finite() && new_height > 0.0 {
+        new_height
+    } else {
+        old_height
+    };
+    if !picture_in_picture {
+        return fit_bounds_inside(current, new_width, new_height);
+    }
+    let uniform_scale = (new_width / old_width).min(new_height / old_height);
+    let mut width = if current.w.is_finite() && current.w > 0.0 {
+        current.w * uniform_scale
+    } else {
+        new_width
+    };
+    let mut height = if current.h.is_finite() && current.h > 0.0 {
+        current.h * uniform_scale
+    } else {
+        new_height
+    };
+    // A bubble that would still overflow the new canvas is contain-fitted.
+    let overflow = (new_width / width).min(new_height / height);
+    if overflow < 1.0 {
+        width *= overflow;
+        height *= overflow;
+    }
+    // Keep the same normalized right/bottom edges, then clamp inside.
+    let right = if current.x.is_finite() && current.w.is_finite() {
+        (current.x + current.w) / old_width
+    } else {
+        1.0
+    };
+    let bottom = if current.y.is_finite() && current.h.is_finite() {
+        (current.y + current.h) / old_height
+    } else {
+        1.0
+    };
+    let x = (right * new_width - width).clamp(0.0, (new_width - width).max(0.0));
+    let y = (bottom * new_height - height).clamp(0.0, (new_height - height).max(0.0));
+    Bounds {
+        x,
+        y,
+        w: width,
+        h: height,
+    }
+}
+
 /// Crop rectangle in normalized source coordinates, ready for the compositor.
 #[must_use]
 pub fn reframe_rect(keyframe: &ReframeKeyframe) -> Bounds {
@@ -458,6 +591,64 @@ mod tests {
             &expected["small"],
             "small",
         );
+    }
+
+    #[test]
+    fn canvas_change_reframes_primary_and_pip_inside_new_bounds() {
+        // 1920×1080 → 1080×1920: the fullscreen screen take contain-fits,
+        // centred, aspect preserved.
+        let screen = reframe_bounds_for_canvas(
+            Bounds {
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+            },
+            1920.0,
+            1080.0,
+            1080.0,
+            1920.0,
+            false,
+        );
+        assert_eq!(screen.w, 1080.0);
+        assert_eq!(screen.h, 607.5);
+        assert_eq!(screen.x, 0.0);
+        assert_eq!(screen.y, 656.25);
+
+        // The 360×360 bottom-right webcam bubble scales by the uniform
+        // canvas scale (1080 / 1920) and keeps its bottom-right corner.
+        let webcam = reframe_bounds_for_canvas(
+            Bounds {
+                x: 1512.0,
+                y: 672.0,
+                w: 360.0,
+                h: 360.0,
+            },
+            1920.0,
+            1080.0,
+            1080.0,
+            1920.0,
+            true,
+        );
+        assert_eq!(webcam.w, 202.5);
+        assert_eq!(webcam.h, 202.5);
+        assert!(webcam.x >= 0.0 && webcam.y >= 0.0);
+        assert!(webcam.x + webcam.w <= 1080.0);
+        assert!(webcam.y + webcam.h <= 1920.0);
+        assert!(webcam.x > 540.0 && webcam.y > 960.0, "stays bottom-right");
+
+        // Invalid inputs fall back to a full-canvas primary fit.
+        let fallback = fit_bounds_inside(
+            Bounds {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: -1.0,
+            },
+            1080.0,
+            1920.0,
+        );
+        assert_eq!((fallback.w, fallback.h), (1080.0, 1920.0));
     }
 
     #[test]

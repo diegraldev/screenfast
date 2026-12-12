@@ -26,7 +26,7 @@ use crate::dialogs::export::{Capabilities as DialogCapabilities, Codec, Summary 
 use crate::engines::{EngineAudioSource, EngineExportMedia};
 use crate::flows::captions::{CaptionOptions, GeneratedCaptions};
 use crate::media::library::BinAsset;
-use crate::media::picker::pick_media_files;
+use crate::media::picker::{pick_background_file, pick_media_files};
 use crate::projects::ProjectSummary;
 use crate::projects::library::{DiskLibrary, ProjectProvider};
 use crate::projects::menu::{ProjectAction, ProjectOutcome, execute};
@@ -243,6 +243,22 @@ fn spawn_thread(
 pub fn spawn_import_picker(events: Sender<WorkerEvent>, engine: Arc<MediaEngine>) {
     spawn_thread("ezdit-import", move || {
         let paths = pick_media_files();
+        probe_paths(paths, &engine, &events);
+    });
+}
+
+/// Opens the background file picker on a worker, then probes what was
+/// chosen (an empty import when cancelled, so the shell clears its
+/// pending-background state).
+pub fn spawn_background_picker(
+    events: Sender<WorkerEvent>,
+    engine: Arc<MediaEngine>,
+    kind: ezdit_model::BackgroundType,
+) {
+    spawn_thread("ezdit-background-picker", move || {
+        let paths = pick_background_file(kind)
+            .map(|path| vec![path])
+            .unwrap_or_default();
         probe_paths(paths, &engine, &events);
     });
 }
@@ -1023,14 +1039,10 @@ pub fn spawn_export(
         if target_is_gif {
             settings.format = Some(ExportFormat::Gif);
         }
-        // Captions on by default when the project has any and no explicit choice
-        // was made (the dialog toggle writes an explicit Some(false) to opt out).
-        if settings.export_captions.is_none()
-            && !project.captions.is_empty()
-            && settings.format != Some(ExportFormat::Gif)
-        {
-            settings.export_captions = Some(true);
-        }
+        // Captions are rendered into the exported frames; no `.srt`
+        // sidecar is written next to the video, so the legacy
+        // `export_captions` toggle is left exactly as the caller set it
+        // and otherwise ignored by the export engine.
         if let Some(ExportTarget::File { path }) = settings.target.as_ref()
             && let Some(parent) = path.parent()
             && let Err(error) = std::fs::create_dir_all(parent)

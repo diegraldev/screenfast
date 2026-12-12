@@ -3,13 +3,20 @@
 use serde::{Deserialize, Serialize};
 
 /// What is selected on the timeline.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// This is the unified item type for timeline selection: a clip, an effects-lane
+/// block (zoom, blur, camera focus) or a text-lane block (caption, keystroke).
+/// Multi-selections (e.g. a marquee box spanning several lanes) hold a set of
+/// these values alongside the clip set in the app's timeline state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", content = "id", rename_all = "camelCase")]
 pub enum TimelineSelection {
     /// A clip.
     Clip(String),
     /// A zoom block.
     Zoom(String),
+    /// A blur block.
+    Blur(String),
     /// A camera fullscreen / spotlight segment.
     CameraFocus(String),
     /// A caption block.
@@ -67,5 +74,23 @@ impl TimelineSelectionStore {
     /// Removes a listener registered with [`TimelineSelectionStore::subscribe`].
     pub fn unsubscribe(&mut self, id: u64) {
         self.listeners.retain(|(listener_id, _)| *listener_id != id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blur_selection_is_distinct_from_caption_selection() {
+        // Regression: blur used to ride the caption variant because the shared
+        // enum had no blur case, so a blur selection looked like a caption one.
+        let blur = TimelineSelection::Blur("blur-1".to_owned());
+        assert_ne!(blur, TimelineSelection::Caption("blur-1".to_owned()));
+        let value = serde_json::to_value(&blur).expect("selection serialises");
+        assert_eq!(value["type"], "blur");
+        let round_tripped: TimelineSelection =
+            serde_json::from_value(value).expect("selection deserialises");
+        assert_eq!(round_tripped, blur);
     }
 }

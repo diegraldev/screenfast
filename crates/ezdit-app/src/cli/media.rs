@@ -220,6 +220,7 @@ fn import_loaded(
             duration: (metadata.duration > 0.0).then_some(metadata.duration),
             width: (metadata.width > 0).then_some(metadata.width),
             height: (metadata.height > 0).then_some(metadata.height),
+            volume: None,
         };
         let result = if let Some(track_id) = track {
             let track = ezdit_core::TrackId::from(track_id);

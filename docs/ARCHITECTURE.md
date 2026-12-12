@@ -192,21 +192,32 @@ the wall clock.
   the same roll+yaw+pitch homography `ezdit_scene::project_tilt_point_with_roll` uses for cursor
   placement, the background shader pans/scales its plane in UV space, and the post pass warps
   around the lens centre — one draw call per layer, no allocations, exactly flat at 1×, and the
-  post/background work is skipped entirely while a channel is zero.
+  post/background work is skipped entirely while a channel is zero. The inspector pickers offer
+  only `classic`/`tilt-3d`/`float`/`lens`; `dynamic-3d` and `dolly` remain deserializable schema
+  variants (older projects still render them) but are no longer selectable. The Lens warp never
+  touches the webcam: while it is active the compositor draws webcam layers (`SceneLayer.is_webcam`)
+  after the post pass, on top of its output.
 - **Masks**: `rounded`, `circle`, `square`, `rectangle` and `full`, with feather. The static
   shape always renders: legacy `mask.borderWidth`/`borderColor` and shape-transition
   `mask.keyframes` stay deserializable for old projects but are never evaluated (webcam layers
   never draw a border).
 - **Camera fullscreen**: a `project.camera_focus` segment eases the webcam layer from its
-  authored PiP rect to full canvas and back (`camera_focus_weight_at`, smoothstep ramps clamped
-  proportionally to the segment), morphing its mask toward `full` and fading its shadow, while
-  screen layers scale to 0.92 about the canvas centre and fade out. Outside a segment (or with
-  no webcam on screen) the envelope is `0` and the scene is untouched.
+  authored PiP rect into the active screen layer's exact rendered rect — margins, corner
+  radius and mask included, but not its drop shadow: the webcam's own shadow opacity fades
+  by `(1 - p)` to `0.0` as it expands — and back (`camera_focus_weight_at`, smoothstep
+  ramps clamped proportionally to the segment; `apply_camera_focus` takes a
+  `CameraFocusTarget` resolved from the screen layer before it fades, falling back to the
+  padded canvas rect with an 18px radius when no screen/video layer is active), morphing
+  its mask toward the screen's rounded mask, while screen layers scale to 0.96 about the
+  canvas centre and fade out. Outside a segment (or with no webcam on screen) the envelope
+  is `0` and the scene is untouched. Segments are added only from the timeline Effects
+  (`+`) dropdown (default 4.0s long, 0.85s ramps); the webcam card no longer offers it.
 - **Webcam matte**: `Clip.effects.matte` marks a camera clip for background removal. The layer
   shader multiplies the person alpha into the colour alpha with a softness ramp. A missing mask
   renders the unmasked frame; the render loop never waits.
 - **Device frames**: `macos`, `browser`, `laptop` and `phone` chrome drawn with SDFs; bezel thickness
-  scales with the layer.
+  scales with the layer. The phone frame is only a titanium rim around a thin black bezel —
+  nothing (no pill, camera dot or home bar) is ever drawn over its screen content.
 - **Padding**: `background.padding` (0–100) insets content by `1 − padding/100 × 0.4`.
 - **Fades and crossfades**: `videoFadeIn`/`videoFadeOut` produce a full-frame fade from/to black;
   `clip.crossfade` blends the incoming clip over the outgoing one across the actual overlap.
@@ -450,13 +461,15 @@ the machine.
   progress callback, and returns a `Transcript` with word timestamps. `caption_layout`,
   `caption_edit` and `vad` are pure helpers that turn words into ordinary schema captions and
   detect speech/idle regions. `audio` handles resampling and chunking.
-- **Webcam matte** — a MediaPipe selfie segmenter converted to ONNX runs through `ort`. Frames are
-  downscaled, the confidence mask becomes `alpha = 1 − background`, and `MaskSmoother` applies a
-  temporal lerp, an optional soft threshold and a feathered edge. `matte_cache` prepares a
+- **Webcam matte** — MODNet (512px portrait matting) runs through `ort`. Frames are
+  downscaled preserving aspect ratio (dynamic `[batch, 3, H, W]` in `-1..1`, multiples of 32),
+  the single-channel alpha output (in `[0, 1]`) feeds `MaskSmoother`'s temporal lerp, optional
+  soft threshold and feathered edge. `matte_cache` prepares a
   time-indexed, byte-budgeted cache for export; a missing mask renders the unmasked frame. The shipped
-  model is the registry entry `mediapipe-selfie-segmentation` (`MATTE_MODEL_ID`, one-click download
+  model is the registry entry `modnet-webcam-portrait` (`MATTE_MODEL_ID`, one-click download
   from the webcam card, `EZDIT_MATTE_MODEL` override for development); `OnnxMatteProcessor` adopts
-  the model's native fixed input size. The app's `MatteController` owns reconciliation: it prepares
+  the model's native fixed input size for fixed-shape overrides and preserves aspect ratio for
+  dynamic-input models. The app's `MatteController` owns reconciliation: it prepares
   caches on a worker for blur-enabled clips (plus best-effort prewarm), publishes immutable
   `ProjectMattes` snapshots to preview/export, and surfaces missing-model/failure states through the
   inspector instead of failing silently.

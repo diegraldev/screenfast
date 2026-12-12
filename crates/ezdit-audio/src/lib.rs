@@ -19,7 +19,7 @@ use ezdit_model::Project;
 use thiserror::Error;
 
 pub use crate::clock::{AudioClock, presentation_time, sync_transport, sync_transport_smooth};
-pub use crate::device::{OutputDevice, OutputFormat};
+pub use crate::device::{OutputDevice, OutputFormat, spawn_one_shot};
 pub use crate::mixdown::{MIXDOWN_CHANNELS, MIXDOWN_SAMPLE_RATE, MixdownOptions, render_mixdown};
 pub use crate::mixer::{MasterGain, Mixer, MixerCommand, MixerSegment};
 pub use crate::playback::PlaybackEngine;

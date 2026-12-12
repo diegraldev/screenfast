@@ -35,9 +35,10 @@ pub use pending_ops::{
     update_camera_focus, update_caption_text, update_zoom,
 };
 pub use placement::{
-    AUDIO_CLIP_DURATION, IMAGE_CLIP_DURATION, MultiPlacementResult, PlacedClip, PlacementAsset,
-    PlacementOptions, PlacementResult, VIDEO_CLIP_DURATION, clip_kind_for_asset,
-    create_clip_for_asset, default_transform, duration_for_asset, find_clip_id_for_media,
+    AUDIO_CLIP_DURATION, IMAGE_CLIP_DURATION, IMPORTED_AUDIO_VOLUME, MultiPlacementResult,
+    PlacedClip, PlacementAsset, PlacementOptions, PlacementResult, SYSTEM_AUDIO_VOLUME,
+    VIDEO_CLIP_DURATION, VOICE_VOLUME, clip_kind_for_asset, create_clip_for_asset,
+    default_transform, default_volume_for_clip_kind, duration_for_asset, find_clip_id_for_media,
     find_placement_track, insert_media_asset, insert_media_assets, track_has_room,
 };
 pub use preview_gestures::{

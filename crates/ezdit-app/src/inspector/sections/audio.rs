@@ -92,11 +92,14 @@ fn set_sfx_muted<S: Host>(state: &mut S, kind: &'static str, muted: bool) {
     });
 }
 
-/// One SFX control block: volume slider plus a mute toggle.
-fn sfx_controls<S: Host>(state: &S, kind: &'static str, label: &'static str) -> El {
+/// One SFX control block: volume slider plus a mute toggle. `None` when the
+/// timeline has no clips of this family — an empty, disabled block is clutter.
+fn sfx_controls<S: Host>(state: &S, kind: &'static str, label: &'static str) -> Option<El> {
     let clips = sfx_clips(state, kind);
-    let present = !clips.is_empty();
-    let volume = clips.first().map(|clip| clip.volume).unwrap_or(1.0);
+    if clips.is_empty() {
+        return None;
+    }
+    let volume = clips.first().map_or(1.0, |clip| clip.volume);
     let muted = clips.iter().all(|clip| clip.muted);
 
     let slider = widgets::slider(
@@ -107,19 +110,13 @@ fn sfx_controls<S: Host>(state: &S, kind: &'static str, label: &'static str) -> 
         0.0,
         150.0,
         "%",
-        !present || muted,
+        muted,
         move |s, value| set_sfx_volume(s, kind, value as f64 / 100.0),
     );
     let toggle = crate::ui::toggle(format!("{label} mute"), muted, move |s: &mut S, on| {
         set_sfx_muted(s, kind, on)
     });
-    let mut block = col().w_full().gap(5.0).child(slider).child(toggle);
-    if !present {
-        block = block.child(widgets::note(format!(
-            "No {label} clips on the timeline yet."
-        )));
-    }
-    block
+    Some(col().w_full().gap(5.0).child(slider).child(toggle))
 }
 
 /// Builds the general audio tab: video volume plus click/typing SFX controls.
@@ -161,25 +158,28 @@ pub fn general<S: Host>(state: &S) -> El {
     let click = sfx_controls(state, "click", "Click SFX");
     let typing = sfx_controls(state, "typing", "Typing SFX");
 
-    col()
-        .w_full()
-        .gap(8.0)
-        .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(crate::ui::section_label("VIDEO"))
-                .child(video_volume),
-        )
-        .child(crate::ui::hairline())
-        .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(crate::ui::section_label("SFX"))
-                .child(click)
-                .child(typing),
-        )
+    let mut body = col().w_full().gap(8.0).child(
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(crate::ui::section_label("VIDEO"))
+            .child(video_volume),
+    );
+    // SFX sections only appear when the take actually generated those clips.
+    if click.is_some() || typing.is_some() {
+        let mut sfx = col()
+            .w_full()
+            .gap(6.0)
+            .child(crate::ui::section_label("SFX"));
+        if let Some(click) = click {
+            sfx = sfx.child(click);
+        }
+        if let Some(typing) = typing {
+            sfx = sfx.child(typing);
+        }
+        body = body.child(crate::ui::hairline()).child(sfx);
+    }
+    body
 }
 
 /// Builds the audio card for one clip: mute, gain and a reset.
@@ -218,5 +218,96 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
     widgets::section(state, Section::Audio, None, None, move || match mute {
         Some(mute) => col().gap(8.0).child(mute).child(volume),
         None => col().gap(8.0).child(volume),
+    })
+}
+
+/// Builds the compact audio card for a video clip whose file carries embedded audio
+/// (system audio muxed into a screen recording, mic audio into a webcam recording).
+///
+/// Deliberately one mute toggle, one volume slider and the two fade sliders: the clip's
+/// own sound, nothing from the general mix or SFX families, so the panel stays uncluttered.
+pub fn embedded<S: Host>(state: &S, clip: &Clip) -> El {
+    let muted = clip.muted;
+    let mute_id = clip.id.clone();
+    let volume_id = clip.id.clone();
+    let fade_in_id = clip.id.clone();
+    let fade_out_id = clip.id.clone();
+
+    let mute = crate::ui::toggle("Mute clip", muted, move |s: &mut S, on| {
+        s.edit_clip(
+            "Mute clip",
+            &mute_id,
+            ClipPatch {
+                muted: Some(on),
+                ..Default::default()
+            },
+        );
+    });
+    let volume = widgets::slider(
+        state,
+        "audio/volume",
+        "Volume",
+        (clip.volume * 100.0) as f32,
+        0.0,
+        150.0,
+        "%",
+        muted,
+        move |s, value| {
+            s.set_volume("Volume", &volume_id, value as f64 / 100.0);
+        },
+    );
+    let fade_max = if clip.duration.is_finite() && clip.duration > 0.0 {
+        (clip.duration * 0.5).clamp(0.1, 5.0)
+    } else {
+        1.0
+    } as f32;
+    let fade_in = widgets::slider(
+        state,
+        "audio/fade-in",
+        "Fade in",
+        clip.fade_in.clamp(0.0, f64::from(fade_max)) as f32,
+        0.0,
+        fade_max,
+        "s",
+        muted,
+        move |s, value| {
+            s.edit_clip(
+                "Fade in",
+                &fade_in_id,
+                ClipPatch {
+                    fade_in: Some(f64::from(value)),
+                    ..Default::default()
+                },
+            );
+        },
+    );
+    let fade_out = widgets::slider(
+        state,
+        "audio/fade-out",
+        "Fade out",
+        clip.fade_out.clamp(0.0, f64::from(fade_max)) as f32,
+        0.0,
+        fade_max,
+        "s",
+        muted,
+        move |s, value| {
+            s.edit_clip(
+                "Fade out",
+                &fade_out_id,
+                ClipPatch {
+                    fade_out: Some(f64::from(value)),
+                    ..Default::default()
+                },
+            );
+        },
+    );
+
+    widgets::section(state, Section::Audio, None, None, move || {
+        col()
+            .gap(8.0)
+            .child(mute)
+            .child(volume)
+            .child(fade_in)
+            .child(fade_out)
     })
 }

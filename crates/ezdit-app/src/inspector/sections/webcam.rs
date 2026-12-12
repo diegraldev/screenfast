@@ -1,25 +1,19 @@
-//! Webcam card: mask shape, shadow, camera fullscreen and background blur.
+//! Webcam card: mask shape, shadow and background blur. Camera fullscreen
+//! segments are added from the timeline Effects (`+`) dropdown, not here;
+//! clicking one there opens its own contextual card.
 
-use ezdit_model::{CameraFocusId, Clip, ClipEffects, ClipPatch, MaskShape, MaskStyle, Shadow};
+use ezdit_model::{Clip, ClipEffects, ClipPatch, MaskShape, MaskStyle, Shadow};
 use rune::{El, col, el, row};
 
-use super::super::pure;
-use super::super::{BlurStatus, ContextPanel, Host, Section, widgets};
+use super::super::{BlurStatus, Host, Section, widgets};
 
-const SHAPES: &[(&str, &str)] = &[
-    ("circle", "Circle"),
-    ("rounded", "Rounded"),
-    ("square", "Square"),
-    ("rect", "Rectangle"),
-    ("full", "Full"),
-];
+/// The only webcam shapes offered, in picker order. Other `MaskShape`
+/// variants remain deserializable for older projects but are not pickable.
+const SHAPES: &[(&str, &str)] = &[("circle", "Circle"), ("rounded", "Rounded")];
 
 fn shape_at(index: usize) -> MaskShape {
     match index {
         1 => MaskShape::Rounded,
-        2 => MaskShape::Square,
-        3 => MaskShape::Rectangle,
-        4 => MaskShape::Full,
         _ => MaskShape::Circle,
     }
 }
@@ -38,15 +32,9 @@ fn shape_glyph(shape: MaskShape, active: bool) -> El {
     let fill = if active { p.bone } else { p.muted };
     match shape {
         MaskShape::Circle => el().size(18.0, 18.0).radius(9.0).fill(fill),
-        MaskShape::Rounded => el().size(24.0, 17.0).radius(6.0).fill(fill),
-        MaskShape::Square => el().size(18.0, 18.0).radius(4.0).fill(fill),
-        MaskShape::Rectangle => el().size(24.0, 17.0).radius(1.0).fill(fill),
-        // Full-bleed: an open frame with nothing masked out.
-        MaskShape::Full => el()
-            .size(24.0, 17.0)
-            .radius(1.0)
-            .border(1.5, fill)
-            .child(el().size(8.0, 8.0).radius(1.0).fill(fill).center()),
+        // Rounded is the only other pickable shape; legacy shapes stored on
+        // older clips fall back to the same glyph until one is picked.
+        _ => el().size(24.0, 17.0).radius(6.0).fill(fill),
     }
 }
 
@@ -119,6 +107,7 @@ fn blur_status_view<S: Host>(status: BlurStatus) -> Option<El> {
         rune::text(text)
             .font(rune::tok::TextStyle::new(10.0, 430.0))
             .color(color)
+            .wrap()
     };
     let percent = |fraction: f64| (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
     Some(match status {
@@ -193,9 +182,7 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
     // documents map onto it (see `ClipEffects::background_blur_enabled`).
     let blur_on = effects.background_blur_enabled();
     let blur_strength = effects.background_blur_strength_value();
-    let playhead = state.playhead();
     let target = clip.id.clone();
-    let fps = state.project().canvas.fps;
 
     let shape_id = target.clone();
     let shape_mask = mask.clone();
@@ -235,77 +222,6 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
             );
         },
     );
-
-    // Camera fullscreen: one prominent action adds a 3.0s segment at the
-    // playhead, and the list below edits/deletes whatever already exists.
-    let add_focus = move |s: &mut S| {
-        let segment = pure::create_camera_focus_segment(playhead);
-        let id = segment.id.clone();
-        s.add_camera_focus("Add camera fullscreen", segment);
-        s.ui_mut().selected_camera_focus = Some(id.clone());
-        s.ui_mut().open_context(ContextPanel::CameraFocus(id));
-    };
-    let fullscreen = widgets::action(
-        state,
-        "Camera Fullscreen",
-        crate::ui::Variant::Primary,
-        add_focus,
-    );
-
-    let mut segments = state.project().camera_focus.clone();
-    segments.sort_by(|a, b| a.start.total_cmp(&b.start));
-    let mut focuses = col().w_full().gap(3.0);
-    for segment in &segments {
-        let segment_id: CameraFocusId = segment.id.clone();
-        let select_id = segment.id.clone();
-        let delete_id = segment.id.clone();
-        let range = format!(
-            "{} → {}",
-            crate::shell::timecode(segment.start, fps),
-            crate::shell::timecode(segment.end, fps)
-        );
-        focuses = focuses.child(
-            row()
-                .key(format!("webcam/camera-focus/{}", segment.id))
-                .w_full()
-                .h(24.0)
-                .px(6.0)
-                .gap(6.0)
-                .items_center()
-                .radius(5.0)
-                .fill(crate::theme::palette().sunken)
-                .role("button")
-                .label("Camera Fullscreen segment")
-                .focusable(true)
-                .on_press(move |s: &mut S| {
-                    s.ui_mut().selected_camera_focus = Some(select_id.clone());
-                    s.ui_mut()
-                        .open_context(ContextPanel::CameraFocus(select_id.clone()));
-                })
-                .child(
-                    rune::text("Camera Fullscreen")
-                        .font(rune::tok::TextStyle::new(10.0, 440.0))
-                        .color(crate::theme::palette().faint)
-                        .grow(1.0)
-                        .truncate(),
-                )
-                .child(super::super::meta(range))
-                .child(
-                    crate::ui::icon_button(
-                        &crate::icons::Trash,
-                        "Delete camera fullscreen segment",
-                        crate::ui::Size::Sm,
-                        move |s: &mut S| {
-                            s.remove_camera_focus("Delete camera fullscreen", &delete_id);
-                            if s.ui().selected_camera_focus.as_ref() == Some(&delete_id) {
-                                s.ui_mut().selected_camera_focus = None;
-                            }
-                        },
-                    )
-                    .key(format!("webcam/camera-focus-delete/{segment_id}")),
-                ),
-        );
-    }
 
     // Only Background Blur is offered (no transparent cutout). The legacy
     // `matte` flag is kept in sync so older builds/exports that read it keep
@@ -358,13 +274,6 @@ pub fn view<S: Host>(state: &S, clip: &Clip) -> El {
             .child(shape_tabs)
             .child(crate::ui::hairline())
             .child(shadow)
-            .child(crate::ui::hairline())
-            .child(fullscreen)
-            .child(focuses)
-            .child(widgets::note(
-                "Camera Fullscreen glides the camera from its corner to fullscreen \
-                 and back, while the screen fades behind it.",
-            ))
             .child(crate::ui::hairline())
             .child(blur_toggle)
             .child(strength_slider);

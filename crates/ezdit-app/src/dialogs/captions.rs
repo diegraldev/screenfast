@@ -80,6 +80,8 @@ pub struct CaptionsState {
     pub language: usize,
     /// Whether the language listbox is open.
     pub language_open: bool,
+    /// Whether the Advanced disclosure (language picker) is expanded.
+    pub advanced_open: bool,
     /// Hex connection snapshot; `None` while checking.
     pub status: Option<HexProbe>,
     /// Last transcription error.
@@ -104,6 +106,7 @@ impl CaptionsState {
             phase: Phase::Setup,
             language: 0,
             language_open: false,
+            advanced_open: false,
             status,
             error: None,
             summary,
@@ -129,6 +132,7 @@ impl CaptionsState {
         self.message = String::from("Mixing timeline audio");
         self.result = None;
         self.language_open = false;
+        self.advanced_open = false;
     }
 
     /// Whether Hex can accept a transcription request right now.
@@ -187,6 +191,7 @@ impl CaptionsState {
     /// Applies local UI messages. The app handles probing and generation itself.
     pub fn apply(&mut self, msg: Msg) {
         match msg {
+            Msg::ToggleAdvanced => self.advanced_open = !self.advanced_open,
             Msg::ToggleLanguage => self.language_open = !self.language_open,
             Msg::CloseLanguage => self.language_open = false,
             Msg::SelectLanguage(index) => {
@@ -230,6 +235,8 @@ pub enum Msg {
     ToggleLanguage,
     /// Dismiss the language list.
     CloseLanguage,
+    /// Expand or collapse the Advanced disclosure.
+    ToggleAdvanced,
     /// Pick a language by index.
     SelectLanguage(usize),
     /// Probe Hex again after it was installed or configure it.
@@ -346,7 +353,8 @@ fn summary_card(state: &CaptionsState) -> El {
                 .child(
                     text(detail)
                         .font(TextStyle::new(10.0, 430.0))
-                        .color(p.faint),
+                        .color(p.faint)
+                        .wrap(),
                 ),
         );
     if state.existing > 0 {
@@ -533,20 +541,31 @@ fn setup_body<S: 'static>(
         close_language,
     );
 
-    body = body.child(
-        col()
-            .w_full()
-            .gap(4.0)
-            .child(common::section("Spoken language"))
-            .child(language)
-            .child(
-                text(
-                    "Auto detect works for most takes. Choose a language if the result mixes them.",
-                )
-                .font(TextStyle::new(10.0, 430.0))
-                .color(p.faint),
-            ),
-    );
+    // One-click by default (Auto detect): the language picker lives under Advanced.
+    let advanced_toggle = on.clone();
+    body = body.child(ui::section_header(
+        "captions/advanced",
+        "Advanced",
+        state.advanced_open,
+        move |s| advanced_toggle(s, Msg::ToggleAdvanced),
+    ));
+    if state.advanced_open {
+        body = body.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(common::section("Spoken language"))
+                .child(language)
+                .child(
+                    text(
+                        "Auto detect works for most takes. Choose a language if the result mixes them.",
+                    )
+                    .font(TextStyle::new(10.0, 430.0))
+                    .color(p.faint)
+                    .wrap(),
+                ),
+        );
+    }
 
     if state.existing > 0 {
         body = body.child(common::note(format!(
@@ -644,7 +663,8 @@ fn done_body(state: &CaptionsState) -> El {
                          words, or change style in the inspector.",
                     )
                     .font(TextStyle::new(10.5, 430.0))
-                    .color(p.muted),
+                    .color(p.muted)
+                    .wrap(),
                 ),
         )
         .child(common::stat_row(vec![
@@ -860,7 +880,7 @@ mod tests {
 
     #[test]
     fn setup_shows_summary_hex_and_language() {
-        let rt = runtime(
+        let mut rt = runtime(
             Some(AudioSummary {
                 clips: 3,
                 duration: 62.0,
@@ -870,11 +890,16 @@ mod tests {
         for key in [
             "dialog/Generate captions",
             "hex/status",
-            "captions/language",
+            "captions/advanced",
             "captions/generate",
         ] {
             assert!(rt.find(key).is_some(), "{key} is laid out");
         }
+        // The language picker defaults to Auto and lives under Advanced.
+        assert!(rt.find("captions/language").is_none());
+        tap(&mut rt, "captions/advanced");
+        assert!(rt.state.captions.advanced_open);
+        assert!(rt.find("captions/language").is_some());
     }
 
     #[test]
@@ -1017,6 +1042,7 @@ mod tests {
             }),
             Some(Ok(hex_status())),
         );
+        tap(&mut rt, "captions/advanced");
         tap(&mut rt, "captions/language");
         assert!(rt.state.captions.language_open);
         assert!(rt.find("captions/language/menu").is_some());

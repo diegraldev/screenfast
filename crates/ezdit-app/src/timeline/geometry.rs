@@ -153,27 +153,34 @@ pub fn merge_sfx_rows(mut layout: TrackLayout, tracks: &[Track]) -> TrackLayout 
 }
 
 /// Moves the `AUDIO` strip above the audio track rows, mirroring how the `VIDEO`
-/// strip already sits above the video rows.
-///
-/// The editor layout stacks the strip after the audio rows (`bottom_top`); this
-/// reorder swaps the strip height with the audio rows so the strip becomes the
-/// first row of the audio group. `captions_top` and `total_height` are unchanged:
-/// the strip and the rows merely trade places. The strip height is recovered as
-/// `captions_top - bottom_top`, which every merge step preserves.
+/// strip already sits above the video rows, and collapses the empty divider gap
+/// between the video and audio groups so `AUDIO` sits flush below the last video row.
 #[must_use]
 pub fn audio_strip_above_audio_rows(mut layout: TrackLayout) -> TrackLayout {
+    let divider_gap = (layout.audio_top - layout.divider_top).max(0.0);
     let strip_height = layout.captions_top - layout.bottom_top;
-    if strip_height <= 0.0 {
-        return layout;
-    }
-    let strip_top = layout.audio_top;
-    for row in &mut layout.rows {
-        if row.kind == TrackKind::Audio {
-            row.top += strip_height;
+    if strip_height > 0.0 {
+        let strip_top = layout.divider_top;
+        for row in &mut layout.rows {
+            if row.kind == TrackKind::Audio {
+                row.top = row.top - divider_gap + strip_height;
+            }
         }
+        layout.bottom_top = strip_top;
+        layout.audio_top = strip_top + strip_height;
+    } else if divider_gap > 0.0 {
+        for row in &mut layout.rows {
+            if row.kind == TrackKind::Audio {
+                row.top -= divider_gap;
+            }
+        }
+        layout.audio_top -= divider_gap;
+        layout.bottom_top -= divider_gap;
     }
-    layout.bottom_top = strip_top;
-    layout.audio_top = strip_top + strip_height;
+    if divider_gap > 0.0 {
+        layout.captions_top -= divider_gap;
+        layout.total_height -= divider_gap;
+    }
     layout
 }
 
@@ -564,14 +571,15 @@ mod tests {
             "strip starts below audio"
         );
         let reordered = audio_strip_above_audio_rows(layout.clone());
+        let divider_gap = layout.audio_top - layout.divider_top;
         let audio_row = reordered
             .rows
             .iter()
             .find(|row| row.track_id.as_str() == "a1")
             .expect("audio row");
         assert_eq!(
-            reordered.bottom_top, layout.audio_top,
-            "AUDIO strip takes the first audio row's place"
+            reordered.bottom_top, layout.divider_top,
+            "AUDIO strip sits flush below the last video row"
         );
         assert!(
             audio_row.top >= reordered.bottom_top,
@@ -579,11 +587,11 @@ mod tests {
         );
         assert_eq!(
             audio_row.top,
-            layout.audio_top + (layout.captions_top - layout.bottom_top),
-            "the audio row shifts down by exactly the strip height"
+            layout.divider_top + (layout.captions_top - layout.bottom_top),
+            "the audio row sits directly below the AUDIO strip"
         );
-        assert_eq!(reordered.captions_top, layout.captions_top);
-        assert_eq!(reordered.total_height, layout.total_height);
+        assert_eq!(reordered.captions_top, layout.captions_top - divider_gap);
+        assert_eq!(reordered.total_height, layout.total_height - divider_gap);
     }
 
     #[test]

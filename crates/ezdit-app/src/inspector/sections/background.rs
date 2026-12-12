@@ -51,7 +51,7 @@ fn apply_bundled<S: Host>(state: &mut S, preset: &'static BundledBackground, kin
 }
 
 /// Thumbnail grid of the built-in background presets for the active tab
-/// (images under Image, loops under Video), above the media-library picks.
+/// (images under Image, loops under Video), above the upload button.
 fn bundled_grid<S: Host>(kind: BackgroundType, background: &ezdit_model::Background) -> El {
     let p = crate::theme::palette();
     let presets: &[BundledBackground] = if kind == BackgroundType::Video {
@@ -100,6 +100,7 @@ fn bundled_grid<S: Host>(kind: BackgroundType, background: &ezdit_model::Backgro
                     .checked(active)
                     .focusable(true)
                     .grow(1.0)
+                    .min_w(0.0)
                     .h(64.0)
                     .gap(3.0)
                     .radius(6.0)
@@ -130,7 +131,6 @@ fn bundled_grid<S: Host>(kind: BackgroundType, background: &ezdit_model::Backgro
 
 /// Builds the background card.
 pub fn view<S: Host>(state: &S) -> El {
-    let p = crate::theme::palette();
     let background = state.project().background.clone();
     let kind = background.kind;
 
@@ -153,16 +153,18 @@ pub fn view<S: Host>(state: &S) -> El {
         },
     );
 
-    // Start/end colours are edited as RGB sliders (0-255 per channel); each
-    // drag is one scrub gesture / one undo entry, and editing either colour
-    // clears any legacy preset so the custom gradient renders.
-    let from = widgets::rgb(
+    // Start/end colours are edited on compact horizontal spectrum bars
+    // (dark → hue spectrum → white along the bar, with exact thumb/colour
+    // inverses); each drag is one scrub gesture / one undo entry, and
+    // editing either colour clears any legacy preset so the custom
+    // gradient renders.
+    let from = widgets::spectrum(
         state,
         "background/from",
         if kind == BackgroundType::Color {
             "Colour"
         } else {
-            "Start colour"
+            "Start"
         },
         &background.from,
         |s, rgb| {
@@ -174,20 +176,14 @@ pub fn view<S: Host>(state: &S) -> El {
             });
         },
     );
-    let to = widgets::rgb(
-        state,
-        "background/to",
-        "End colour",
-        &background.to,
-        |s, rgb| {
-            let hex = rgb_hex(rgb);
-            s.edit_project("Gradient end", move |project| {
-                project.background.to = hex;
-                project.background.preset = None;
-                true
-            });
-        },
-    );
+    let to = widgets::spectrum(state, "background/to", "End", &background.to, |s, rgb| {
+        let hex = rgb_hex(rgb);
+        s.edit_project("Gradient end", move |project| {
+            project.background.to = hex;
+            project.background.preset = None;
+            true
+        });
+    });
 
     let angle = widgets::scrub(
         state,
@@ -256,90 +252,25 @@ pub fn view<S: Host>(state: &S) -> El {
         },
     );
 
-    // Image/video fills pick from the built-in presets first, then from the
-    // project's media library (the custom upload path): the chosen asset id
-    // is what the scene builder samples on every frame.
-    let mut media_choices = col()
+    // Image/video fills pick from the built-in presets first; custom media
+    // comes from a single Upload button that opens the file picker
+    // directly (the shell probes the picked file on a worker and registers
+    // it as the background fill — no project-media list to pick from).
+    let upload_label = if kind == BackgroundType::Video {
+        "Upload video"
+    } else {
+        "Upload image"
+    };
+    let media_choices = col()
         .w_full()
         .gap(6.0)
         .child(bundled_grid::<S>(kind, &background))
-        .child(
-            rune::text("From this project")
-                .font(rune::tok::TextStyle::new(10.5, 440.0))
-                .color(p.faint),
-        );
-    let media_assets: Vec<&ezdit_model::ProjectAsset> = state
-        .project()
-        .assets
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .filter(|asset| {
-            matches!(
-                asset.metadata.kind,
-                ezdit_model::MediaKind::Image | ezdit_model::MediaKind::Video
-            )
-        })
-        .collect();
-    if media_assets.is_empty() {
-        media_choices = media_choices.child(widgets::note(
-            "Import an image or video from the media library, then pick it here as the \
-             background fill.",
+        .child(widgets::action(
+            state,
+            upload_label,
+            crate::ui::Variant::Secondary,
+            move |s: &mut S| s.upload_background(kind),
         ));
-    }
-    for asset in media_assets {
-        let url = asset
-            .abs_path
-            .clone()
-            .or_else(|| asset.rel_path.clone())
-            .unwrap_or_default();
-        let name = asset.name.clone();
-        let active = background.asset_id.as_ref() == Some(&asset.id);
-        let pick_id = asset.id.clone();
-        let pick_url = url.clone();
-        let pick_duration = asset.metadata.duration;
-        media_choices = media_choices.child(
-            row()
-                .key(format!("background/media/{}", asset.id.as_str()))
-                .role("option")
-                .label(name.clone())
-                .checked(active)
-                .focusable(true)
-                .w_full()
-                .h(28.0)
-                .px(7.0)
-                .gap(6.0)
-                .items_center()
-                .radius(5.0)
-                .fill(if active { p.steel_soft } else { p.sunken })
-                .border(1.0, if active { p.line_control } else { p.line })
-                .hover_fill(p.hover)
-                .on_press(move |s: &mut S| {
-                    let pick_id = pick_id.clone();
-                    let pick_url = pick_url.clone();
-                    s.edit_project("Background media", move |project| {
-                        project.background.kind = kind;
-                        project.background.asset_id = Some(pick_id.clone());
-                        if !pick_url.is_empty() {
-                            project.background.url = Some(pick_url.clone());
-                        }
-                        // A video fill loops via `time % duration` in the
-                        // scene builder, so record the clip's real length.
-                        project.background.duration =
-                            (pick_duration > 0.0).then_some(pick_duration);
-                        true
-                    });
-                })
-                .child(
-                    rune::text(name)
-                        .font(rune::tok::TextStyle::new(10.5, 470.0))
-                        .color(if active { p.ink } else { p.muted })
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        );
-    }
 
     widgets::section(state, Section::Background, None, None, move || {
         let mut body = col().w_full().gap(8.0).child(types);

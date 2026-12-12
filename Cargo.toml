@@ -4,7 +4,7 @@ members = ["crates/*", "xtask"]
 default-members = ["crates/*"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -14,20 +14,20 @@ repository = "https://github.com/diegraldev/ezdit"
 [workspace.dependencies]
 # Internal crates. Dependency direction is enforced in review:
 # app -> editor -> {model, scene, autoedit, telemetry} <- engines <- {storage, core}.
-ezdit-core = { path = "crates/ezdit-core", version = "0.4.0" }
-ezdit-model = { path = "crates/ezdit-model", version = "0.4.0" }
-ezdit-scene = { path = "crates/ezdit-scene", version = "0.4.0" }
-ezdit-autoedit = { path = "crates/ezdit-autoedit", version = "0.4.0" }
-ezdit-telemetry = { path = "crates/ezdit-telemetry", version = "0.4.0" }
-ezdit-editor = { path = "crates/ezdit-editor", version = "0.4.0" }
-ezdit-storage = { path = "crates/ezdit-storage", version = "0.4.0" }
-ezdit-media = { path = "crates/ezdit-media", version = "0.4.0" }
-ezdit-render = { path = "crates/ezdit-render", version = "0.4.0" }
-ezdit-audio = { path = "crates/ezdit-audio", version = "0.4.0" }
-ezdit-export = { path = "crates/ezdit-export", version = "0.4.0" }
-ezdit-capture = { path = "crates/ezdit-capture", version = "0.4.0" }
-ezdit-input = { path = "crates/ezdit-input", version = "0.4.0" }
-ezdit-ml = { path = "crates/ezdit-ml", version = "0.4.0" }
+ezdit-core = { path = "crates/ezdit-core", version = "0.5.0" }
+ezdit-model = { path = "crates/ezdit-model", version = "0.5.0" }
+ezdit-scene = { path = "crates/ezdit-scene", version = "0.5.0" }
+ezdit-autoedit = { path = "crates/ezdit-autoedit", version = "0.5.0" }
+ezdit-telemetry = { path = "crates/ezdit-telemetry", version = "0.5.0" }
+ezdit-editor = { path = "crates/ezdit-editor", version = "0.5.0" }
+ezdit-storage = { path = "crates/ezdit-storage", version = "0.5.0" }
+ezdit-media = { path = "crates/ezdit-media", version = "0.5.0" }
+ezdit-render = { path = "crates/ezdit-render", version = "0.5.0" }
+ezdit-audio = { path = "crates/ezdit-audio", version = "0.5.0" }
+ezdit-export = { path = "crates/ezdit-export", version = "0.5.0" }
+ezdit-capture = { path = "crates/ezdit-capture", version = "0.5.0" }
+ezdit-input = { path = "crates/ezdit-input", version = "0.5.0" }
+ezdit-ml = { path = "crates/ezdit-ml", version = "0.5.0" }
 
 # UI: Rune, pinned to an exact anomalyco/rune commit (MIT). Bump deliberately,
 # one rev at a time, after re-running the headless Rune test suite.

@@ -4,6 +4,11 @@ ezdit ships the **MediaPipe selfie multiclass** segmenter (Apache-2.0) converted
 The runtime is ONNX Runtime through `ort`; the original `.tflite` and any GPL model are
 not distributed with the app.
 
+> **Update:** the shipped registry entry is now MODNet (`modnet-webcam-portrait`,
+> `Xenova/modnet`, Apache-2.0, 25,888,640 bytes) with dynamic `[batch, 3, H, W]`
+> `-1..1` input; the MediaPipe conversion below is retained for `EZDIT_MATTE_MODEL`
+> overrides only.
+
 ## Source model
 
 - Upstream: `selfie_multiclass_256x256.tflite` from MediaPipe Tasks (Apache-2.0).
@@ -71,11 +76,14 @@ The smoke test is ignored by default because the model is not checked in.
 
 - The model is downloaded once through `ModelManager` (T2.6a), sha256-verified, and reused
   offline from `<app data>/models`.
-- The shipped registry entry (`mediapipe-selfie-segmentation` in
-  `crates/ezdit-ml/src/models.rs`) is the ONNX Community conversion
-  (`onnx-community/mediapipe_selfie_segmentation`, Apache-2.0): input
-  `[1, 3, 256, 256]` float RGB in `0..1`, single-channel person-alpha output. A locally
-  converted multiclass model (this document) also works via `EZDIT_MATTE_MODEL`;
-  `OnnxMatteProcessor` adopts the session's native fixed input size either way.
+- The shipped registry entry (`modnet-webcam-portrait` in
+  `crates/ezdit-ml/src/models.rs`) is `Xenova/modnet` `onnx/model.onnx`
+  (Apache-2.0, 25,888,640 bytes, SHA-256
+  `07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9`): dynamic
+  `[batch, 3, H, W]` float RGB in `-1..1` (multiples of 32, shortest edge 512),
+  single-channel person-alpha output in `[0, 1]`. A locally converted multiclass
+  model (this document) also works via `EZDIT_MATTE_MODEL`;
+  `OnnxMatteProcessor` adopts the session's native fixed input size either way,
+  and preserves aspect ratio for dynamic-input models.
 - GPU providers: DirectML on Windows, CoreML on macOS, CUDA on Linux; `ort` falls back to
   the CPU provider automatically when registration fails.

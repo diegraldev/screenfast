@@ -11,11 +11,11 @@
   export a hardware-encoded MP4, WebM or GIF. Nothing leaves your machine.
 </p>
 
-<p align="center"><strong>v0.4.0</strong></p>
+<p align="center"><strong>v0.5.0</strong></p>
 
 ## Performance at a glance
 
-| | ScreenFast v0.4.0 | Typical Electron recorder |
+| | ScreenFast v0.5.0 | Typical Electron recorder |
 | --- | --- | --- |
 | Stripped binary | **~54 MB** | — |
 | Idle memory (RSS) | **~183 MB** | installer alone is 200–272 MB |
@@ -25,7 +25,7 @@
 
 No browser runtime, no bundled Chromium, no server render, no upload.
 
-## What's new in v0.4.0
+## What's new in v0.5.0
 
 - **Synchronized multi-stream capture** — screen, webcam, microphone and system audio are recorded
   as aligned, separate sources on one timeline, with late-starting sources re-aligned to a shared

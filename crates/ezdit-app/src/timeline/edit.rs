@@ -245,12 +245,6 @@ pub fn segment_bounds(project: &Project, target: &SegmentRef) -> Option<(f64, f6
     }
 }
 
-/// Removes several clips in one project edit (one undo entry upstream).
-#[must_use]
-pub fn delete_clips(project: &Project, ids: &[ClipId]) -> Project {
-    remove_clips(project, ids)
-}
-
 /// Removes the selected block, or every selected clip.
 #[must_use]
 pub fn delete_selection(project: &Project, selection: &TimelineSelection) -> Project {
@@ -264,7 +258,42 @@ pub fn delete_selection(project: &Project, selection: &TimelineSelection) -> Pro
         TimelineSelection::CameraFocus(id) => {
             remove_camera_focus(project, &CameraFocusId::from(id.clone()))
         }
+        TimelineSelection::Blur(id) => delete_blur(project, &BlurBlockId::from(id.clone())),
     }
+}
+
+/// Removes one lane block.
+fn delete_segment(project: &Project, segment: &SegmentRef) -> Project {
+    match segment {
+        SegmentRef::Zoom(id) => remove_zoom(project, id),
+        SegmentRef::Caption(id) => remove_caption(project, id),
+        SegmentRef::Keystroke(id) => remove_keystroke_block(project, id),
+        SegmentRef::Blur(id) => delete_blur(project, id),
+        SegmentRef::CameraFocus(id) => remove_camera_focus(project, id),
+    }
+}
+
+/// Removes every listed lane block in one project edit (one undo entry upstream).
+#[must_use]
+pub fn delete_segments(project: &Project, segments: &[SegmentRef]) -> Project {
+    let mut next = project.clone();
+    for segment in segments {
+        next = delete_segment(&next, segment);
+    }
+    next
+}
+
+/// Removes clips and lane blocks together in one project edit, so a marquee
+/// selection spanning the effects, track and text lanes deletes as a single
+/// undoable step upstream.
+#[must_use]
+pub fn delete_items(project: &Project, clips: &[ClipId], segments: &[SegmentRef]) -> Project {
+    let next = if clips.is_empty() {
+        project.clone()
+    } else {
+        remove_clips(project, clips)
+    };
+    delete_segments(&next, segments)
 }
 
 /// Removes every blur block (the lane has no per-block selection type in the shared enum).
@@ -361,7 +390,7 @@ pub fn insert_blur_at(project: &Project, time: f64) -> (Project, BlurBlockId) {
     )
 }
 
-/// Adds a 3.0s camera fullscreen segment at `time` and returns its id.
+/// Adds a 4.0s camera fullscreen segment at `time` and returns its id.
 #[must_use]
 pub fn insert_camera_focus_at(project: &Project, time: f64) -> (Project, CameraFocusId) {
     let segment = crate::inspector::pure::create_camera_focus_segment(time.max(0.0));
@@ -369,7 +398,7 @@ pub fn insert_camera_focus_at(project: &Project, time: f64) -> (Project, CameraF
     (add_camera_focus(project, segment), id)
 }
 
-/// Adds a 3.0s camera fullscreen segment at `time`.
+/// Adds a 4.0s camera fullscreen segment at `time`.
 #[cfg(test)]
 #[must_use]
 pub fn add_camera_focus_at(project: &Project, time: f64) -> Project {
@@ -558,14 +587,16 @@ mod tests {
     fn camera_focus_blocks_move_trim_and_delete() {
         let project = add_camera_focus_at(&create_demo_project(), 2.0);
         let segment = project.camera_focus[0].clone();
-        assert_eq!((segment.start, segment.end), (2.0, 5.0));
+        assert_eq!((segment.start, segment.end), (2.0, 6.0));
+        assert_eq!(segment.transition_in, 0.85);
+        assert_eq!(segment.transition_out, 0.85);
         let target = SegmentRef::CameraFocus(segment.id.clone());
 
         let moved = move_segment(&project, &target, 8.0);
         assert_eq!(moved.camera_focus[0].start, 8.0);
         assert_eq!(
-            moved.camera_focus[0].end, 11.0,
-            "moving keeps the 3s length"
+            moved.camera_focus[0].end, 12.0,
+            "moving keeps the 4s length"
         );
 
         let trimmed = trim_segment(&moved, &target, Edge::End, 9.5);
@@ -581,6 +612,57 @@ mod tests {
             deleted.camera_focus.is_empty(),
             "Delete removes the segment"
         );
+    }
+
+    #[test]
+    fn deleting_items_removes_clips_and_every_lane_block_together() {
+        // The pure half of the marquee contract: one edit removes a clip plus a
+        // zoom, blur, camera-focus, caption and keystroke in a single project.
+        let mut project = add_zoom_at(&create_demo_project(), 1.0);
+        project = add_blur_at(&project, 2.0);
+        project = add_camera_focus_at(&project, 3.0);
+        project = add_caption_at(&project, 1.0);
+        project = add_keystroke_at(&project, 2.0);
+        let zoom_id = project.zooms.as_deref().expect("zooms")[0].id.clone();
+        let blur_id = project.blurs.as_deref().expect("blurs")[0].id.clone();
+        let focus_id = project.camera_focus[0].id.clone();
+        let caption_id = project.captions[0].id.clone();
+        let keystroke_id = project.keystrokes.as_deref().expect("keystrokes")[0]
+            .id
+            .clone();
+
+        let deleted = delete_items(
+            &project,
+            &[ClipId::from("clip-screen")],
+            &[
+                SegmentRef::Zoom(zoom_id),
+                SegmentRef::Blur(blur_id),
+                SegmentRef::CameraFocus(focus_id),
+                SegmentRef::Caption(caption_id),
+                SegmentRef::Keystroke(keystroke_id),
+            ],
+        );
+
+        assert!(
+            deleted.find_clip(&ClipId::from("clip-screen")).is_none(),
+            "the clip is gone"
+        );
+        assert!(
+            deleted.zooms.as_deref().unwrap_or_default().is_empty(),
+            "the zoom is gone"
+        );
+        assert!(
+            deleted.blurs.as_deref().unwrap_or_default().is_empty(),
+            "the blur is gone"
+        );
+        assert!(deleted.camera_focus.is_empty(), "the camera focus is gone");
+        assert!(deleted.captions.is_empty(), "the caption is gone");
+        assert!(
+            deleted.keystrokes.as_deref().unwrap_or_default().is_empty(),
+            "the keystroke is gone"
+        );
+        // Untouched clips survive the same edit.
+        assert!(deleted.find_clip(&ClipId::from("clip-webcam")).is_some());
     }
 
     #[test]

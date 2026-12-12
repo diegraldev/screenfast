@@ -56,6 +56,33 @@ struct CachedBind {
     group: wgpu::BindGroup,
 }
 
+/// Which layers one draw call paints.
+///
+/// The Lens post warp must never touch the webcam, so while it is active the
+/// compositor draws [`Self::NonWebcam`] layers, runs the post pass, then draws
+/// [`Self::Webcam`] layers on top. [`Self::All`] is the single-draw path used
+/// whenever the lens is inactive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LayerFilter {
+    /// Every layer, in scene order.
+    #[default]
+    All,
+    /// Only non-webcam layers (screen/video/etc.).
+    NonWebcam,
+    /// Only webcam layers.
+    Webcam,
+}
+
+impl LayerFilter {
+    fn matches(self, layer: &SceneLayer) -> bool {
+        match self {
+            Self::All => true,
+            Self::NonWebcam => !layer.is_webcam,
+            Self::Webcam => layer.is_webcam,
+        }
+    }
+}
+
 /// The layer pipeline plus its per-slot uniform buffers and bind group cache.
 pub(crate) struct LayerPass {
     pipeline: wgpu::RenderPipeline,
@@ -175,7 +202,11 @@ impl LayerPass {
         }
     }
 
-    /// Draws every visible layer in one render pass.
+    /// Draws the visible layers selected by `filter` in one render pass.
+    ///
+    /// Uniform buffers and bind groups stay indexed by the layer's position in
+    /// `layers`, so a filtered second draw (the webcam after the Lens post
+    /// pass) reuses the same slots without allocating.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(
         &mut self,
@@ -185,6 +216,7 @@ impl LayerPass {
         layers: &[SceneLayer],
         textures: &[Option<TextureHandle>],
         mattes: &[Option<MatteHandle>],
+        filter: LayerFilter,
         viewport: Viewport,
         width: u32,
         height: u32,
@@ -197,6 +229,9 @@ impl LayerPass {
         self.visible.clear();
 
         for (index, layer) in layers.iter().enumerate() {
+            if !filter.matches(layer) {
+                continue;
+            }
             let Some(texture) = textures.get(index).and_then(Option::as_ref) else {
                 continue;
             };
@@ -406,5 +441,25 @@ impl LayerPass {
                 pass.draw(0..4, 0..1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_filter_partitions_webcam_layers() {
+        let webcam = SceneLayer {
+            is_webcam: true,
+            ..SceneLayer::default()
+        };
+        let screen = SceneLayer::default();
+        assert!(LayerFilter::All.matches(&webcam));
+        assert!(LayerFilter::All.matches(&screen));
+        assert!(LayerFilter::NonWebcam.matches(&screen));
+        assert!(!LayerFilter::NonWebcam.matches(&webcam));
+        assert!(LayerFilter::Webcam.matches(&webcam));
+        assert!(!LayerFilter::Webcam.matches(&screen));
     }
 }

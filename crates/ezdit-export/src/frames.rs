@@ -28,44 +28,60 @@ pub struct FrameRequest {
     pub source_time: f64,
 }
 
-/// Stable request identity; source times are rounded to microseconds.
-#[must_use]
-pub fn frame_request_key(asset_id: &AssetId, source_time: f64) -> String {
+/// Source time rounded to microseconds, the identity unit for frame requests.
+#[allow(clippy::cast_possible_truncation)]
+fn request_micros(source_time: f64) -> i64 {
     let time = if source_time.abs() < 1e-9 {
         0.0
     } else {
         source_time
     };
-    #[allow(clippy::cast_possible_truncation)]
-    let micros = (time * 1_000_000.0).round() as i64;
-    format!("{}@{micros}", asset_id.as_str())
+    (time * 1_000_000.0).round() as i64
+}
+
+/// Stable request identity; source times are rounded to microseconds.
+#[must_use]
+pub fn frame_request_key(asset_id: &AssetId, source_time: f64) -> String {
+    format!("{}@{}", asset_id.as_str(), request_micros(source_time))
+}
+
+fn push_request(
+    requests: &mut Vec<FrameRequest>,
+    seen: &mut Vec<(AssetId, i64)>,
+    asset_id: &AssetId,
+    source_time: f64,
+) {
+    let micros = request_micros(source_time);
+    if seen.iter().any(|(id, at)| id == asset_id && *at == micros) {
+        return;
+    }
+    seen.push((asset_id.clone(), micros));
+    requests.push(FrameRequest {
+        asset_id: asset_id.clone(),
+        source_time,
+    });
 }
 
 /// Collects every frame a scene will sample.
+///
+/// Dedup is a linear scan: a scene samples a handful of layers, so this runs
+/// allocation-free after warm-up instead of building a hash map per frame.
 #[must_use]
 pub fn collect_scene_requests(scene: &Scene) -> Vec<FrameRequest> {
-    let mut seen = HashMap::new();
+    let mut requests = Vec::new();
+    let mut seen: Vec<(AssetId, i64)> = Vec::new();
     if let Some(asset_id) = scene.background.asset_id.as_ref() {
-        let key = frame_request_key(asset_id, scene.background.source_time);
-        seen.insert(
-            key,
-            FrameRequest {
-                asset_id: asset_id.clone(),
-                source_time: scene.background.source_time,
-            },
+        push_request(
+            &mut requests,
+            &mut seen,
+            asset_id,
+            scene.background.source_time,
         );
     }
     for layer in scene.active_layers() {
-        let key = frame_request_key(&layer.asset_id, layer.source_time);
-        seen.insert(
-            key,
-            FrameRequest {
-                asset_id: layer.asset_id.clone(),
-                source_time: layer.source_time,
-            },
-        );
+        push_request(&mut requests, &mut seen, &layer.asset_id, layer.source_time);
     }
-    seen.into_values().collect()
+    requests
 }
 
 /// What one priming pass requested and what it could not decode.
@@ -74,6 +90,42 @@ pub fn collect_scene_requests(scene: &Scene) -> Vec<FrameRequest> {
 pub struct PrimeReport {
     pub requests: usize,
     pub missing: usize,
+    /// Requests served by a lease retained from the previous frame because it
+    /// still covers the requested source time (up-sampled repeats): no media
+    /// call, no decode, no seek.
+    pub reused: usize,
+    /// Requests whose decode took longer than a cache hit ever should. A
+    /// cache hit is microseconds; a real (possibly seek + discard) decode is
+    /// milliseconds. The export loop uses this — not a whole-prime wall
+    /// clock — to decide the shared decoder was repositioned and the
+    /// prefetch scheduler must re-anchor.
+    pub slow_decodes: usize,
+}
+
+/// A `frame_lease` call slower than this decoded a frame rather than hitting
+/// the media cache outright.
+const SLOW_DECODE_MS: u64 = 2;
+
+/// Mirrors `ezdit_media::frame_math::frame_covers` (including its epsilon):
+/// does this lease's span cover `time`? Still-style leases with no duration
+/// only cover their exact timestamp.
+fn lease_covers(lease: &FrameLease, time: f64) -> bool {
+    if lease.duration > 1e-9 {
+        time >= lease.timestamp - 1e-4 && time < lease.timestamp + lease.duration + 1e-4
+    } else {
+        (time - lease.timestamp).abs() <= 1e-4
+    }
+}
+
+/// Strict half-open variant for prime reuse: an instant exactly at a frame's
+/// end belongs to the next frame, so the retained lease must not claim it
+/// (the media cache resolves the same boundary to the nearer frame).
+fn lease_covers_for_reuse(lease: &FrameLease, time: f64) -> bool {
+    if lease.duration > 1e-9 {
+        time >= lease.timestamp - 1e-4 && time < lease.timestamp + lease.duration
+    } else {
+        (time - lease.timestamp).abs() <= 1e-4
+    }
 }
 
 /// A frame cache sized to the current output frame.
@@ -97,8 +149,13 @@ impl<'a> ExportFrameSource<'a> {
     }
 
     /// Decodes the frames the scene needs, reusing its lease and key vectors.
+    ///
+    /// Leases from the previous frame are retained for the duration of this
+    /// call: an up-sampled repeat (a 30 fps source at 60 fps export) reuses
+    /// the covering lease instead of asking the media engine again, so the
+    /// repeat costs no decode and no seek. Leases the scene no longer
+    /// samples are pruned before returning.
     pub fn prime(&mut self, scene: &Scene) -> PrimeReport {
-        self.leases.clear();
         self.keys.clear();
         self.last_missing.clear();
         let mut report = PrimeReport::default();
@@ -108,6 +165,9 @@ impl<'a> ExportFrameSource<'a> {
         for layer in scene.active_layers() {
             self.prime_request(&layer.asset_id, layer.source_time, &mut report);
         }
+        let keys = std::mem::take(&mut self.keys);
+        self.leases.retain(|(key, _)| keys.iter().any(|k| k == key));
+        self.keys = keys;
         report
     }
 
@@ -116,10 +176,31 @@ impl<'a> ExportFrameSource<'a> {
         if self.keys.contains(&key) {
             return;
         }
+        // A retained lease that still covers this instant is the same source
+        // frame the previous output frame sampled: reuse it verbatim.
+        if let Some(lease) = self
+            .leases
+            .iter()
+            .find(|(_, lease)| {
+                lease.asset_id == *asset_id && lease_covers_for_reuse(lease, source_time)
+            })
+            .map(|(_, lease)| lease.clone())
+        {
+            self.keys.push(key.clone());
+            self.leases.push((key, lease));
+            report.reused += 1;
+            return;
+        }
         self.keys.push(key.clone());
         report.requests += 1;
+        let started = std::time::Instant::now();
         match self.media.frame_lease(asset_id, source_time) {
-            Ok(lease) => self.leases.push((key, lease)),
+            Ok(lease) => {
+                if started.elapsed().as_millis() > u128::from(SLOW_DECODE_MS) {
+                    report.slow_decodes += 1;
+                }
+                self.leases.push((key, lease));
+            }
             Err(error) => {
                 report.missing += 1;
                 let message = format!(
@@ -156,9 +237,15 @@ impl<'a> ExportFrameSource<'a> {
 
     fn lease(&self, asset: &AssetId, source_time: f64) -> Option<&FrameLease> {
         let key = frame_request_key(asset, source_time);
+        if let Some((_, lease)) = self.leases.iter().find(|(candidate, _)| *candidate == key) {
+            return Some(lease);
+        }
+        // Covering fallback: the newest lease whose span contains the instant
+        // (boundary-epsilon overlaps resolve to the later frame).
         self.leases
             .iter()
-            .find(|(candidate, _)| *candidate == key)
+            .filter(|(_, lease)| lease.asset_id == *asset && lease_covers(lease, source_time))
+            .max_by(|left, right| left.1.timestamp.total_cmp(&right.1.timestamp))
             .map(|(_, lease)| lease)
     }
 }
@@ -174,8 +261,15 @@ impl FrameSource for ExportFrameSource<'_> {
     }
 
     fn frame_key(&self, asset: &AssetId, source_time: f64) -> Option<u64> {
+        // Identity is the decoded frame's own timestamp, not the requested
+        // time: at 60 fps over a 30 fps source the same source frame is
+        // sampled at two different requested times and must keep one key, or
+        // the texture cache re-uploads identical planes every output frame.
+        let identity_time = self
+            .lease(asset, source_time)
+            .map_or(source_time, |lease| lease.timestamp);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        frame_request_key(asset, source_time).hash(&mut hasher);
+        frame_request_key(asset, identity_time).hash(&mut hasher);
         Some(hasher.finish())
     }
 }
@@ -314,6 +408,18 @@ impl PrefetchScheduler {
         self.assets.insert(asset.clone(), state);
         job
     }
+
+    /// Rewinds an asset's cursor to the start of a batch whose submission was
+    /// dropped (decode-ahead queue full), so the next observation re-emits
+    /// the same sequential run instead of skipping frames the decoder never
+    /// decoded ahead — the skip that used to force a seek on the next prime.
+    pub fn rewind(&mut self, job: &PrefetchJob) {
+        if let Some(state) = self.assets.get_mut(&job.asset_id)
+            && state.cursor > job.from
+        {
+            state.cursor = job.from;
+        }
+    }
 }
 
 fn effective_duration(lease_duration: f64, step_hint: Option<f64>, fallback_step: f64) -> f64 {
@@ -378,9 +484,10 @@ impl DecodeAheadWorker {
     }
 
     /// Queues one batch without blocking; returns `false` when the bounded
-    /// queue is full (the caller re-anchors and retries next frame).
-    pub fn submit(&self, job: PrefetchJob) -> bool {
-        match self.tx.try_send(job) {
+    /// queue is full (the caller rewinds the scheduler cursor and retries
+    /// next frame).
+    pub fn submit(&self, job: &PrefetchJob) -> bool {
+        match self.tx.try_send(job.clone()) {
             Ok(()) => {
                 self.submitted.fetch_add(1, Ordering::SeqCst);
                 true
@@ -391,10 +498,11 @@ impl DecodeAheadWorker {
 
     /// Waits until every submitted batch has finished decoding. Used after a
     /// priming miss re-anchored the scheduler, so the next batch resumes
-    /// from a known decoder position instead of racing queued work.
+    /// from a known decoder position instead of racing queued work. Parks in
+    /// 1 ms slices: a yield-spin here burns a core the decoder threads need.
     pub fn wait_idle(&self) {
         while self.completed.load(Ordering::SeqCst) < self.submitted.load(Ordering::SeqCst) {
-            std::thread::yield_now();
+            std::thread::park_timeout(std::time::Duration::from_millis(1));
         }
     }
 }
@@ -527,5 +635,141 @@ mod tests {
         // Initial lookahead batch plus one batch per new source frame —
         // never a backward-seeking submission.
         assert_eq!(jobs, 3);
+    }
+
+    #[test]
+    fn scheduler_rewind_reissues_a_dropped_batch() {
+        let asset = AssetId::from("screen");
+        let step = 1.0 / 60.0;
+        let mut scheduler = PrefetchScheduler::new(2);
+        let dropped = scheduler
+            .observe(&asset, 0.0, step, 0.0, step)
+            .expect("initial batch");
+        // The submission was dropped (queue full): rewind and the same
+        // sequential batch is emitted again instead of being skipped.
+        scheduler.rewind(&dropped);
+        let retried = scheduler
+            .observe(&asset, 0.0, step, 0.0, step)
+            .expect("re-emitted batch");
+        assert_eq!(retried, dropped);
+    }
+
+    #[test]
+    fn decode_ahead_submit_reports_a_full_queue() {
+        let (worker, _jobs) = DecodeAheadWorker::channel();
+        let job = PrefetchJob {
+            asset_id: AssetId::from("screen"),
+            from: 0.0,
+            count: 1,
+        };
+        for _ in 0..DECODE_AHEAD_QUEUE {
+            assert!(worker.submit(&job));
+        }
+        assert!(!worker.submit(&job), "a full queue drops without blocking");
+    }
+
+    /// A 30 fps source behind the export seam: every request is answered with
+    /// the covering source frame, and calls are counted.
+    struct CountingMedia {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ExportMedia for CountingMedia {
+        fn frame_lease(
+            &self,
+            asset: &AssetId,
+            source_time: f64,
+        ) -> Result<FrameLease, ezdit_media::MediaError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let step = 1.0 / 30.0;
+            let timestamp = (source_time / step).floor() * step;
+            Ok(FrameLease {
+                asset_id: asset.clone(),
+                timestamp,
+                duration: step,
+                exact: true,
+                pixels: Arc::new(FramePixels::Rgba8 {
+                    width: 2,
+                    height: 2,
+                    pixels: vec![7; 16],
+                }),
+                color: ezdit_media::ColorInfo::default(),
+            })
+        }
+
+        fn decode_audio(
+            &self,
+            _asset: &AssetId,
+            _options: &ezdit_media::AudioDecodeOptions,
+        ) -> Result<ezdit_media::AudioBuffer, ezdit_media::MediaError> {
+            Err(ezdit_media::MediaError::NoAudio {
+                name: "counting".to_owned(),
+            })
+        }
+
+        fn prefetch(
+            &self,
+            _asset: &AssetId,
+            _from: f64,
+            _frames: usize,
+        ) -> Result<(), ezdit_media::MediaError> {
+            Ok(())
+        }
+    }
+
+    fn scene_at(asset: &AssetId, source_time: f64) -> Scene {
+        Scene {
+            width: 100,
+            height: 100,
+            time: source_time,
+            background: SceneBackground::default(),
+            layers: vec![SceneLayer {
+                asset_id: asset.clone(),
+                source_time,
+                ..SceneLayer::default()
+            }],
+            layer_count: 1,
+            blackout: 0.0,
+            motion_blur: 0.0,
+            cursor_enabled: false,
+            camera: Camera::identity(),
+            spotlight: Default::default(),
+            lens: Default::default(),
+        }
+    }
+
+    #[test]
+    fn upsampled_export_primes_reuse_each_source_frame_once() {
+        // 60 fps export over a 30 fps/VFR-style source: six output primes
+        // sample three source frames. The media seam must be asked once per
+        // source frame (never re-decoded on a repeat), and the frame
+        // identity the texture cache keys on must stay constant across the
+        // repeats of one source frame.
+        let asset = AssetId::from("screen");
+        let media = CountingMedia {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut source = ExportFrameSource::new(&media);
+        let mut keys = Vec::new();
+        for index in 0..6_u64 {
+            let time = index as f64 / 60.0;
+            let report = source.prime(&scene_at(&asset, time));
+            assert_eq!(report.missing, 0);
+            keys.push(source.frame_key(&asset, time).expect("primed key"));
+            assert!(
+                source.frame(&asset, time).is_some(),
+                "frame available at {time}"
+            );
+        }
+        assert_eq!(
+            media.calls.load(Ordering::SeqCst),
+            3,
+            "one media call per distinct source frame"
+        );
+        assert_eq!(keys[0], keys[1], "first source frame keeps one identity");
+        assert_eq!(keys[2], keys[3], "second source frame keeps one identity");
+        assert_eq!(keys[4], keys[5], "third source frame keeps one identity");
+        assert_ne!(keys[0], keys[2]);
+        assert_ne!(keys[2], keys[4]);
     }
 }

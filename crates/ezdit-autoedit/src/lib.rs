@@ -32,9 +32,10 @@ pub use camera::{
 };
 pub use click_effects::{ClickEffectOptions, build_click_effects};
 pub use cursor::{
-    CursorBlurOptions, CursorOptions, CursorOverlay, CursorOverlayOptions, build_cursor_path,
-    cursor_appearance, cursor_appearance_size, cursor_motion_blur, cursor_motion_blur_into,
-    cursor_shape_at, sample_cursor, sample_cursor_value,
+    CursorBlurOptions, CursorOptions, CursorOverlay, CursorOverlayOptions,
+    DEFAULT_CURSOR_IDLE_HIDE_SECS, build_cursor_path, cursor_appearance, cursor_appearance_size,
+    cursor_motion_blur, cursor_motion_blur_into, cursor_shape_at, sample_cursor,
+    sample_cursor_value,
 };
 pub use idle_speedup::{
     SpeechRange, SpeedupOptions, VadOptions, create_speed_map, detect_speech_ranges,
@@ -47,8 +48,8 @@ pub use keystrokes::{
     describe_modifiers, describe_modifiers_for, normalize_chip, plan_keystroke_blocks,
 };
 pub use reframe::{
-    REFRAME_DAMPING, REFRAME_MASS, REFRAME_STIFFNESS, ReframeOptions, plan_reframe, reframe_rect,
-    reframe_size, sample_reframe,
+    REFRAME_DAMPING, REFRAME_MASS, REFRAME_STIFFNESS, ReframeOptions, fit_bounds_inside,
+    plan_reframe, reframe_bounds_for_canvas, reframe_rect, reframe_size, sample_reframe,
 };
 pub use sfx::{
     ClickSfxHit, SFX_CLICK_ASSET_ID, SFX_CLICK_SECONDS, SFX_DEFAULT_GAIN, SFX_KEYS_TRACK_ID,

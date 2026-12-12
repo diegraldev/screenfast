@@ -181,7 +181,8 @@ pub fn model_status_card<S: 'static>(
                         .child(
                             text(label.to_string())
                                 .font(TextStyle::new(11.5, 520.0))
-                                .color(p.ink),
+                                .color(p.ink)
+                                .truncate(),
                         )
                         .child(ui::badge(badge, tone)),
                 )
@@ -191,7 +192,8 @@ pub fn model_status_card<S: 'static>(
                         ModelStatus::detail,
                     ))
                     .font(TextStyle::new(10.0, 430.0))
-                    .color(p.faint),
+                    .color(p.faint)
+                    .wrap(),
                 ),
         );
 
@@ -245,6 +247,8 @@ pub fn model_status_card<S: 'static>(
                             text(progress.message.clone())
                                 .font(TextStyle::new(10.0, 430.0))
                                 .color(p.muted)
+                                .grow(1.0)
+                                .min_w(0.0)
                                 .truncate(),
                         )
                         .child(

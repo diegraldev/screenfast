@@ -3,9 +3,7 @@
 use ezdit_editor::timeline_math::{
     LABEL_WIDTH as LANE_LABEL_WIDTH, RULER_HEIGHT, TIMELINE_TOOLBAR_HEIGHT,
 };
-use ezdit_editor::{
-    TrackLayout, TrackLayoutRow, build_ticks, clip_intersects_range, timeline_density,
-};
+use ezdit_editor::{TrackLayout, TrackLayoutRow, build_ticks, clip_intersects_range};
 use ezdit_model::TrackKind;
 use rune::tok::TextStyle;
 use rune::{El, col, el, row, text};
@@ -225,6 +223,7 @@ pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
     let top = layout.effects_top - scroll_top;
     let label = row()
         .grow(1.0)
+        .min_w(0.0)
         .items_center()
         .gap(6.0)
         .child(rune::icon(&icons::Sparkles, 12.0).color(p.accent_blur))
@@ -316,6 +315,7 @@ pub(super) fn strip_lane(
     };
     let label = row()
         .grow(1.0)
+        .min_w(0.0)
         .items_center()
         .gap(6.0)
         .child(el().size(4.0, 12.0).radius(2.0).fill(strip_tone))
@@ -355,6 +355,8 @@ fn track_header(
             text(name.to_owned())
                 .font(TextStyle::new(10.5, 500.0))
                 .color(if locked { p.ghost } else { p.muted })
+                .grow(1.0)
+                .min_w(0.0)
                 .truncate(),
         )
         .child(el().grow(1.0))
@@ -531,22 +533,6 @@ pub(super) fn sfx_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64) 
     )
 }
 
-/// The thin divider between the video and audio groups.
-pub(super) fn divider_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> El {
-    let p = palette();
-    let top = layout.divider_top - scroll_top;
-    let height = ezdit_editor::density_metrics(density(app.timeline_h)).divider;
-    let label = row().grow(1.0).child(el().h(1.0).w_full().fill(p.line));
-    lane(
-        app,
-        "timeline/divider".to_owned(),
-        top,
-        height,
-        label,
-        vec![el().absolute(0.0, 0.0).w_full().h_full().fill(p.panel)],
-    )
-}
-
 /// The unified TEXT lane: captions (sky-cyan) and keystrokes (gold) share one lane,
 /// packed into sub-rows so overlapping blocks never obscure each other.
 pub(super) fn text_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> El {
@@ -556,6 +542,7 @@ pub(super) fn text_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> El 
     let top = layout.captions_top - scroll_top;
     let label = row()
         .grow(1.0)
+        .min_w(0.0)
         .items_center()
         .gap(6.0)
         .child(rune::icon(&icons::Captions, 12.0).color(p.accent_caption))
@@ -662,7 +649,7 @@ pub(super) fn add_menu_popover(app: &App) -> Option<El> {
                     "timeline/add-menu/camera-focus".to_owned(),
                     &icons::Maximize,
                     "Add Camera Fullscreen",
-                    "3.0s",
+                    "4.0s",
                     "",
                     false,
                     |s: &mut App| {
@@ -719,10 +706,4 @@ pub(super) fn add_menu_popover(app: &App) -> Option<El> {
         |s: &mut App| s.timeline.add_menu = None,
         content,
     )
-}
-
-/// The density used by the lane stack for a panel height.
-#[must_use]
-pub fn density(panel_height: f32) -> ezdit_editor::TimelineDensityName {
-    timeline_density(f64::from(panel_height) - TIMELINE_TOOLBAR_HEIGHT - RULER_HEIGHT)
 }

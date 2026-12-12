@@ -1144,6 +1144,8 @@ fn downloading_body(state: &YoutubeState) -> El {
                 text(state.message.clone())
                     .font(TextStyle::new(11.5, 500.0))
                     .color(p.ink)
+                    .grow(1.0)
+                    .min_w(0.0)
                     .truncate(),
             ),
     );
@@ -1229,6 +1231,8 @@ pub fn floating_view<S: 'static>(
                     })
                     .font(TextStyle::new(11.5, 560.0))
                     .color(p.ink)
+                    .grow(1.0)
+                    .min_w(0.0)
                     .truncate(),
                 ),
         );
@@ -1264,7 +1268,8 @@ pub fn floating_view<S: 'static>(
         card = card.child(
             text("Starting yt-dlp…")
                 .font(TextStyle::new(10.5, 430.0))
-                .color(p.faint),
+                .color(p.faint)
+                .wrap(),
         );
     }
 

@@ -18,6 +18,17 @@ pub const IMAGE_CLIP_DURATION: f64 = 5.0;
 pub const AUDIO_CLIP_DURATION: f64 = 10.0;
 /// Default video clip length.
 pub const VIDEO_CLIP_DURATION: f64 = 10.0;
+/// Tier 1 — voice / mic volume (100%): webcam clips carry the microphone at
+/// full level, as do standalone mic recordings and voiceover clips.
+pub const VOICE_VOLUME: f64 = 1.0;
+/// Tier 2 — system audio & SFX volume (60%): screen clips carry system
+/// audio underneath the voice, as do standalone system-audio recordings
+/// and generated click/typing SFX clips.
+pub const SYSTEM_AUDIO_VOLUME: f64 = 0.60;
+/// Tier 3 — user-imported audio / music volume (22%): a standalone audio
+/// file the user dropped onto a track sits quietly under everything else
+/// until they raise it with the volume slider.
+pub const IMPORTED_AUDIO_VOLUME: f64 = 0.22;
 /// Inset left around a freshly placed clip, as a fraction of each canvas axis.
 /// 2.5% per side (48 px on a 1920-wide canvas) keeps a tasteful frame without
 /// shrinking recordings behind a wide band of background.
@@ -47,6 +58,14 @@ pub struct PlacementAsset {
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// Starting clip volume when the source is not a plain import: a
+    /// recording's mic/system lines and voiceover takes share the audio
+    /// clip kind with imported music, so the caller that knows the source
+    /// states the tier volume explicitly. `None` (a plain import) uses
+    /// [`default_volume_for_clip_kind`]. The inspector volume slider stays
+    /// editable either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f64>,
 }
 
 /// Placement options.
@@ -103,6 +122,30 @@ pub fn clip_kind_for_asset(asset: &PlacementAsset) -> ClipKind {
         MediaKind::Image => ClipKind::Image,
         MediaKind::Audio => ClipKind::Audio,
         MediaKind::Video => ClipKind::Video,
+    }
+}
+
+/// Starting volume for a freshly placed clip, by clip kind — the automatic
+/// three-tier audio hierarchy, applied at placement so a take (or an
+/// import) sounds balanced out of the box:
+///
+/// - [`ClipKind::Webcam`] (embedded mic) → tier 1, [`VOICE_VOLUME`].
+/// - [`ClipKind::Screen`] (embedded system audio) → tier 2,
+///   [`SYSTEM_AUDIO_VOLUME`].
+/// - [`ClipKind::Audio`] (a standalone imported file) → tier 3,
+///   [`IMPORTED_AUDIO_VOLUME`]; recording and voiceover callers pass their
+///   tier explicitly through [`PlacementAsset::volume`] instead.
+/// - everything else keeps full volume.
+///
+/// Only the starting point: the inspector volume slider can always move a
+/// clip off its tier.
+#[must_use]
+pub fn default_volume_for_clip_kind(kind: ClipKind) -> f64 {
+    match kind {
+        ClipKind::Webcam => VOICE_VOLUME,
+        ClipKind::Screen => SYSTEM_AUDIO_VOLUME,
+        ClipKind::Audio => IMPORTED_AUDIO_VOLUME,
+        ClipKind::Video | ClipKind::Image => VOICE_VOLUME,
     }
 }
 
@@ -201,7 +244,7 @@ pub fn create_clip_for_asset(
 ) -> Clip {
     let kind = clip_kind_for_asset(asset);
     let duration = MIN_DURATION.max(duration_for_asset(asset));
-    let is_audio = kind == ClipKind::Audio;
+    let has_audio_fade = kind != ClipKind::Image;
     Clip {
         id: ClipId::from(new_uuid()),
         name: if asset.name.is_empty() {
@@ -216,14 +259,17 @@ pub fn create_clip_for_asset(
         media_id: Some(asset.id.clone()),
         transform: default_transform(kind, &options.canvas, asset.width.zip(asset.height)),
         keyframes: ClipKeyframes::default(),
-        volume: 1.0,
-        fade_in: if is_audio {
-            (duration / 2.0).min(0.15)
+        volume: asset
+            .volume
+            .filter(|volume| volume.is_finite())
+            .unwrap_or_else(|| default_volume_for_clip_kind(kind)),
+        fade_in: if has_audio_fade {
+            (duration * 0.2).min(0.15)
         } else {
             0.0
         },
-        fade_out: if is_audio {
-            (duration / 2.0).min(0.15)
+        fade_out: if has_audio_fade {
+            (duration * 0.25).min(0.30)
         } else {
             0.0
         },
@@ -419,6 +465,66 @@ mod tests {
     }
 
     #[test]
+    fn fresh_clips_start_at_their_audio_tier_volume() {
+        // Tier 1 voice/mic, tier 2 system audio, tier 3 imported music.
+        assert!((default_volume_for_clip_kind(ClipKind::Webcam) - VOICE_VOLUME).abs() < 1e-12);
+        assert!(
+            (default_volume_for_clip_kind(ClipKind::Screen) - SYSTEM_AUDIO_VOLUME).abs() < 1e-12
+        );
+        assert!(
+            (default_volume_for_clip_kind(ClipKind::Audio) - IMPORTED_AUDIO_VOLUME).abs() < 1e-12
+        );
+        assert!((VOICE_VOLUME - 1.0).abs() < 1e-12);
+        assert!((SYSTEM_AUDIO_VOLUME - 0.60).abs() < 1e-12);
+        assert!((IMPORTED_AUDIO_VOLUME - 0.22).abs() < 1e-12);
+
+        let canvas = ezdit_model::Canvas::default();
+        let make = |kind: MediaKind, clip_kind: Option<ClipKind>, volume: Option<f64>| {
+            create_clip_for_asset(
+                &PlacementAsset {
+                    id: AssetId::from("asset"),
+                    name: "asset".into(),
+                    kind,
+                    clip_kind,
+                    duration: Some(4.0),
+                    start_offset: 0.0,
+                    width: None,
+                    height: None,
+                    volume,
+                },
+                &PlacementOptions {
+                    at: 0.0,
+                    canvas,
+                    track_id: None,
+                },
+                0.0,
+            )
+            .volume
+        };
+        // A plain import: imported audio lands at tier 3, imported video at full volume.
+        assert!((make(MediaKind::Audio, None, None) - 0.22).abs() < 1e-12);
+        assert!((make(MediaKind::Video, None, None) - 1.0).abs() < 1e-12);
+        // Recording sources carry their tier explicitly, overriding the kind default:
+        // a standalone mic is tier 1 even though it places as an audio clip.
+        assert!(
+            (make(MediaKind::Audio, Some(ClipKind::Audio), Some(VOICE_VOLUME)) - 1.0).abs() < 1e-12
+        );
+        assert!(
+            (make(
+                MediaKind::Audio,
+                Some(ClipKind::Audio),
+                Some(SYSTEM_AUDIO_VOLUME)
+            ) - 0.60)
+                .abs()
+                < 1e-12
+        );
+        assert!((make(MediaKind::Video, Some(ClipKind::Screen), None) - 0.60).abs() < 1e-12);
+        assert!((make(MediaKind::Video, Some(ClipKind::Webcam), None) - 1.0).abs() < 1e-12);
+        // A non-finite override never lands on the timeline.
+        assert!((make(MediaKind::Audio, None, Some(f64::NAN)) - 0.22).abs() < 1e-12);
+    }
+
+    #[test]
     fn a_late_starting_source_is_placed_at_its_offset() {
         // A webcam whose first frame arrived a second after the take started must land one
         // second into the timeline, not on top of the screen/mic clips it would lip-sync
@@ -433,6 +539,7 @@ mod tests {
             start_offset: 1.25,
             width: Some(1280),
             height: Some(720),
+            volume: None,
         };
         let placed = insert_media_asset(
             &project,

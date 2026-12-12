@@ -1692,10 +1692,10 @@ impl ZoomSegment {
 }
 
 /// Default ramp length (seconds) for a camera fullscreen transition on each side.
-pub const DEFAULT_CAMERA_FOCUS_TRANSITION: f64 = 0.45;
+pub const DEFAULT_CAMERA_FOCUS_TRANSITION: f64 = 0.85;
 
 /// Default segment length (seconds) for a newly added camera fullscreen segment.
-pub const DEFAULT_CAMERA_FOCUS_DURATION: f64 = 3.0;
+pub const DEFAULT_CAMERA_FOCUS_DURATION: f64 = 4.0;
 
 const fn default_camera_focus_transition() -> f64 {
     DEFAULT_CAMERA_FOCUS_TRANSITION
@@ -1704,8 +1704,9 @@ const fn default_camera_focus_transition() -> f64 {
 /// A camera fullscreen / spotlight segment on the Effects lane.
 ///
 /// While the playhead is inside `[start, end)` the webcam layer expands from its
-/// authored picture-in-picture rect to full canvas (and back), while the screen
-/// layers shrink and fade behind it. `transitionIn`/`transitionOut` are the ramp
+/// authored picture-in-picture rect into the screen layer's exact rect (margins
+/// and corner radius included) and back, while the screen layers shrink and fade
+/// behind it. `transitionIn`/`transitionOut` are the ramp
 /// lengths in seconds; the scene clamps them proportionally when they overlap.
 #[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2078,7 +2079,7 @@ mod tests {
                 .expect("old project parses");
         assert!(legacy.camera_focus.is_empty());
 
-        // Missing transition fields default to 0.45s on each side.
+        // Missing transition fields default to 0.85s on each side.
         let segment: CameraFocusSegment = serde_json::from_value(serde_json::json!({
             "id": "cf1", "start": 2.0, "end": 5.0
         }))

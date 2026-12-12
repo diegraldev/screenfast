@@ -205,6 +205,7 @@ pub fn item<S: Host>(state: &S, chip: &KeystrokeChip, _clip: Option<&ezdit_model
         .items_center()
         .child(
             el().grow(1.0)
+                .min_w(0.0)
                 .h(28.0)
                 .px(7.0)
                 .radius(5.0)
@@ -234,45 +235,6 @@ pub fn item<S: Host>(state: &S, chip: &KeystrokeChip, _clip: Option<&ezdit_model
             .opacity(if changed { 1.0 } else { 0.45 }),
         );
 
-    let start_id = active.id.clone();
-    let start = widgets::scrub(
-        state,
-        "keys/start",
-        "Start",
-        active.start,
-        0.0,
-        3600.0,
-        0.01,
-        "s",
-        move |s, value| {
-            let mut next = s.project().keystrokes.clone().unwrap_or_default();
-            if let Some(block) = next.iter_mut().find(|block| block.id == start_id) {
-                let shift = value - block.start;
-                block.start = value.max(0.0);
-                block.end = (block.end + shift).max(block.start + 0.1);
-            }
-            s.set_keystrokes("Keystroke start", next);
-        },
-    );
-    let end_id = active.id.clone();
-    let end = widgets::scrub(
-        state,
-        "keys/end",
-        "End",
-        active.end,
-        active.start + 0.1,
-        3600.0,
-        0.01,
-        "s",
-        move |s, value| {
-            let mut next = s.project().keystrokes.clone().unwrap_or_default();
-            if let Some(block) = next.iter_mut().find(|block| block.id == end_id) {
-                block.end = value.max(block.start + 0.1);
-            }
-            s.set_keystrokes("Keystroke end", next);
-        },
-    );
-
     let remove_id = active.id.clone();
     let remove = move |s: &mut S| {
         let mut next = s.project().keystrokes.clone().unwrap_or_default();
@@ -294,7 +256,9 @@ pub fn item<S: Host>(state: &S, chip: &KeystrokeChip, _clip: Option<&ezdit_model
                 .gap(8.0)
                 .child(crate::ui::section_label("KEY / SHORTCUT"))
                 .child(text_row)
-                .child(widgets::pair(start, end))
+                .child(widgets::note(
+                    "Drag this chip on the timeline to move it and its edges to retime it.",
+                ))
                 .child(widgets::action(
                     state,
                     "Delete keystroke",

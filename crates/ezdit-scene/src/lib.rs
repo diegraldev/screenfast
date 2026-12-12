@@ -39,12 +39,13 @@ pub use keystrokes::{
     layout_keystroke_chips, resolve_keystroke_style,
 };
 pub use layout::{
-    CAMERA_FOCUS_SCREEN_SCALE, CameraResolution, CrossfadeWindow, MaskResolution, UvRect,
-    ZoomSpotlightSample, apply_camera_focus, background_preset_index, camera_focus_weight,
-    camera_focus_weight_at, clip_alpha_at, clip_blackout_at, crossfade_duration, crossfade_window,
-    device_frame_index, fit_cover_uv, frame_pad_for, mask_kind_index, padding_scale,
-    project_tilt_point, project_tilt_point_with_roll, select_camera_clip, write_cover_uv,
-    write_lens, write_mask_resolution, write_scene_layer_placement, write_spotlight,
+    CAMERA_FOCUS_FALLBACK_RADIUS, CAMERA_FOCUS_SCREEN_SCALE, CameraFocusTarget, CameraResolution,
+    CrossfadeWindow, MaskResolution, UvRect, ZoomSpotlightSample, apply_camera_focus,
+    background_preset_index, camera_focus_weight, camera_focus_weight_at, clip_alpha_at,
+    clip_blackout_at, crossfade_duration, crossfade_window, device_frame_index, fit_cover_uv,
+    frame_pad_for, mask_kind_index, padding_scale, project_tilt_point,
+    project_tilt_point_with_roll, select_camera_clip, write_cover_uv, write_lens,
+    write_mask_resolution, write_scene_layer_placement, write_spotlight,
 };
 
 /// Screen-space camera driven by timeline keyframes or auto-edit zoom blocks.
@@ -112,6 +113,10 @@ fn is_zero_f64(value: &f64) -> bool {
 
 fn is_one_f64(value: &f64) -> bool {
     *value == 1.0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const fn default_bg_scale() -> f64 {
@@ -217,6 +222,10 @@ pub struct SceneLayer {
     pub background_blur: bool,
     /// Background blur strength in `0..=1`.
     pub background_blur_strength: f64,
+    /// `true` for webcam clips: pinned to canvas coordinates and exempt from
+    /// the Lens post warp, which the compositor applies before drawing them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_webcam: bool,
     pub cursor_style: CursorStyle,
     pub cursor_size: f64,
     /// Perspective pitch in radians about the layer centre; `0` = flat.
@@ -274,6 +283,7 @@ impl Default for SceneLayer {
             matte_softness: 0.35,
             background_blur: false,
             background_blur_strength: 0.5,
+            is_webcam: false,
             cursor_style: CursorStyle::Precise,
             cursor_size: 1.0,
             tilt_x: 0.0,
@@ -609,66 +619,91 @@ impl SceneBuilder {
         } else {
             0.0
         };
+        // The camera morphs into the screen layer's exact rendered rect (and
+        // radius and mask; its shadow is not copied — the webcam's fades to
+        // 0), resolved before any layer is faded so the target is the space
+        // the screen occupied at this instant.
+        let focus_target = if focus_weight > 0.0 {
+            Some(layout::resolve_camera_focus_target(
+                project,
+                time,
+                source.map(|clip| &clip.id),
+                &scene.camera,
+            ))
+        } else {
+            None
+        };
 
         let padding = project.background.padding;
         let mut count = 0usize;
         // Track order is top-most first; draw bottom-most first for correct alpha.
-        for track in project.tracks.iter().rev() {
-            if track.kind != ezdit_model::TrackKind::Video || track.muted {
-                continue;
-            }
-            for clip in &track.clips {
-                if clip.kind == ezdit_model::ClipKind::Audio {
+        // Webcam clips are emitted in a second pass after every screen/video
+        // clip, so the camera ALWAYS renders on top of the screen/video
+        // layers regardless of which track it sits on. Relative track order
+        // is preserved within each pass.
+        for webcam_pass in [false, true] {
+            for track in project.tracks.iter().rev() {
+                if track.kind != ezdit_model::TrackKind::Video || track.muted {
                     continue;
                 }
-                let alpha = layout::clip_alpha_at(track, clip, time);
-                if alpha <= 0.0 {
-                    continue;
-                }
-                let use_keyframes = source.is_none_or(|source| source.id != clip.id);
-                let layer = layer_slot(&mut scene.layers, count);
-                // At the exact end of the last clip on the track, sample just inside the
-                // clip so the held final frame resolves to a real source frame instead of
-                // a source time at/past the end of the media.
-                let layer_time = layout::held_end_sample_time(track, clip, time).unwrap_or(time);
-                layout::write_layer(
-                    layer,
-                    clip,
-                    layer_time,
-                    use_keyframes,
-                    padding,
-                    &scene.camera,
-                    canvas_width,
-                    canvas_height,
-                    &mut self.mask_scratch,
-                    // The webcam bubble is pinned to canvas coordinates: screen zoom and pan
-                    // never move, scale or crop it.
-                    clip.kind != ezdit_model::ClipKind::Webcam,
-                );
-                layer.opacity = math::clamp(layer.opacity * alpha, 0.0, 1.0);
-                if focus_weight > 0.0 {
-                    layout::apply_camera_focus(
+                for clip in &track.clips {
+                    if clip.kind == ezdit_model::ClipKind::Audio {
+                        continue;
+                    }
+                    if (clip.kind == ezdit_model::ClipKind::Webcam) != webcam_pass {
+                        continue;
+                    }
+                    let alpha = layout::clip_alpha_at(track, clip, time);
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    let use_keyframes = source.is_none_or(|source| source.id != clip.id);
+                    let layer = layer_slot(&mut scene.layers, count);
+                    // At the exact end of the last clip on the track, sample just inside the
+                    // clip so the held final frame resolves to a real source frame instead of
+                    // a source time at/past the end of the media.
+                    let layer_time =
+                        layout::held_end_sample_time(track, clip, time).unwrap_or(time);
+                    layout::write_layer(
                         layer,
-                        clip.kind == ezdit_model::ClipKind::Webcam,
-                        focus_weight,
+                        clip,
+                        layer_time,
+                        use_keyframes,
+                        padding,
+                        &scene.camera,
                         canvas_width,
                         canvas_height,
+                        &mut self.mask_scratch,
+                        // The webcam bubble is pinned to canvas coordinates: screen zoom and pan
+                        // never move, scale or crop it.
+                        clip.kind != ezdit_model::ClipKind::Webcam,
                     );
+                    layer.opacity = math::clamp(layer.opacity * alpha, 0.0, 1.0);
+                    if let Some(target) = &focus_target {
+                        layout::apply_camera_focus(
+                            layer,
+                            clip.kind == ezdit_model::ClipKind::Webcam,
+                            focus_weight,
+                            canvas_width,
+                            canvas_height,
+                            target,
+                        );
+                    }
+                    if layer.opacity <= 0.0 {
+                        continue;
+                    }
+                    if clip.effects.cursor_visible() {
+                        scene.cursor_enabled = true;
+                    }
+                    scene.blackout = scene
+                        .blackout
+                        .max(layout::clip_blackout_at(track, clip, time));
+                    scene.motion_blur =
+                        scene
+                            .motion_blur
+                            .max(math::clamp(clip.effects.motion_blur, 0.0, 1.0));
+                    count += 1;
                 }
-                if layer.opacity <= 0.0 {
-                    continue;
-                }
-                if clip.effects.cursor_visible() {
-                    scene.cursor_enabled = true;
-                }
-                scene.blackout = scene
-                    .blackout
-                    .max(layout::clip_blackout_at(track, clip, time));
-                scene.motion_blur =
-                    scene
-                        .motion_blur
-                        .max(math::clamp(clip.effects.motion_blur, 0.0, 1.0));
-                count += 1;
             }
         }
 
@@ -1199,6 +1234,43 @@ mod tests {
     }
 
     #[test]
+    fn webcam_renders_on_top_even_when_its_track_is_below_the_screen_track() {
+        use ezdit_model::{ClipKind, Track, TrackKind};
+        // Track order is top-most first: the screen track sits ABove the webcam
+        // track, so a plain bottom-to-top pass would draw the webcam first and
+        // bury it under the screen. The two-pass build must still emit the
+        // webcam layer AFTER (on top of) the screen layer.
+        let mut project = screen_project(full_transform());
+        let mut webcam = project.tracks[0].clips[0].clone();
+        webcam.id = ClipId::from("clip-webcam");
+        webcam.kind = ClipKind::Webcam;
+        webcam.effects = ezdit_model::ClipEffects::default();
+        project.tracks.push(Track {
+            id: "track-webcam".into(),
+            kind: TrackKind::Video,
+            name: "Webcam".into(),
+            muted: false,
+            locked: false,
+            clips: vec![webcam],
+            extra: serde_json::Map::new(),
+        });
+
+        let scene = build_scene(&project, 5.0, &BuildSceneOptions::default());
+        let ids: Vec<&str> = scene
+            .active_layers()
+            .iter()
+            .map(|layer| layer.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["clip-screen", "clip-webcam"],
+            "webcam layer is emitted after (on top of) the screen layer"
+        );
+        assert!(scene.active_layers()[1].is_webcam);
+        assert!(!scene.active_layers()[0].is_webcam);
+    }
+
+    #[test]
     fn zoom_dynamics_propagate_distinctly_into_scene() {
         use ezdit_model::ZoomEffect;
         let project = screen_project(full_transform());
@@ -1311,6 +1383,24 @@ mod tests {
             TrackKind,
         };
         let mut project = screen_project(full_transform());
+        // The screen sits inside the canvas background with its own margins,
+        // corner radius and shadow: the camera must morph into exactly this
+        // rect, not the raw canvas.
+        project.tracks[0].clips[0].transform = ezdit_model::Transform {
+            x: 192.0,
+            y: 108.0,
+            width: 1536.0,
+            height: 864.0,
+            scale: 1.0,
+            rotation: 0.0,
+            opacity: 1.0,
+            radius: 24.0,
+        };
+        project.tracks[0].clips[0].shadow = Some(Shadow {
+            opacity: Some(0.5),
+            blur: Some(60.0),
+            offset_y: Some(12.0),
+        });
         let mut webcam = project.tracks[0].clips[0].clone();
         webcam.id = ClipId::from("clip-webcam");
         webcam.kind = ezdit_model::ClipKind::Webcam;
@@ -1445,58 +1535,83 @@ mod tests {
             "shape transitions are not evaluated"
         );
 
-        // p = 0.5 halfway in: the camera is halfway to fullscreen (rect, radius,
-        // mask morph and shadow all halfway) and the screen has shrunk toward
-        // the canvas centre and faded to half opacity.
+        // p = 0.5 halfway in: the camera is halfway from its PiP rect to the
+        // screen's exact rect (position, size, radius and mask morph all
+        // halfway; its own shadow faded by `(1 - p)`, never the screen's) and
+        // the screen has shrunk toward the canvas centre
+        // (1.0 -> 0.98 at p = 0.5) and faded to half opacity.
         let halfway = build_scene(&project, 2.5, &BuildSceneOptions::default());
         let webcam = layer_at(&halfway, "clip-webcam");
-        assert!((webcam.x - 756.0).abs() < 1e-9, "x {}", webcam.x);
-        assert!((webcam.y - 336.0).abs() < 1e-9, "y {}", webcam.y);
-        assert!((webcam.width - 1140.0).abs() < 1e-9, "w {}", webcam.width);
-        assert!((webcam.height - 720.0).abs() < 1e-9, "h {}", webcam.height);
+        assert!((webcam.x - 852.0).abs() < 1e-9, "x {}", webcam.x);
+        assert!((webcam.y - 390.0).abs() < 1e-9, "y {}", webcam.y);
+        assert!((webcam.width - 948.0).abs() < 1e-9, "w {}", webcam.width);
+        assert!((webcam.height - 612.0).abs() < 1e-9, "h {}", webcam.height);
         assert!(
-            (webcam.radius - 9.0).abs() < 1e-9,
+            (webcam.radius - 21.0).abs() < 1e-9,
             "radius {}",
             webcam.radius
         );
-        assert!((webcam.mask_radius - 9.0).abs() < 1e-9);
+        assert!((webcam.mask_radius - 21.0).abs() < 1e-9);
         assert!((webcam.mask_morph - 0.5).abs() < 1e-9);
         assert_eq!(
             webcam.mask_next_kind,
-            layout::mask_kind_index(ezdit_model::MaskShape::Full)
+            layout::mask_kind_index(ezdit_model::MaskShape::Rounded),
+            "the circular PiP mask morphs toward the screen's rounded mask"
         );
+        // The webcam's own shadow (0.4) fades by `(1 - p)`; the screen's
+        // shadow (0.5 / 60 / 12) is never copied onto it.
         assert!((webcam.shadow_opacity - 0.2).abs() < 1e-9);
+        assert_eq!(webcam.shadow_blur, 40.0, "webcam's authored blur is kept");
+        assert!((webcam.shadow_offset_y - 7.2).abs() < 1e-9);
+        assert_eq!(webcam.shadow_lift, 0.0);
+        assert!(
+            webcam.is_webcam,
+            "webcam layers are flagged for the compositor"
+        );
         assert_eq!(webcam.border_width, 0.0);
         let screen = layer_at(&halfway, "clip-screen");
+        assert!(!screen.is_webcam, "only webcam clips carry the webcam flag");
         assert!(
             (screen.opacity - 0.5).abs() < 1e-9,
             "screen {}",
             screen.opacity
         );
-        assert!((screen.width - 1920.0 * 0.96).abs() < 1e-9);
-        assert!((screen.height - 1080.0 * 0.96).abs() < 1e-9);
+        assert!((screen.width - 1536.0 * 0.98).abs() < 1e-9);
+        assert!((screen.height - 864.0 * 0.98).abs() < 1e-9);
         assert!(
-            (screen.x - 38.4).abs() < 1e-9,
+            (screen.x - 207.36).abs() < 1e-9,
             "scaled about centre: x {}",
             screen.x
         );
         assert!(
-            (screen.y - 21.6).abs() < 1e-9,
+            (screen.y - 116.64).abs() < 1e-9,
             "scaled about centre: y {}",
             screen.y
         );
 
-        // p = 1: the camera fills the frame squarely and the screen is gone.
+        // p = 1: the camera occupies the screen's exact rect, radius and
+        // mask, with no shadow at all, and the screen is gone.
         let full = build_scene(&project, 4.0, &BuildSceneOptions::default());
         let webcam = layer_at(&full, "clip-webcam");
         assert_eq!(
             (webcam.x, webcam.y, webcam.width, webcam.height),
-            (0.0, 0.0, 1920.0, 1080.0)
+            (192.0, 108.0, 1536.0, 864.0),
+            "the camera takes the screen's exact place, margins included"
         );
-        assert_eq!(webcam.radius, 0.0);
-        assert_eq!(webcam.mask_radius, 0.0);
+        assert_eq!(webcam.radius, 24.0);
+        assert_eq!(webcam.mask_radius, 24.0);
         assert_eq!(webcam.mask_morph, 1.0);
-        assert_eq!(webcam.shadow_opacity, 0.0);
+        assert_eq!(
+            webcam.mask_next_kind,
+            layout::mask_kind_index(ezdit_model::MaskShape::Rounded)
+        );
+        assert_eq!(
+            webcam.shadow_opacity, 0.0,
+            "the webcam's shadow fades fully out at full expansion"
+        );
+        assert_eq!(webcam.shadow_blur, 40.0, "the screen's blur is not copied");
+        assert_eq!(webcam.shadow_offset_y, 7.2);
+        assert_eq!(webcam.shadow_lift, 0.0);
         assert!(
             find_scene_layer(&full, &ClipId::from("clip-screen")).is_none(),
             "the screen fades fully away at p=1"
@@ -1507,7 +1622,7 @@ mod tests {
         // screen at full opacity.
         let returning = build_scene(&project, 5.5, &BuildSceneOptions::default());
         let webcam = layer_at(&returning, "clip-webcam");
-        assert!((webcam.x - 756.0).abs() < 1e-9 && (webcam.width - 1140.0).abs() < 1e-9);
+        assert!((webcam.x - 852.0).abs() < 1e-9 && (webcam.width - 948.0).abs() < 1e-9);
         assert!((layer_at(&returning, "clip-screen").opacity - 0.5).abs() < 1e-9);
 
         let home = build_scene(&project, 6.0, &BuildSceneOptions::default());
@@ -1527,7 +1642,7 @@ mod tests {
         assert_eq!(screen.opacity, 1.0);
         assert_eq!(
             (screen.x, screen.y, screen.width, screen.height),
-            (0.0, 0.0, 1920.0, 1080.0)
+            (192.0, 108.0, 1536.0, 864.0)
         );
 
         // And the legacy border/shape data is ignored at every time, segment or not.
@@ -1539,6 +1654,38 @@ mod tests {
             layout::mask_kind_index(ezdit_model::MaskShape::Circle)
         );
         assert_eq!(webcam.mask_morph, 0.0);
+    }
+
+    #[test]
+    fn camera_focus_without_a_screen_layer_uses_the_padded_canvas_rect() {
+        // No active screen/video layer: the camera morphs into the padded
+        // canvas rect (50% padding leaves 80% of each axis, centred) with the
+        // default 18px corner radius, not the raw canvas edges.
+        let mut project = camera_focus_project(true);
+        project
+            .tracks
+            .retain(|track| track.id.as_str() == "track-webcam");
+        project.background.padding = Some(50.0);
+
+        let full = build_scene(&project, 4.0, &BuildSceneOptions::default());
+        let webcam = find_scene_layer(&full, &ClipId::from("clip-webcam"))
+            .expect("webcam layer")
+            .clone();
+        assert_eq!(
+            (webcam.x, webcam.y, webcam.width, webcam.height),
+            (192.0, 108.0, 1536.0, 864.0),
+            "padded canvas rect at 50% padding"
+        );
+        assert_eq!(webcam.radius, 18.0);
+        assert_eq!(webcam.mask_radius, 18.0);
+        assert_eq!(
+            webcam.mask_next_kind,
+            layout::mask_kind_index(ezdit_model::MaskShape::Rounded)
+        );
+        assert_eq!(
+            webcam.shadow_opacity, 0.0,
+            "no default screen shadow is copied onto the webcam either"
+        );
     }
 
     #[test]

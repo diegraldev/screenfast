@@ -58,7 +58,9 @@ struct FrameSignature {
     motion_blur: i64,
     blackout: i64,
     cursor: u64,
-    captions: u64,
+    /// Overlay digest ([`overlay_hash`]): captions (style incl. margin and
+    /// placement), keystroke style/chips and blur blocks at this time.
+    overlays: u64,
     /// Matte cache revision: a newly prepared segmentation must invalidate
     /// the cached composite or the paused preview never shows the blur.
     mattes: u64,
@@ -84,6 +86,79 @@ fn hash_asset_id(asset: &AssetId) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     asset.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Digest of everything the overlay passes paint at `time`: every caption
+/// (text, timing, full style — including space-from-border — and drag
+/// placement, via the caption pass's own fingerprint), the keystroke overlay
+/// style (position, size, opacity, space-from-border) and chips, and the
+/// blur blocks.
+///
+/// This is the paused-preview repaint oracle: the project `Arc` pointer is
+/// not a revision (a sole-owner edit mutates it in place), so both the
+/// quick gate in `render` and the full [`FrameSignature`] key on this digest
+/// plus the playhead time. A margin-only drag changes the digest even though
+/// neither the pointer nor the time moved.
+fn overlay_hash(project: &Project, time: f64) -> u64 {
+    let mut hash = 0u64;
+    hash = mix(hash, u64::from(project.canvas.width.max(1)));
+    hash = mix(hash, u64::from(project.canvas.height.max(1)));
+    for caption in &project.captions {
+        if time < caption.start || time >= caption.end {
+            continue;
+        }
+        let word = ezdit_scene::active_word_index(caption, time);
+        hash = mix(
+            hash,
+            ezdit_render::caption_pass::caption_fingerprint(caption, word),
+        );
+        let fade = quantize(ezdit_scene::caption_fade_alpha(caption, time, 0.12), 32.0);
+        hash = mix(hash, fade as u64 ^ 0x4341_5054);
+    }
+    match &project.keystroke_style {
+        Some(style) => {
+            hash = mix(hash, style.enabled as u64 ^ 0x4b49_5953);
+            hash = mix(hash, style.position.index9() as u64);
+            hash = mix(hash, quantize(style.size, 1000.0) as u64);
+            hash = mix(hash, quantize(style.opacity, 1000.0) as u64);
+            hash = mix(hash, quantize(style.margin_value(), 1000.0) as u64);
+        }
+        None => hash = mix(hash, 0x4b49_5953),
+    }
+    if let Some(chips) = project.keystrokes.as_deref() {
+        for chip in chips {
+            if time < chip.start || time >= chip.end {
+                continue;
+            }
+            hash = mix(hash, ezdit_render::keystroke_pass::chip_fingerprint(chip));
+        }
+    }
+    if let Some(blurs) = project.blurs.as_deref() {
+        for block in blurs {
+            use std::hash::{Hash, Hasher};
+            hash = mix(hash, quantize(block.start, 1000.0) as u64);
+            hash = mix(hash, quantize(block.duration, 1000.0) as u64);
+            hash = mix(hash, quantize(block.x, 1000.0) as u64);
+            hash = mix(hash, quantize(block.y, 1000.0) as u64);
+            hash = mix(hash, quantize(block.width, 1000.0) as u64);
+            hash = mix(hash, quantize(block.height, 1000.0) as u64);
+            hash = mix(hash, quantize(block.rotation, 1000.0) as u64);
+            hash = mix(hash, quantize(block.strength, 1000.0) as u64);
+            hash = mix(hash, quantize(block.feather, 1000.0) as u64);
+            hash = mix(
+                hash,
+                block.radius.map_or(0, |radius| quantize(radius, 1000.0)) as u64,
+            );
+            hash = mix(
+                hash,
+                block.fade.map_or(0, |fade| quantize(fade, 1000.0)) as u64,
+            );
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::mem::discriminant(&block.follow).hash(&mut hasher);
+            hash = mix(hash, hasher.finish());
+        }
+    }
+    hash
 }
 
 struct CachedCursorOverlay {
@@ -627,25 +702,6 @@ impl PreviewCompositor {
             cursor_hash = mix(cursor_hash, quantize(cursor.blur_angle, 256.0) as u64);
         }
 
-        // Active caption word/fade state and keystroke-chip visibility at this time.
-        let mut captions_hash = 0u64;
-        for caption in &project.captions {
-            if time >= caption.start && time < caption.end {
-                let word = ezdit_scene::active_word_index(caption, time);
-                let fade = quantize(ezdit_scene::caption_fade_alpha(caption, time, 0.12), 32.0);
-                captions_hash = mix(captions_hash, (word + 1) as u64);
-                captions_hash = mix(captions_hash, fade as u64);
-            }
-        }
-        if let Some(chips) = project.keystrokes.as_deref() {
-            for chip in chips {
-                if time >= chip.start && time < chip.end {
-                    captions_hash =
-                        mix(captions_hash, quantize(chip.start, 1000.0) as u64 ^ 0x4b49);
-                }
-            }
-        }
-
         FrameSignature {
             project: std::ptr::from_ref(project) as usize,
             time_ms: quantize(time, 1000.0),
@@ -675,7 +731,7 @@ impl PreviewCompositor {
             motion_blur: quantize(scene.motion_blur, 1024.0),
             blackout: quantize(scene.blackout, 1024.0),
             cursor: cursor_hash,
-            captions: captions_hash,
+            overlays: overlay_hash(project, time),
             mattes: matte_revision,
         }
     }
@@ -797,13 +853,18 @@ impl RuneCompositor<App> for PreviewCompositor {
         // Quick gate: the same project revision, presentation time (ms), render size and
         // viewport with no decoded frame pending repaints the cached composite target
         // directly. Anything else rebuilds the scene, where the full visual signature in
-        // `render_scene` decides whether the GPU passes must run at all.
+        // `render_scene` decides whether the GPU passes must run at all. The overlay
+        // digest is part of the gate because the project pointer alone is not a
+        // revision: a sole-owner edit can mutate the same Arc in place, and a
+        // space-from-border drag changes neither the pointer nor the time.
         let time_ms = quantize(time, 1000.0);
+        let overlays = overlay_hash(&project, time);
         let quick_match = self.signature.is_some_and(|stored| {
             stored.project == Arc::as_ptr(&project) as usize
                 && stored.time_ms == time_ms
                 && stored.width == render_pixels[0]
                 && stored.height == render_pixels[1]
+                && stored.overlays == overlays
                 && stored.mattes == matte_revision
                 && stored.viewport
                     == viewport.map(|v| {
@@ -1077,6 +1138,222 @@ mod tests {
         assert_eq!(quantize(f64::NAN, 1000.0), 0);
         assert_ne!(mix(0, 1), mix(0, 2));
         assert_eq!(mix(0, 1), mix(0, 1));
+    }
+
+    #[test]
+    fn changing_caption_and_keystroke_margin_repaints_the_paused_preview() {
+        // Regression: dragging "Space from border" while paused must move the
+        // caption block / keystroke chips on the very next frame. The project
+        // Arc is mutated in place (same allocation, same playhead time), so
+        // only the overlay signature and the text-pass cache keys can detect
+        // the change — a pointer/time-only signature blits the stale composite
+        // and a margin-blind caption fingerprint reuses the old texture.
+        use ezdit_model::{
+            Caption, CaptionId, CaptionStyle, CaptionWord, Extra, KeystrokeChip, KeystrokeId,
+            KeystrokeKind, KeystrokeOverlayStyle, KeystrokePosition, ProjectId,
+        };
+        use ezdit_render::TargetReader;
+
+        let styled_caption = |margin: f64| Caption {
+            id: CaptionId::from("cap-margin"),
+            start: 0.0,
+            end: 2.0,
+            text: "Hello world".to_owned(),
+            words: vec![
+                CaptionWord {
+                    text: "Hello".to_owned(),
+                    start: 0.0,
+                    end: 1.0,
+                },
+                CaptionWord {
+                    text: "world".to_owned(),
+                    start: 1.0,
+                    end: 2.0,
+                },
+            ],
+            style: Some(CaptionStyle {
+                margin: Some(margin),
+                ..CaptionStyle::default()
+            }),
+            extra: Extra::new(),
+        };
+        let chip = KeystrokeChip {
+            id: KeystrokeId::from("key-margin"),
+            start: 0.0,
+            end: 2.0,
+            text: "Cmd+P".to_owned(),
+            kind: KeystrokeKind::Shortcut,
+            keys: vec!["Cmd".to_owned(), "P".to_owned()],
+            modifiers: Default::default(),
+            key_count: 2,
+            extra: Extra::new(),
+        };
+
+        let mut project = Project::blank(ProjectId::from("margin-preview"), "Margin preview");
+        project.background.kind = ezdit_model::BackgroundType::Color;
+        project.background.from = "#203040".to_string();
+        project.captions = vec![styled_caption(0.0)];
+        project.keystrokes = Some(vec![chip]);
+        project.keystroke_style = Some(KeystrokeOverlayStyle {
+            enabled: true,
+            position: KeystrokePosition::BottomLeft,
+            size: 30.0,
+            opacity: 1.0,
+            margin: Some(0.0),
+        });
+        let mut project = Arc::new(project);
+
+        let gpu = match ezdit_render::GpuContext::new() {
+            Ok(gpu) => gpu,
+            Err(_) => ezdit_render::GpuContext::new_software().expect("software gpu"),
+        };
+        let (device, queue) = gpu.parts();
+
+        let mut preview = PreviewCompositor::new();
+        preview.compositor = Some(Compositor::new(device.clone(), queue.clone()));
+        let render_pixels = |preview: &mut PreviewCompositor, project: &Arc<Project>| {
+            preview
+                .render_scene(
+                    &device,
+                    project,
+                    0.5,
+                    [640, 360],
+                    None,
+                    None,
+                    &ProjectMattes::default(),
+                    0,
+                )
+                .expect("render preview scene");
+            assert!(
+                preview.performed_render,
+                "the paused preview must re-run the GPU passes after a margin change"
+            );
+            let target = preview.target.as_ref().expect("target");
+            let mut reader = TargetReader::new(&device, target).expect("reader");
+            reader.read(&device, &queue, target)
+        };
+        let diff_pixels = |left: &[u8], right: &[u8]| {
+            left.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(right.as_chunks::<4>().0.iter())
+                .filter(|(a, b)| (0..4).any(|c| a[c].abs_diff(b[c]) > 6))
+                .count()
+        };
+
+        let at_edge = render_pixels(&mut preview, &project);
+
+        // Same Arc allocation, same time: only `margin` changes, exactly like
+        // a "Space from border" drag on the paused canvas.
+        let mutable = Arc::get_mut(&mut project).expect("preview holds no project Arc");
+        mutable.captions = vec![styled_caption(ezdit_model::MAX_EDGE_MARGIN)];
+        let far_captions = render_pixels(&mut preview, &project);
+        let caption_diff = diff_pixels(&at_edge, &far_captions);
+        assert!(
+            caption_diff > 200,
+            "raising the caption space-from-border must move the block while paused (diff_pixels={caption_diff})"
+        );
+
+        let mutable = Arc::get_mut(&mut project).expect("preview holds no project Arc");
+        mutable.keystroke_style = Some(KeystrokeOverlayStyle {
+            enabled: true,
+            position: KeystrokePosition::BottomLeft,
+            size: 30.0,
+            opacity: 1.0,
+            margin: Some(ezdit_model::MAX_EDGE_MARGIN),
+        });
+        let far_keystrokes = render_pixels(&mut preview, &project);
+        let keystroke_diff = diff_pixels(&far_captions, &far_keystrokes);
+        assert!(
+            keystroke_diff > 100,
+            "raising the keystroke space-from-border must move the chips while paused (diff_pixels={keystroke_diff})"
+        );
+    }
+
+    #[test]
+    fn overlay_hash_tracks_caption_and_keystroke_margin_and_placement() {
+        // The paused-preview signature must change on a space-from-border drag
+        // even at the same playhead time, and must be stable when nothing moved.
+        use ezdit_model::{
+            Caption, CaptionId, CaptionStyle, CaptionWord, Extra, KeystrokeChip, KeystrokeId,
+            KeystrokeKind, KeystrokeOverlayStyle, KeystrokePosition, ProjectId, TextPlacement,
+        };
+
+        let mut project = Project::blank(ProjectId::from("overlay-hash"), "Overlay hash");
+        project.captions = vec![Caption {
+            id: CaptionId::from("cap-1"),
+            start: 0.0,
+            end: 2.0,
+            text: "Hello world".to_owned(),
+            words: vec![CaptionWord {
+                text: "Hello".to_owned(),
+                start: 0.0,
+                end: 2.0,
+            }],
+            style: Some(CaptionStyle {
+                margin: Some(0.0),
+                ..CaptionStyle::default()
+            }),
+            extra: Extra::new(),
+        }];
+        project.keystrokes = Some(vec![KeystrokeChip {
+            id: KeystrokeId::from("key-1"),
+            start: 0.0,
+            end: 2.0,
+            text: "Cmd+P".to_owned(),
+            kind: KeystrokeKind::Shortcut,
+            keys: vec!["Cmd".to_owned()],
+            modifiers: Default::default(),
+            key_count: 1,
+            extra: Extra::new(),
+        }]);
+        let keystroke_style = |margin: f64| {
+            Some(KeystrokeOverlayStyle {
+                enabled: true,
+                position: KeystrokePosition::BottomLeft,
+                size: 30.0,
+                opacity: 1.0,
+                margin: Some(margin),
+            })
+        };
+        project.keystroke_style = keystroke_style(0.0);
+
+        let base = overlay_hash(&project, 0.5);
+        assert_eq!(
+            base,
+            overlay_hash(&project, 0.5),
+            "unchanged inputs hash equally"
+        );
+
+        project.captions[0].style = Some(CaptionStyle {
+            margin: Some(ezdit_model::MAX_EDGE_MARGIN),
+            ..CaptionStyle::default()
+        });
+        let caption_far = overlay_hash(&project, 0.5);
+        assert_ne!(
+            base, caption_far,
+            "caption space-from-border busts the signature"
+        );
+
+        project.keystroke_style = keystroke_style(ezdit_model::MAX_EDGE_MARGIN);
+        let keystroke_far = overlay_hash(&project, 0.5);
+        assert_ne!(
+            caption_far, keystroke_far,
+            "keystroke space-from-border busts the signature"
+        );
+
+        project.captions[0] = project.captions[0]
+            .clone()
+            .with_placement(Some(TextPlacement {
+                x: 0.25,
+                y: 0.75,
+                scale: 1.0,
+            }));
+        assert_ne!(
+            keystroke_far,
+            overlay_hash(&project, 0.5),
+            "a caption drag placement busts the signature"
+        );
     }
 
     #[test]

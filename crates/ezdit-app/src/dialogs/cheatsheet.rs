@@ -237,7 +237,8 @@ pub fn view<S: 'static>(open: bool, close: fn(&mut S)) -> Option<El> {
                          for coarse steps and Alt for fine ones.",
                 )
                 .font(TextStyle::new(10.5, 430.0))
-                .color(p.faint),
+                .color(p.faint)
+                .wrap(),
             ),
     );
 
@@ -248,7 +249,10 @@ pub fn view<S: 'static>(open: bool, close: fn(&mut S)) -> Option<El> {
         .child(
             text("Shortcuts pause while you type in a field or a dialog is open.")
                 .font(TextStyle::new(10.0, 430.0))
-                .color(p.faint),
+                .color(p.faint)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
         )
         .child(el().grow(1.0))
         .child(keyed(
@@ -292,6 +296,8 @@ fn group_view(index: usize, group: &Group) -> El {
                     text(item.label)
                         .font(TextStyle::new(11.5, 440.0))
                         .color(p.muted)
+                        .grow(1.0)
+                        .min_w(0.0)
                         .truncate(),
                 )
                 .child(keys),

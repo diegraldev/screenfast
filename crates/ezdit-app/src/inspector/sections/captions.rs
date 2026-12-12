@@ -379,7 +379,9 @@ pub fn general<S: Host>(state: &S) -> El {
     })
 }
 
-/// Builds the contextual card for one caption.
+/// Builds the contextual card for one caption: its text and Delete. Style is
+/// inherited from the global Captions card; timing is edited by dragging the
+/// block (or its edges) on the timeline.
 pub fn item<S: Host>(state: &S, active: &Caption) -> El {
     let p = crate::theme::palette();
     let synced = state.ui().caption_edit_id.as_ref() == Some(&active.id);
@@ -397,6 +399,7 @@ pub fn item<S: Host>(state: &S, active: &Caption) -> El {
         .items_center()
         .child(
             el().grow(1.0)
+                .min_w(0.0)
                 .h(28.0)
                 .px(7.0)
                 .radius(5.0)
@@ -426,57 +429,6 @@ pub fn item<S: Host>(state: &S, active: &Caption) -> El {
             .opacity(if text_changed { 1.0 } else { 0.45 }),
         );
 
-    let start_id = active.id.clone();
-    let active_for_start = active.clone();
-    let start = widgets::scrub(
-        state,
-        "captions/start",
-        "Start",
-        active.start,
-        0.0,
-        3600.0,
-        0.01,
-        "s",
-        move |s, value| {
-            let next = pure::retime_caption(&active_for_start, value, active_for_start.end);
-            s.edit_caption(
-                "Caption start",
-                &start_id,
-                CaptionPatch {
-                    start: Some(next.start),
-                    end: Some(next.end),
-                    words: Some(next.words),
-                    ..Default::default()
-                },
-            );
-        },
-    );
-    let end_id = active.id.clone();
-    let active_for_end = active.clone();
-    let end = widgets::scrub(
-        state,
-        "captions/end",
-        "End",
-        active.end,
-        active.start + pure::MIN_CAPTION_DURATION,
-        3600.0,
-        0.01,
-        "s",
-        move |s, value| {
-            let next = pure::retime_caption(&active_for_end, active_for_end.start, value);
-            s.edit_caption(
-                "Caption end",
-                &end_id,
-                CaptionPatch {
-                    start: Some(next.start),
-                    end: Some(next.end),
-                    words: Some(next.words),
-                    ..Default::default()
-                },
-            );
-        },
-    );
-
     let remove_id = active.id.clone();
     let remove = move |s: &mut S| {
         let mut next = s.project().captions.clone();
@@ -500,11 +452,9 @@ pub fn item<S: Host>(state: &S, active: &Caption) -> El {
                 .gap(8.0)
                 .child(crate::ui::section_label("TEXT"))
                 .child(text_row)
-                .child(widgets::pair(start, end))
-                .child(style_controls(
-                    state,
-                    &pure::resolve_caption_style(active),
-                    &StyleTarget::Caption(Box::new(active.clone())),
+                .child(widgets::note(
+                    "Style comes from the global Captions card. Drag this block on the \
+                     timeline to move it and its edges to retime it.",
                 ))
                 .child(widgets::action(
                     state,

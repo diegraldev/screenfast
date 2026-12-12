@@ -32,7 +32,7 @@ use pipewire as pw;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
@@ -278,23 +278,66 @@ impl Shared {
     }
 }
 
+/// The one process-wide Tokio runtime every portal (ashpd/zbus) call runs on.
+///
+/// ashpd caches a single process-wide `zbus::Connection` in a static spawned on the
+/// *first* runtime that touches it. A per-take runtime therefore poisoned the next
+/// take: dropping Take 1's runtime killed zbus's background D-Bus I/O task, and
+/// Take 2 reused the dead cached connection and hung forever waiting for the picker
+/// dialog that never appeared. Keeping one runtime in a static for the process
+/// lifetime means the cached connection's driver never dies. The runtime is never
+/// dropped (a `static` has no destructor), only borrowed via [`portal_runtime`].
+static PORTAL_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// The shared portal runtime, built on first use and kept alive for the process.
+///
+/// # Errors
+///
+/// Returns [`CaptureError::Start`] when the runtime cannot be built; nothing is
+/// cached in that case, so a later take may retry.
+fn portal_runtime() -> Result<&'static tokio::runtime::Runtime, CaptureError> {
+    if let Some(runtime) = PORTAL_RUNTIME.get() {
+        return Ok(runtime);
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|error| CaptureError::Start {
+            message: format!("the screen-sharing service could not start: {error}"),
+        })?;
+    // A racing first caller may have installed its runtime already; ours was
+    // never used by ashpd/zbus, so dropping it here is safe and the winner
+    // stays installed for the process lifetime.
+    let _ = PORTAL_RUNTIME.set(runtime);
+    PORTAL_RUNTIME.get().ok_or_else(|| CaptureError::Start {
+        message: "the screen-sharing service could not start.".to_owned(),
+    })
+}
+
 /// Owns the portal session for one take and closes it explicitly on drop.
 ///
 /// ashpd caches one process-wide D-Bus connection and `Session`'s `Drop` does not send the
-/// portal `Close` method — dropping the proxy and runtime therefore left the previous session
+/// portal `Close` method — dropping the proxy therefore left the previous session
 /// alive on the desktop side, tied to the still-open connection. The next take's `Start` then
 /// reattached to that live session and the system screen-sharing dialog never appeared again.
-/// Closing explicitly (while the runtime that owns the connection is still up) ends the session
-/// server-side, so every take negotiates a fresh one and the dialog shows every time.
+/// Closing explicitly (on the shared [`portal_runtime`], which outlives every take) ends the
+/// session server-side, so every take negotiates a fresh one and the dialog shows every time.
 struct PortalSessionGuard {
-    runtime: tokio::runtime::Runtime,
     _proxy: ashpd::desktop::screencast::Screencast,
     session: ashpd::desktop::Session<ashpd::desktop::screencast::Screencast>,
 }
 
 impl Drop for PortalSessionGuard {
     fn drop(&mut self) {
-        match self.runtime.block_on(tokio::time::timeout(
+        let runtime = match portal_runtime() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                warn!(%error, "the portal runtime is unavailable; the session was not closed");
+                return;
+            }
+        };
+        match runtime.block_on(tokio::time::timeout(
             std::time::Duration::from_secs(2),
             self.session.close(),
         )) {
@@ -311,8 +354,9 @@ impl Drop for PortalSessionGuard {
 
 /// Opens the portal, then runs the PipeWire loop until a stop request arrives.
 ///
-/// The Tokio runtime lives for the whole take: `zbus` keeps the portal session's connection alive
-/// on it, and dropping the runtime early would close the remote node mid-take.
+/// All portal work runs on the shared process-wide [`portal_runtime`]: `zbus`
+/// keeps the portal session's connection alive on the runtime that first
+/// spawned it, so that runtime must outlive every take (see [`PORTAL_RUNTIME`]).
 fn run(
     options: CaptureOptions,
     sink: FrameSink,
@@ -320,16 +364,10 @@ fn run(
     begin: Receiver<()>,
     ready: Sender<Result<(), CaptureError>>,
 ) {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-    {
+    let runtime = match portal_runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
-            let _ = ready.send(Err(CaptureError::Start {
-                message: format!("the screen-sharing service could not start: {error}"),
-            }));
+            let _ = ready.send(Err(error));
             return;
         }
     };
@@ -352,8 +390,8 @@ fn run(
     } = portal;
     // Declared before the PipeWire objects below so it drops last on the success path, and on
     // every early return after this point: the guard sends the portal `Close` (see its docs).
+    // It deliberately does not own the runtime — `portal_runtime()` outlives the guard.
     let portal_guard = PortalSessionGuard {
-        runtime,
         _proxy: proxy,
         session,
     };
@@ -564,7 +602,8 @@ fn run(
         "pipewire screen capture finished"
     );
     drop(shared);
-    // Sends the portal `Close`, then drops the proxy and runtime (see PortalSessionGuard).
+    // Sends the portal `Close` on the shared runtime, then drops the proxy
+    // (see PortalSessionGuard). The runtime itself is never dropped.
     drop(portal_guard);
 }
 
@@ -1103,6 +1142,21 @@ fn pipewire_error(action: &str, error: &pw::Error) -> CaptureError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portal_runtime_is_one_shared_process_wide_runtime() {
+        // ashpd/zbus caches its connection on the first runtime that spawns
+        // it; every take (open and session close) must share that runtime,
+        // or dropping Take 1's runtime would hang Take 2 forever.
+        let first = portal_runtime().expect("portal runtime builds");
+        let second = portal_runtime().expect("portal runtime builds again");
+        assert!(
+            std::ptr::eq(first, second),
+            "both takes must borrow the same static runtime"
+        );
+        // The shared driver is still alive and drives futures after hand-off.
+        assert_eq!(first.block_on(async { 42 }), 42);
+    }
 
     #[test]
     fn cursor_meta_range_matches_obs_and_fits_niri() {

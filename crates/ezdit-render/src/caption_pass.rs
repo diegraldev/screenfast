@@ -356,6 +356,21 @@ pub fn caption_fingerprint(caption: &Caption, active_word: i32) -> u64 {
             .hash(&mut hasher);
         style.highlight_color.hash(&mut hasher);
         style.font_weight.hash(&mut hasher);
+        // Space-from-border moves the laid-out block (edge anchors) without
+        // changing any field above, so it must bust the texture cache or a
+        // paused preview keeps drawing the caption at its old inset.
+        style.margin_value().to_bits().hash(&mut hasher);
+    }
+    // A preview-drag placement override likewise moves/scales the block
+    // without touching the style.
+    match caption.placement() {
+        Some(placement) => {
+            1_u8.hash(&mut hasher);
+            placement.x.to_bits().hash(&mut hasher);
+            placement.y.to_bits().hash(&mut hasher);
+            placement.scale.to_bits().hash(&mut hasher);
+        }
+        None => 0_u8.hash(&mut hasher),
     }
     active_word.hash(&mut hasher);
     hasher.finish()
@@ -417,6 +432,35 @@ mod tests {
         assert_eq!(
             on, back_on,
             "toggling back on restores the highlighted paint"
+        );
+    }
+
+    #[test]
+    fn fingerprints_change_with_margin_and_placement() {
+        // Space-from-border and drag placement move the laid-out block without
+        // changing text/style fields above: both must bust the texture cache,
+        // or a paused preview keeps the caption at its old inset.
+        let styled = |margin: Option<f64>| {
+            let mut caption = caption("c", 0.0, 2.0, "hello world");
+            caption.style = Some(ezdit_model::CaptionStyle {
+                margin,
+                ..ezdit_model::CaptionStyle::default()
+            });
+            caption
+        };
+        let at_edge = caption_fingerprint(&styled(Some(0.0)), 0);
+        let far = caption_fingerprint(&styled(Some(200.0)), 0);
+        assert_ne!(at_edge, far, "space-from-border re-rasterises the caption");
+
+        let placed = styled(Some(0.0)).with_placement(Some(ezdit_model::TextPlacement {
+            x: 0.25,
+            y: 0.75,
+            scale: 1.0,
+        }));
+        assert_ne!(
+            at_edge,
+            caption_fingerprint(&placed, 0),
+            "a drag placement re-rasterises the caption"
         );
     }
 

@@ -204,7 +204,7 @@ impl Default for MaskResolution {
 /// Shape-transition keyframes (`MaskStyle::keyframes`, kept only so older
 /// projects deserialize) are never evaluated: the authored `shape` always
 /// wins, so `morph` stays `0.0` here. The camera-fullscreen effect drives its
-/// own morph toward `Full` in [`apply_camera_focus`].
+/// own morph toward the screen layer's mask in [`apply_camera_focus`].
 pub fn write_mask_resolution(
     out: &mut MaskResolution,
     style: Option<&MaskStyle>,
@@ -219,7 +219,13 @@ pub fn write_mask_resolution(
 
 /// Final scale of a screen layer while the camera is fully fullscreen (`p = 1`):
 /// the screen shrinks slightly toward the canvas centre as it fades away.
-pub const CAMERA_FOCUS_SCREEN_SCALE: f64 = 0.92;
+pub const CAMERA_FOCUS_SCREEN_SCALE: f64 = 0.96;
+
+/// Corner radius (project pixels) of the fallback fullscreen rect used when no
+/// screen/video layer is active: the padded canvas rect with this radius, so
+/// the camera still lands on the same padded rounded rectangle the screen
+/// would occupy.
+pub const CAMERA_FOCUS_FALLBACK_RADIUS: f64 = 18.0;
 
 /// Smoothstep envelope of one camera fullscreen segment at `time`.
 ///
@@ -271,35 +277,187 @@ pub fn camera_focus_weight_at(segments: &[CameraFocusSegment], time: f64) -> f64
         .fold(0.0_f64, f64::max)
 }
 
+/// The exact rect, corner radius and mask a webcam layer morphs into while
+/// a camera fullscreen segment is at full weight: the rendered geometry of
+/// the active primary screen/video layer, so the camera genuinely takes the
+/// screen's place on the canvas (padding margins and rounded corners
+/// included). The shadow fields record that layer's shadow for completeness;
+/// [`apply_camera_focus`] deliberately does not copy them onto the webcam —
+/// its own shadow fades to `0.0` during the transition instead.
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraFocusTarget {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub radius: f64,
+    pub mask_kind: u8,
+    pub mask_radius: f64,
+    pub shadow_opacity: f64,
+    pub shadow_blur: f64,
+    pub shadow_offset_x: f64,
+    pub shadow_offset_y: f64,
+    pub shadow_lift: f64,
+}
+
+/// Resolves the [`CameraFocusTarget`] for one frame: the placed rect, radius,
+/// mask and shadow of the active primary screen/video layer (top-most active
+/// `Screen`/`Video` clip, placed exactly as [`write_layer`] places it —
+/// keyframes, composition padding and camera included), captured before any
+/// fullscreen fade so the webcam morphs into the space the screen occupied.
+///
+/// When no screen/video layer is active at `time`, falls back to the padded
+/// canvas rect (`project.background.padding`, centred) with
+/// [`CAMERA_FOCUS_FALLBACK_RADIUS`] and the default screen shadow, so the
+/// camera still lands on the same padded rounded rectangle.
+pub(crate) fn resolve_camera_focus_target(
+    project: &Project,
+    time: f64,
+    source_clip_id: Option<&ClipId>,
+    camera: &Camera,
+) -> CameraFocusTarget {
+    let canvas_width = f64::from(project.canvas.width.max(1));
+    let canvas_height = f64::from(project.canvas.height.max(1));
+    let padding = project.background.padding;
+    // Track order is top-most first, so the first active screen/video clip is
+    // the primary layer the camera takes the place of.
+    for track in &project.tracks {
+        if track.kind != TrackKind::Video || track.muted {
+            continue;
+        }
+        for clip in &track.clips {
+            if !matches!(clip.kind, ClipKind::Screen | ClipKind::Video) {
+                continue;
+            }
+            if clip.transform.opacity <= 0.0 || clip_alpha_at(track, clip, time) <= 0.0 {
+                continue;
+            }
+            let layer_time = held_end_sample_time(track, clip, time).unwrap_or(time);
+            let use_keyframes = source_clip_id.is_none_or(|id| id != &clip.id);
+            let mut placement = ClipPlacement::default();
+            let transform_scale = write_placement(
+                &mut placement,
+                clip,
+                layer_time,
+                use_keyframes,
+                padding,
+                camera,
+                canvas_width,
+                canvas_height,
+                true,
+            );
+            let short_side = placement.width.min(placement.height);
+            let mut mask_scratch = MaskResolution::default();
+            let resolution =
+                write_mask_resolution(&mut mask_scratch, clip.mask.as_ref(), layer_time);
+            let mask_radius = match clip.mask.as_ref().and_then(|mask| mask.radius) {
+                Some(radius) => radius * transform_scale,
+                None if resolution.shape == MaskShape::Square => short_side * 0.18,
+                None => placement.radius,
+            };
+            // Mirror the shadow `write_layer` resolves for this clip (authored
+            // values, else the screen defaults, plus the camera tilt shift).
+            let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
+            let shadow_opacity = clamp(
+                clip.shadow.and_then(|s| s.opacity).unwrap_or(0.35),
+                0.0,
+                1.0,
+            );
+            let shadow_blur = clip
+                .shadow
+                .and_then(|s| s.blur)
+                .unwrap_or_else(|| (short_side * 0.06).min(80.0))
+                .max(0.0);
+            let mut shadow_offset_y = clip
+                .shadow
+                .and_then(|s| s.offset_y)
+                .unwrap_or(short_side * 0.02);
+            let shadow_offset_x = finite(camera.shadow_offset_x) * short_side;
+            shadow_offset_y += finite(camera.shadow_offset_y) * short_side;
+            let shadow_lift = clamp(
+                finite(camera.shadow_lift).max(finite(camera.window_lift) * 0.5),
+                0.0,
+                1.0,
+            );
+            return CameraFocusTarget {
+                x: placement.x,
+                y: placement.y,
+                width: placement.width,
+                height: placement.height,
+                radius: placement.radius,
+                mask_kind: mask_kind_index(resolution.shape),
+                mask_radius,
+                shadow_opacity,
+                shadow_blur,
+                shadow_offset_x,
+                shadow_offset_y,
+                shadow_lift,
+            };
+        }
+    }
+
+    let scale = padding_scale(padding);
+    let width = canvas_width * scale;
+    let height = canvas_height * scale;
+    let short_side = width.min(height);
+    CameraFocusTarget {
+        x: (canvas_width - width) / 2.0,
+        y: (canvas_height - height) / 2.0,
+        width,
+        height,
+        radius: CAMERA_FOCUS_FALLBACK_RADIUS,
+        mask_radius: CAMERA_FOCUS_FALLBACK_RADIUS,
+        mask_kind: mask_kind_index(MaskShape::Rounded),
+        shadow_opacity: 0.35,
+        shadow_blur: (short_side * 0.06).min(80.0),
+        shadow_offset_x: 0.0,
+        shadow_offset_y: short_side * 0.02,
+        shadow_lift: 0.0,
+    }
+}
+
 /// Applies the camera fullscreen envelope `p` to one placed layer.
 ///
-/// Webcam layers glide from their authored picture-in-picture rect to the full
-/// canvas, their corner radius and mask radius ease to `0`, the mask morphs
-/// toward `Full`, and the drop shadow fades out. Every other layer scales
-/// slightly down about the canvas centre and fades by `(1 - p)`. At `p == 0`
-/// the layer is left byte-identical.
+/// Webcam layers glide from their authored picture-in-picture rect into
+/// `target` — the screen layer's exact rendered rect (margins and corner
+/// radius included) — their corner and mask radii ease to the target's, and
+/// the mask morphs from its authored shape (e.g. `Circle`/`Square`) toward
+/// the screen's `Rounded` mask. The webcam never adopts the screen's drop
+/// shadow during the transition: its own shadow opacity (and lift, which the
+/// renderer folds back into opacity) fades by `(1 - p)` to `0.0` at full
+/// expansion, so no extra shadow appears around the fullscreen camera.
+/// Every other layer scales slightly down about the canvas centre (to
+/// [`CAMERA_FOCUS_SCREEN_SCALE`]) and fades by `(1 - p)`. At `p == 0` the
+/// layer is left byte-identical.
 pub fn apply_camera_focus(
     layer: &mut SceneLayer,
     is_webcam: bool,
     weight: f64,
     canvas_width: f64,
     canvas_height: f64,
+    target: &CameraFocusTarget,
 ) {
     if !weight.is_finite() || weight <= 0.0 {
         return;
     }
     let p = clamp(weight, 0.0, 1.0);
     if is_webcam {
-        layer.x = lerp(layer.x, 0.0, p);
-        layer.y = lerp(layer.y, 0.0, p);
-        layer.width = lerp(layer.width, canvas_width, p);
-        layer.height = lerp(layer.height, canvas_height, p);
-        layer.radius = lerp(layer.radius, 0.0, p);
-        layer.mask_radius = lerp(layer.mask_radius, 0.0, p);
-        layer.mask_next_kind = mask_kind_index(MaskShape::Full);
+        layer.x = lerp(layer.x, target.x, p);
+        layer.y = lerp(layer.y, target.y, p);
+        layer.width = lerp(layer.width, target.width, p);
+        layer.height = lerp(layer.height, target.height, p);
+        layer.radius = lerp(layer.radius, target.radius, p);
+        layer.mask_radius = lerp(layer.mask_radius, target.mask_radius, p);
+        layer.mask_next_kind = target.mask_kind;
         layer.mask_morph = p;
+        // No screen shadow is copied onto the expanding webcam: its own
+        // shadow fades out instead (blur/offsets keep the webcam's authored
+        // values and simply become invisible as the opacity reaches 0).
+        // The lift fades too, so the renderer cannot re-add shadow opacity
+        // through its depth-shadow boost.
         layer.shadow_opacity = clamp(layer.shadow_opacity * (1.0 - p), 0.0, 1.0);
-        layer.shadow_blur = (layer.shadow_blur * (1.0 - p)).max(0.0);
+        layer.shadow_lift = clamp(layer.shadow_lift * (1.0 - p), 0.0, 1.0);
         layer.border_width = 0.0;
     } else {
         let scale = lerp(1.0, CAMERA_FOCUS_SCREEN_SCALE, p);
@@ -952,6 +1110,8 @@ pub fn write_layer(
     let blur = clip.kind == ClipKind::Webcam && clip.effects.background_blur_enabled();
     layer.matte = blur;
     layer.background_blur = blur;
+    // Set unconditionally: pooled slots are reused across clips and frames.
+    layer.is_webcam = clip.kind == ClipKind::Webcam;
     layer.background_blur_strength = clamp(clip.effects.background_blur_strength_value(), 0.0, 1.0);
     layer.matte_softness = clamp(clip.effects.matte_softness.unwrap_or(0.35), 0.0, 1.0);
     layer.cursor_style = clip.effects.cursor_style.unwrap_or_default();

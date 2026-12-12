@@ -30,12 +30,18 @@ pub struct CursorOptions {
     pub sample_rate: f64,
 }
 
+/// Default seconds without pointer input before the cursor fades out.
+///
+/// Used whenever a clip does not carry an explicit `cursorIdleHide`: the
+/// balanced default cursor hides after 2.0 s of stillness.
+pub const DEFAULT_CURSOR_IDLE_HIDE_SECS: f64 = 2.0;
+
 impl Default for CursorOptions {
     fn default() -> Self {
         Self {
             smoothing: 0.3,
             run_gap: None,
-            idle_hide: 1.5,
+            idle_hide: DEFAULT_CURSOR_IDLE_HIDE_SECS,
             sample_rate: 240.0,
         }
     }

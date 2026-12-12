@@ -91,7 +91,9 @@ impl ImportedRecordingAsset {
             duration: self.recorded.duration,
             width: self.recorded.width.unwrap_or(0),
             height: self.recorded.height.unwrap_or(0),
-            has_audio: kind == MediaKind::Audio,
+            // Audio sources are audio; screen/webcam files carry audio only when
+            // finalisation muxed the paired WAV in (`RecordedAsset::has_audio`).
+            has_audio: kind == MediaKind::Audio || self.recorded.has_audio,
             file_size: self.recorded.bytes,
             path: Some(self.path.clone()),
             missing: false,
@@ -116,9 +118,12 @@ impl ImportedRecordingAsset {
                 height: self.recorded.height.unwrap_or(0),
                 fps: None,
                 video_codec: None,
-                audio_codec: None,
+                // Embedded recording audio is muxed as AAC (see `mux_take_audio`); standalone
+                // WAV assets keep no codec label (they are float PCM until probed).
+                audio_codec: (kind == MediaKind::Video && self.recorded.has_audio)
+                    .then(|| "aac".to_owned()),
                 has_video: kind == MediaKind::Video,
-                has_audio: kind == MediaKind::Audio,
+                has_audio: kind == MediaKind::Audio || self.recorded.has_audio,
                 rotation: 0,
                 sample_rate: None,
                 channels: None,
@@ -142,6 +147,7 @@ impl ImportedRecordingAsset {
             start_offset: self.recorded.start_offset,
             width: self.recorded.width,
             height: self.recorded.height,
+            volume: None,
         }
     }
 }
@@ -280,6 +286,7 @@ mod tests {
             duration: 4.5,
             width: (kind == AssetKind::Screen).then_some(1920),
             height: (kind == AssetKind::Screen).then_some(1080),
+            has_audio: false,
         }
     }
 
@@ -333,6 +340,24 @@ mod tests {
         let placement = source.to_placement_asset();
         assert_eq!(placement.clip_kind, Some(ClipKind::Screen));
         assert_eq!(placement.duration, Some(4.5));
+    }
+
+    #[test]
+    fn a_video_with_embedded_audio_reports_has_audio_everywhere() {
+        // After finalisation muxes system audio into screen.mp4, the screen asset must say
+        // so on the bin card and in project metadata — that flag is what the inspector's
+        // compact audio card and the audio engine's decode gate read.
+        let mut source = imported(AssetKind::Screen);
+        source.recorded.has_audio = true;
+        assert!(source.to_bin_asset().has_audio);
+        let project = source.to_project_asset();
+        assert!(project.metadata.has_audio);
+        assert!(project.metadata.has_video);
+        assert_eq!(project.metadata.audio_codec.as_deref(), Some("aac"));
+
+        let silent = imported(AssetKind::Screen);
+        assert!(!silent.to_bin_asset().has_audio);
+        assert!(!silent.to_project_asset().metadata.has_audio);
     }
 
     #[test]

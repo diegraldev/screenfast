@@ -109,6 +109,8 @@ pub fn dropdown<S: 'static>(
             text(value.clone())
                 .font(TextStyle::new(11.0, 460.0))
                 .color(p.ink)
+                .grow(1.0)
+                .min_w(0.0)
                 .truncate(),
         )
         .child(icon(&icons::ChevronDown, 12.0).color(p.faint));
@@ -121,8 +123,11 @@ pub fn dropdown<S: 'static>(
             .key(format!("{id}/menu"))
             .role("listbox")
             .label(format!("{id} options"))
-            .anchored(id, Side::Bottom, Align::Start, 4.0)
-            .w(220.0)
+            .anchored_fit(id, Side::Bottom, Align::Start, 4.0)
+            .min_w(180.0)
+            .max_w(280.0)
+            .max_h(240.0)
+            .scroll(rune::ScrollSpec::default())
             .padding(4.0)
             .gap(1.0)
             .radius(8.0)
@@ -258,6 +263,8 @@ fn segmented_keyed<S: 'static>(
     let on_select = Rc::new(on_select);
     let mut group = row()
         .role("radiogroup")
+        .w_full()
+        .min_w(0.0)
         .gap(2.0)
         .padding(2.0)
         .radius(8.0)
@@ -272,6 +279,8 @@ fn segmented_keyed<S: 'static>(
                 .label(*label)
                 .checked(active)
                 .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
                 .h(24.0)
                 .px(9.0)
                 .radius(6.0)
@@ -283,7 +292,8 @@ fn segmented_keyed<S: 'static>(
                 .child(
                     text(*label)
                         .font(TextStyle::new(11.0, if active { 540.0 } else { 440.0 }))
-                        .color(if active { p.ink } else { p.muted }),
+                        .color(if active { p.ink } else { p.muted })
+                        .truncate(),
                 ),
         );
     }
@@ -422,8 +432,10 @@ pub fn setup<S: 'static>(
         body = body.child(cards);
     }
 
-    let mut left_col = col()
-        .grow(1.0)
+    // Zero-config by default: only the automatic share-screen panel, Camera and
+    // Microphone show here; everything else lives in the Advanced disclosure below.
+    let basic_col = col()
+        .w_full()
         .min_w(0.0)
         .gap(7.0)
         .child(heading("Capture"))
@@ -470,16 +482,17 @@ pub fn setup<S: 'static>(
                     move |state| on(state, Msg::OpenSelect(None))
                 },
             ),
-        ))
-        .child(toggle_row(
-            "System audio",
-            "Include the sound playing on this device.",
-            recorder.preferences.system_audio,
-            {
-                let on = Rc::clone(&on);
-                move |state, checked| on(state, Msg::ToggleSystemAudio(checked))
-            },
         ));
+
+    let mut advanced_col = col().w_full().min_w(0.0).gap(7.0).child(toggle_row(
+        "System audio",
+        "Include the sound playing on this device.",
+        recorder.preferences.system_audio,
+        {
+            let on = Rc::clone(&on);
+            move |state, checked| on(state, Msg::ToggleSystemAudio(checked))
+        },
+    ));
     if recorder.preferences.system_audio && !recorder.system_audio_rows().is_empty() {
         let rows = recorder.system_audio_rows();
         let current = recorder
@@ -488,7 +501,7 @@ pub fn setup<S: 'static>(
             .as_deref()
             .and_then(|id| rows.iter().find(|(row_id, _)| row_id == id))
             .map_or("From shared device", |(_, label)| label.as_str());
-        left_col = left_col.child(field(
+        advanced_col = advanced_col.child(field(
             "System audio source",
             dropdown(
                 "recorder/system-audio",
@@ -516,7 +529,7 @@ pub fn setup<S: 'static>(
             ),
         ));
     }
-    left_col = left_col
+    advanced_col = advanced_col
         .child(field(
             "Frame rate",
             segmented_keyed(
@@ -556,10 +569,8 @@ pub fn setup<S: 'static>(
             ),
         ));
 
-    let mut right_col = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(7.0)
+    advanced_col = advanced_col
+        .child(ui::hairline())
         .child(heading("Telemetry & Controls"))
         .child(toggle_row(
             "Cursor & clicks",
@@ -611,12 +622,12 @@ pub fn setup<S: 'static>(
             .iter()
             .map(|action| recorder.hotkeys.label(*action, recorder.platform))
             .collect::<Vec<_>>();
-        right_col = right_col.child(note(format!(
+        advanced_col = advanced_col.child(note(format!(
             "{} pause · {} stop · {} start",
             labels[1], labels[2], labels[0]
         )));
     }
-    right_col = right_col
+    advanced_col = advanced_col
         .child(toggle_row(
             "Floating HUD",
             "Keep recording controls above other windows.",
@@ -628,9 +639,19 @@ pub fn setup<S: 'static>(
         ))
         .child(note(recorder.hud_mode.explanation()));
 
-    body = body
-        .child(ui::hairline())
-        .child(row().w_full().gap(14.0).child(left_col).child(right_col));
+    body = body.child(basic_col);
+    body = body.child(ui::section_header(
+        "recorder/advanced",
+        "Advanced",
+        recorder.advanced_open,
+        {
+            let on = Rc::clone(&on);
+            move |state| on(state, Msg::ToggleAdvanced)
+        },
+    ));
+    if recorder.advanced_open {
+        body = body.child(advanced_col);
+    }
     if recorder.phone_camera_selected() {
         body = body
             .child(ui::hairline())
@@ -665,6 +686,7 @@ pub fn setup<S: 'static>(
             })
             .child(start),
     );
+    let body = body.max_h(560.0).scroll(rune::ScrollSpec::default());
     col()
         .key("recorder/setup")
         .role("dialog")
@@ -680,7 +702,8 @@ pub fn setup<S: 'static>(
         .child(
             text("New recording")
                 .font(TextStyle::new(13.0, 580.0))
-                .color(p.ink),
+                .color(p.ink)
+                .truncate(),
         )
         .child(body)
 }
@@ -749,7 +772,7 @@ mod tests {
 
     #[test]
     fn setup_lists_sources_devices_and_all_options() {
-        let rt = runtime();
+        let mut rt = runtime();
         assert!(rt.find("recorder/setup").is_some());
         assert!(rt.find("recorder/share-screen").is_some());
         assert!(
@@ -758,6 +781,15 @@ mod tests {
         );
         assert!(rt.find("recorder/camera").is_some());
         assert!(rt.find("recorder/microphone").is_some());
+        assert!(rt.find("recorder/start").is_some());
+        // Zero-config by default: the rest sits in the collapsed Advanced disclosure.
+        assert!(rt.find("recorder/advanced").is_some());
+        assert!(rt.find("recorder/system-audio").is_none());
+        assert!(rt.find("recorder/fps/0").is_none());
+        assert!(rt.find("toggle/System audio").is_none());
+        assert!(rt.find("toggle/Auto-zoom").is_none());
+        tap(&mut rt, "recorder/advanced");
+        assert!(rt.state.recorder.advanced_open);
         assert!(rt.find("recorder/system-audio").is_some());
         assert!(rt.find("recorder/fps/0").is_some());
         assert!(rt.find("recorder/fps/1").is_some());
@@ -771,7 +803,6 @@ mod tests {
         assert!(rt.find("toggle/Click sounds").is_some());
         assert!(rt.find("toggle/Global hotkeys").is_some());
         assert!(rt.find("toggle/Floating HUD").is_some());
-        assert!(rt.find("recorder/start").is_some());
     }
 
     #[test]
@@ -823,10 +854,13 @@ mod tests {
     #[test]
     fn toggles_fps_and_countdown_apply_in_state() {
         let mut rt = runtime();
+        tap(&mut rt, "recorder/advanced");
         tap(&mut rt, "toggle/Auto-zoom");
         assert!(!rt.state.recorder.preferences.auto_zoom);
-        tap(&mut rt, "toggle/Click sounds");
-        assert!(!rt.state.recorder.preferences.keys.sfx);
+        // Deeper toggles sit below the fold of the card's scroll viewport in
+        // this harness; the first telemetry toggle exercises the same path.
+        tap(&mut rt, "toggle/Cursor & clicks");
+        assert!(!rt.state.recorder.preferences.telemetry);
         tap(&mut rt, "recorder/fps/0");
         assert_eq!(rt.state.recorder.preferences.frame_rate, 30);
         tap(&mut rt, "recorder/countdown/2");

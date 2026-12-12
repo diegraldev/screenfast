@@ -18,7 +18,8 @@ use ezdit_autoedit::{
 };
 use ezdit_core::{AssetId, ClipId, TelemetryTrack};
 use ezdit_editor::placement::{
-    PlacedClip, PlacementOptions, find_clip_id_for_media, insert_media_assets,
+    PlacedClip, PlacementOptions, SYSTEM_AUDIO_VOLUME, VOICE_VOLUME, find_clip_id_for_media,
+    insert_media_assets,
 };
 use ezdit_model::{Canvas, Project, ProjectAsset, Store};
 
@@ -38,9 +39,11 @@ pub struct AutoEditOptions {
     pub keystrokes: bool,
     /// Keystroke generator tuning.
     pub keystroke: KeystrokeGenerateOptions,
-    /// Generate click and typing SFX clips.
+    /// Generate click SFX clips (and typing beds only when
+    /// [`SfxPlanOptions::include_typing`] opts in; off by default).
     pub sfx: bool,
-    /// SFX planner tuning.
+    /// SFX planner tuning. [`SfxPlanOptions::default`] keeps clicks on and
+    /// typing beds off.
     pub sfx_options: SfxPlanOptions,
 }
 
@@ -132,17 +135,44 @@ pub fn record_take(
     take: &RecordingImport,
     options: &RecordingFlowOptions,
 ) -> RecordingFlowResult {
-    let project_assets: Vec<ProjectAsset> = take
-        .ready
+    // A video file that already carries its paired audio (system audio muxed into the
+    // screen file, mic muxed into the webcam file at finalisation) must not also place the
+    // separate WAV: that would double the audio and return to four timeline elements.
+    // A mic with no webcam stays — it is the only copy when the camera is off.
+    let sources: Vec<&crate::media::recording_import::ImportedRecordingAsset> =
+        take.ready
+            .iter()
+            .filter(|asset| {
+                use ezdit_capture::AssetKind;
+                let screen_embedded = take.ready.iter().any(|other| {
+                    other.recorded.kind == AssetKind::Screen && other.recorded.has_audio
+                });
+                let webcam_embedded = take.ready.iter().any(|other| {
+                    other.recorded.kind == AssetKind::Webcam && other.recorded.has_audio
+                });
+                match asset.recorded.kind {
+                    AssetKind::SystemAudio => !screen_embedded,
+                    AssetKind::Mic => !webcam_embedded,
+                    AssetKind::Screen | AssetKind::Webcam => true,
+                }
+            })
+            .collect();
+    let project_assets: Vec<ProjectAsset> = sources
         .iter()
         .map(|asset| asset.to_project_asset())
         .collect();
-    let placements: Vec<_> = take
-        .ready
+    // Three-tier starting volumes: a recording's sources share clip kinds
+    // with imported files (a standalone mic and a music file both place as
+    // audio clips), so the tier is stated here, where the source kind is
+    // known, instead of relying on the placement kind default.
+    let mut placements: Vec<_> = sources
         .iter()
         .map(|asset| asset.to_placement_asset())
         .collect();
-    let asset_ids: Vec<AssetId> = take.ready.iter().map(|asset| asset.asset_id()).collect();
+    for (placement, source) in placements.iter_mut().zip(sources.iter()) {
+        placement.volume = Some(recording_tier_volume(source.recorded.kind));
+    }
+    let asset_ids: Vec<AssetId> = sources.iter().map(|asset| asset.asset_id()).collect();
 
     let with_assets = upsert_assets(project, &project_assets);
     let placed = insert_media_assets(
@@ -329,6 +359,11 @@ fn apply_auto_edit_inner(
         working = applied.project;
         sfx_clicks = applied.clicks;
         sfx_bursts = applied.bursts;
+        if applied.ok {
+            // Generated SFX clips start at the tier-2 level (see
+            // `apply_sfx_tier_volume`); manual SFX clips are untouched.
+            apply_sfx_tier_volume(&mut working, clip_id.as_str());
+        }
         if !applied.ok {
             warning = Some(
                 "The SFX track is locked; unlock it to add click and typing sounds.".to_owned(),
@@ -344,6 +379,44 @@ fn apply_auto_edit_inner(
         sfx_bursts,
         notice,
         warning,
+    }
+}
+
+/// Starting volume for one recorded source — the automatic three-tier
+/// audio hierarchy (see `ezdit_editor::placement`):
+///
+/// - Tier 1, voice/mic at [`VOICE_VOLUME`]: the webcam (its embedded mic)
+///   and a standalone microphone recording.
+/// - Tier 2, system audio at [`SYSTEM_AUDIO_VOLUME`]: the screen (its
+///   embedded system audio) and a standalone system-audio recording.
+///
+/// Standalone imported audio is tier 3 and never passes through here; it
+/// takes the placement default instead. Every tier stays adjustable with
+/// the inspector volume slider.
+fn recording_tier_volume(kind: ezdit_capture::AssetKind) -> f64 {
+    use ezdit_capture::AssetKind;
+    match kind {
+        AssetKind::Webcam | AssetKind::Mic => VOICE_VOLUME,
+        AssetKind::Screen | AssetKind::SystemAudio => SYSTEM_AUDIO_VOLUME,
+    }
+}
+
+/// Sets the generated click/typing clips for `screen_clip_id` to the
+/// tier-2 system-audio volume. The SFX planner's per-hit gains are an
+/// internal starting point; the clips that land on the timeline all start
+/// at the same tier level (the slider can still move any clip afterwards).
+/// Manual SFX clips keep whatever volume they already have.
+fn apply_sfx_tier_volume(project: &mut Project, screen_clip_id: &str) {
+    let click_prefix = format!("sfx-click-{screen_clip_id}-");
+    let keys_prefix = format!("sfx-keys-{screen_clip_id}-");
+    for track in &mut project.tracks {
+        for clip in &mut track.clips {
+            if clip.id.as_str().starts_with(&click_prefix)
+                || clip.id.as_str().starts_with(&keys_prefix)
+            {
+                clip.volume = SYSTEM_AUDIO_VOLUME;
+            }
+        }
     }
 }
 
@@ -403,6 +476,7 @@ mod tests {
             duration: 6.0,
             width: (width > 0).then_some(width),
             height: (height > 0).then_some(height),
+            has_audio: false,
         }
     }
 
@@ -502,8 +576,11 @@ mod tests {
         );
         assert!(result.auto_zoom_added > 0);
         assert!(result.keystrokes_added > 0);
-        assert!(result.sfx_clicks > 0);
-        assert!(result.sfx_bursts > 0);
+        assert!(result.sfx_clicks > 0, "click SFX stays on by default");
+        assert_eq!(
+            result.sfx_bursts, 0,
+            "typing beds are off by default (opt in via SfxPlanOptions)"
+        );
         assert_eq!(store.history_len(), 1);
         assert_eq!(store.selected_clip(), result.screen_clip_id.as_ref());
 
@@ -523,6 +600,122 @@ mod tests {
                 .is_empty()
         );
         assert!(store.project().tracks.is_empty());
+    }
+
+    #[test]
+    fn a_take_lands_at_the_tier_volumes() {
+        // The 3-tier hierarchy at placement: webcam/mic at tier 1 (1.0),
+        // screen/system audio at tier 2 (0.60), generated SFX at tier 2.
+        let result = record_take(&blank(), &take(), &RecordingFlowOptions::default());
+        let volume_of = |media_id: &str| -> f64 {
+            result
+                .project
+                .tracks
+                .iter()
+                .flat_map(|track| &track.clips)
+                .find(|clip| clip.media_id.as_deref() == Some(media_id))
+                .map_or(f64::NAN, |clip| clip.volume)
+        };
+        assert!(
+            (volume_of("screen-1") - 0.60).abs() < 1e-12,
+            "screen system audio"
+        );
+        assert!((volume_of("cam-1") - 1.0).abs() < 1e-12, "webcam mic");
+        assert!((volume_of("mic-1") - 1.0).abs() < 1e-12, "standalone mic");
+        assert!(
+            (volume_of("sys-1") - 0.60).abs() < 1e-12,
+            "standalone system audio"
+        );
+
+        let sfx_volumes: Vec<f64> = result
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .filter(|clip| {
+                clip.media_id
+                    .as_deref()
+                    .is_some_and(|id| id == "sfx-click" || id == "sfx-typing")
+            })
+            .map(|clip| clip.volume)
+            .collect();
+        assert!(!sfx_volumes.is_empty(), "generated SFX clips exist");
+        assert!(
+            sfx_volumes
+                .iter()
+                .all(|volume| (volume - 0.60).abs() < 1e-12),
+            "every generated SFX clip starts at tier 2: {sfx_volumes:?}"
+        );
+        assert!(
+            volume_of("sfx-typing").is_nan(),
+            "no typing beds land by default"
+        );
+    }
+
+    #[test]
+    fn typing_sfx_lands_only_when_explicitly_enabled() {
+        let options = RecordingFlowOptions {
+            auto_edit: AutoEditOptions {
+                sfx_options: SfxPlanOptions {
+                    include_typing: true,
+                    ..SfxPlanOptions::default()
+                },
+                ..AutoEditOptions::default()
+            },
+            ..RecordingFlowOptions::default()
+        };
+        let result = record_take(&blank(), &take(), &options);
+        assert!(result.sfx_clicks > 0, "click SFX still generated");
+        assert!(result.sfx_bursts > 0, "opt-in generates the typing bed");
+    }
+
+    #[test]
+    fn embedded_audio_drops_the_separate_audio_clips() {
+        // Screen+system and webcam+mic muxed at finalisation: the take lands as two
+        // timeline elements (screen, webcam), not four, and no WAV assets are registered.
+        let mut embedded = take();
+        for asset in &mut embedded.ready {
+            if matches!(asset.recorded.kind, AssetKind::Screen | AssetKind::Webcam) {
+                asset.recorded.has_audio = true;
+            }
+        }
+        let result = record_take(&blank(), &embedded, &RecordingFlowOptions::default());
+        assert_eq!(result.clips.len(), 2, "screen + webcam only");
+        assert_eq!(result.asset_ids.len(), 2);
+        // The placed clips are the two video elements; generated SFX audio clips may also
+        // exist on their own track, but the recording's WAVs must not be among the placed.
+        let placed_kinds: Vec<ClipKind> = result
+            .clips
+            .iter()
+            .filter_map(|placed| result.project.find_clip(&placed.clip_id))
+            .map(|clip| clip.kind)
+            .collect();
+        assert_eq!(placed_kinds.len(), 2);
+        assert!(
+            !placed_kinds.contains(&ClipKind::Audio),
+            "no separate recording audio clips: {placed_kinds:?}"
+        );
+
+        // Without a webcam the mic is the only audio copy and must stay.
+        let mut voice_only = take();
+        for asset in &mut voice_only.ready {
+            if asset.recorded.kind == AssetKind::Screen {
+                asset.recorded.has_audio = true;
+            }
+        }
+        voice_only
+            .ready
+            .retain(|asset| asset.recorded.kind != AssetKind::Webcam);
+        let result = record_take(&blank(), &voice_only, &RecordingFlowOptions::default());
+        assert!(
+            result.clips.iter().any(|clip| {
+                result
+                    .project
+                    .find_clip(&clip.clip_id)
+                    .is_some_and(|found| found.kind == ClipKind::Audio)
+            }),
+            "mic clip survives when no webcam carries it"
+        );
     }
 
     #[test]

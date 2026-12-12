@@ -87,7 +87,8 @@ pub fn run(
 ) {
     let mut session: Option<RecordingSession> = None;
     let mut cursor_handle: CursorHandle = None;
-    #[cfg(target_os = "linux")]
+    // The live take's media folder on every platform: Linux uses it for the telemetry
+    // sidecar rewrite, and finalisation uses it to mux audio into the video files.
     let mut current_media_dir: Option<PathBuf> = None;
     let mut hud_mask_enabled = false;
     let mut last_key = String::new();
@@ -121,7 +122,7 @@ pub fn run(
                 let backend = platform_backend();
                 match backend.surfaces() {
                     Ok(infos) => {
-                        let surfaces = infos
+                        let surfaces: Vec<SurfaceItem> = infos
                             .iter()
                             .map(|info| match info.kind {
                                 CaptureSurface::Monitor => SurfaceItem::screen(
@@ -139,6 +140,15 @@ pub fn run(
                                 ),
                             })
                             .collect();
+                        // Monitor sizes worth prewarming before the user picks
+                        // sources (window sizes are portal-chosen and vary, so
+                        // probing every one would be wasted spawns). Extracted
+                        // before `surfaces` moves into the catalog event.
+                        let monitor_sizes: Vec<(u32, u32)> = surfaces
+                            .iter()
+                            .filter(|surface| surface.kind == CaptureSurface::Monitor)
+                            .map(|surface| (surface.width, surface.height))
+                            .collect();
                         send(
                             &events,
                             wake.as_ref(),
@@ -147,6 +157,22 @@ pub fn run(
                                 devices: Devices::from_catalog(&list_devices()),
                             },
                         );
+                        // Warm the encoder on this worker thread while the setup
+                        // dialog is open, so the first take never pays the cold
+                        // probe walk after its clock and microphone start. The
+                        // catalog is already sent, so the picker stays responsive;
+                        // a `Start` queued meanwhile runs right after this.
+                        super::encode::prewarm_encoder();
+                        let mut prewarmed: Vec<(u32, u32)> = Vec::new();
+                        for (width, height) in monitor_sizes {
+                            if (width, height) == (0, 0) || prewarmed.contains(&(width, height)) {
+                                continue;
+                            }
+                            prewarmed.push((width, height));
+                            // The default capture rate; a 30 fps take still hits
+                            // the cached winner and probes only its own size.
+                            super::encode::prewarm_encoder_for(width, height, 60.0);
+                        }
                     }
                     Err(error) => {
                         send(
@@ -168,10 +194,11 @@ pub fn run(
                 last_key.clear();
                 let next_hud_mask = options.floating_panel == Some(true)
                     && options.hud_capture_excluded == Some(false);
-                #[cfg(target_os = "linux")]
-                {
-                    current_media_dir = Some(media_dir.clone());
-                }
+                current_media_dir = Some(media_dir.clone());
+                // Before `session.start()`: the cold probe walk must never run
+                // after the countdown ends (microphone already recording from
+                // t = 0). A fast no-op when setup refresh already warmed it.
+                super::encode::prewarm_encoder();
                 match start_session(
                     *options,
                     media_dir,
@@ -207,9 +234,7 @@ pub fn run(
             Ok(RecorderCommand::Stop) => {
                 if let Some(mut active) = session.take() {
                     match active.stop() {
-                        Ok(Some(result)) => {
-                            #[cfg(target_os = "linux")]
-                            let mut result = result;
+                        Ok(Some(mut result)) => {
                             // The session already wrote its telemetry sidecars from the raw
                             // track. Re-anchor onto absolute cursor measurements (PipeWire
                             // SPA_META_Cursor, or cursor vision where the compositor sends no
@@ -224,6 +249,19 @@ pub fn run(
                             }
                             #[cfg(not(target_os = "linux"))]
                             let _ = &cursor_handle;
+                            // Embed system audio into the screen file and mic audio into
+                            // the webcam file, so the take lands as two timeline elements
+                            // instead of four. Failures keep the separate WAVs.
+                            if let Some(media_dir) = current_media_dir.as_ref() {
+                                let outcome = super::encode::mux_take_audio(&mut result, media_dir);
+                                if outcome.screen_embedded || outcome.webcam_embedded {
+                                    tracing::info!(
+                                        screen_embedded = outcome.screen_embedded,
+                                        webcam_embedded = outcome.webcam_embedded,
+                                        "recording audio embedded into video clips"
+                                    );
+                                }
+                            }
                             send(
                                 &events,
                                 wake.as_ref(),
@@ -250,10 +288,7 @@ pub fn run(
                     last_key.clear();
                     hud_mask_enabled = false;
                     cursor_handle = None;
-                    #[cfg(target_os = "linux")]
-                    {
-                        current_media_dir = None;
-                    }
+                    current_media_dir = None;
                 }
             }
             Ok(RecorderCommand::Cancel) => {
@@ -262,10 +297,7 @@ pub fn run(
                     last_key.clear();
                     hud_mask_enabled = false;
                     cursor_handle = None;
-                    #[cfg(target_os = "linux")]
-                    {
-                        current_media_dir = None;
-                    }
+                    current_media_dir = None;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -624,6 +656,7 @@ mod tests {
                 duration: 2.0,
                 width: Some(1920),
                 height: Some(1080),
+                has_audio: false,
             },
             webcam: None,
             mic: None,

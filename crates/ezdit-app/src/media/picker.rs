@@ -21,6 +21,25 @@ pub fn pick_media_files() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// Opens a picker for one custom background file (image or video only).
+#[must_use]
+pub fn pick_background_file(kind: ezdit_model::BackgroundType) -> Option<PathBuf> {
+    let (title, extensions): (&str, &[&str]) = match kind {
+        ezdit_model::BackgroundType::Video => (
+            "Upload background video",
+            &["mp4", "mov", "webm", "m4v", "mkv"],
+        ),
+        _ => (
+            "Upload background image",
+            &["png", "jpg", "jpeg", "webp", "gif"],
+        ),
+    };
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("Background media", extensions)
+        .pick_file()
+}
+
 /// Opens a picker for one relink target.
 #[must_use]
 pub fn pick_relink_file(asset_name: &str) -> Option<PathBuf> {

@@ -14,9 +14,9 @@
 use std::sync::Arc;
 
 use ezdit_model::{
-    BlurBlockId, CameraFocusId, CameraFocusPatch, CameraFocusSegment, Caption, CaptionId,
-    CaptionPatch, Clip, ClipId, ClipKind, ClipPatch, KeystrokeId, KeystrokeStylePatch, Project,
-    TransformPatch, ZoomId, ZoomSegment,
+    BackgroundType, BlurBlockId, CameraFocusId, CameraFocusPatch, CameraFocusSegment, Caption,
+    CaptionId, CaptionPatch, Clip, ClipId, ClipKind, ClipPatch, KeystrokeId, KeystrokeStylePatch,
+    Project, Transform, TransformPatch, ZoomId, ZoomSegment,
 };
 use rune::edit::TextEdit;
 use rune::tok::TextStyle;
@@ -588,6 +588,11 @@ pub trait Host: 'static {
     /// No-op by default.
     fn open_captions(&mut self) {}
 
+    /// Opens the native file picker for a custom background image/video
+    /// upload (the shell owns the dialog worker and registers the picked
+    /// file as the background fill). No-op by default.
+    fn upload_background(&mut self, _kind: BackgroundType) {}
+
     /// Background-blur readiness for the webcam card. The shell overrides
     /// this with its matte controller + download state; default is ready.
     fn background_blur_status(&self, _clip: &Clip) -> BlurStatus {
@@ -600,6 +605,115 @@ pub trait Host: 'static {
 
     /// Cancels an in-flight matte model download. No-op by default.
     fn cancel_matte_download(&mut self) {}
+}
+
+/// Whether a clip's media file carries embedded audio (system audio muxed into a screen
+/// recording, mic audio into a webcam recording). Only then does the clip get a compact
+/// audio card; silent video clips stay free of audio clutter.
+fn clip_has_embedded_audio(project: &Project, clip: &Clip) -> bool {
+    let Some(media_id) = clip.media_id.as_ref() else {
+        return false;
+    };
+    project
+        .assets
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find(|asset| &asset.id == media_id)
+        .is_some_and(|asset| asset.metadata.has_audio)
+}
+
+/// Sets the canvas size and auto-reframes every visible clip to fit it.
+///
+/// Callers run this inside their single project edit (the shell's
+/// `set_canvas_aspect` does), so the resize, the re-sized primary layers and
+/// the repositioned picture-in-picture layers land as ONE undo entry:
+/// switching 1920×1080 → 1080×1920 instantly contain-fits the screen take
+/// (centred, aspect preserved) and keeps a webcam bubble proportionally in
+/// its corner, instead of leaving clips spilling past the new edges.
+///
+/// Returns `false` when the size is unchanged (no edit to commit). Clips
+/// with a degenerate transform are left untouched.
+pub fn apply_canvas_size(project: &mut Project, width: u32, height: u32) -> bool {
+    let width = width.max(16);
+    let height = height.max(16);
+    if project.canvas.width == width && project.canvas.height == height {
+        return false;
+    }
+    let old_width = f64::from(project.canvas.width.max(1));
+    let old_height = f64::from(project.canvas.height.max(1));
+    let new_width = f64::from(width);
+    let new_height = f64::from(height);
+    project.canvas.width = width;
+    project.canvas.height = height;
+
+    for track in &mut project.tracks {
+        for clip in &mut track.clips {
+            if !matches!(
+                clip.kind,
+                ClipKind::Screen | ClipKind::Video | ClipKind::Webcam
+            ) {
+                continue;
+            }
+            let transform = clip.transform;
+            if !(transform.width.is_finite()
+                && transform.height.is_finite()
+                && transform.width > 0.0
+                && transform.height > 0.0)
+            {
+                continue;
+            }
+            // Rendered rect before the change: `scale` sizes the layer about
+            // the centre of the unscaled box (see `ezdit_scene::write_layer`).
+            let scale = if transform.scale.is_finite() && transform.scale > 0.0 {
+                transform.scale
+            } else {
+                1.0
+            };
+            let rendered_width = transform.width * scale;
+            let rendered_height = transform.height * scale;
+            let centre_x = transform.x + transform.width / 2.0;
+            let centre_y = transform.y + transform.height / 2.0;
+            let current = ezdit_autoedit::Bounds {
+                x: centre_x - rendered_width / 2.0,
+                y: centre_y - rendered_height / 2.0,
+                w: rendered_width,
+                h: rendered_height,
+            };
+            // Webcam bubbles (and any small overlay) keep their corner;
+            // primary layers contain-fit centred in the new canvas.
+            let area_fraction =
+                (rendered_width * rendered_height) / (old_width * old_height).max(1.0);
+            let picture_in_picture = clip.kind == ClipKind::Webcam || area_fraction < 0.5;
+            let reframed = ezdit_autoedit::reframe_bounds_for_canvas(
+                current,
+                old_width,
+                old_height,
+                new_width,
+                new_height,
+                picture_in_picture,
+            );
+            let radius_scale = if rendered_width > 0.0 {
+                reframed.w / rendered_width
+            } else {
+                1.0
+            };
+            let radius = (transform.radius.max(0.0) * radius_scale)
+                .min(reframed.w.min(reframed.h) / 2.0)
+                .max(0.0);
+            clip.transform = Transform {
+                x: reframed.x,
+                y: reframed.y,
+                width: reframed.w,
+                height: reframed.h,
+                scale: 1.0,
+                rotation: 0.0,
+                opacity: transform.opacity,
+                radius,
+            };
+        }
+    }
+    true
 }
 
 fn first_screen_clip(project: &Project) -> Option<&Clip> {
@@ -718,13 +832,21 @@ fn context_options<S: Host>(state: &S, context: &ContextPanel) -> El {
                         .child(sections::transform::view(state, &clip))
                         .child(sections::webcam::view(state, &clip))
                         .child(sections::appearance::view(state, &clip, false));
+                    if clip_has_embedded_audio(project, &clip) {
+                        body = body.child(sections::audio::embedded(state, &clip));
+                    }
                 }
                 _ => {
-                    // No stray Audio/Cursor cards on a video clip: audio lives in the
-                    // Audio tab (and on audio clips), cursor styling in the Cursor tab.
+                    // No stray Audio/Cursor cards on a silent video clip: general audio
+                    // lives in the Audio tab (and on audio clips), cursor styling in the
+                    // Cursor tab. A clip whose file carries embedded audio gets one compact
+                    // audio card instead (mute, volume, fades).
                     body = body
                         .child(sections::transform::view(state, &clip))
                         .child(sections::appearance::view(state, &clip, true));
+                    if clip_has_embedded_audio(project, &clip) {
+                        body = body.child(sections::audio::embedded(state, &clip));
+                    }
                 }
             }
         }
@@ -814,14 +936,13 @@ fn general_options<S: Host>(state: &S, tab: LeftTab) -> El {
     match tab {
         LeftTab::Media => {}
         LeftTab::Canvas => {
-            body = body
-                .child(sections::project::view(state))
-                .child(sections::background::view(state));
+            body = body.child(sections::background::view(state));
         }
         LeftTab::Effects => {
             body = body
                 .child(sections::zoom::general(state))
-                .child(sections::blur::general(state));
+                .child(sections::blur::general(state))
+                .child(sections::camera_focus_segment::general(state));
         }
         LeftTab::Cursor => body = body.child(sections::cursor::general(state)),
         LeftTab::Audio => body = body.child(sections::audio::general(state)),
@@ -930,7 +1051,8 @@ mod tests {
     use std::sync::Arc;
 
     use ezdit_model::{
-        Caption, CaptionId, CaptionStyle, ClipId, Extra, Project, Store, create_demo_project,
+        Caption, CaptionId, CaptionStyle, ClipId, Extra, Project, Store, ZoomEffect,
+        create_demo_project,
     };
     use rune::{Cx, El, Env, Runtime};
 
@@ -1094,14 +1216,15 @@ mod tests {
     fn transform_drag_is_one_undo_entry() {
         let mut rt = runtime(screen());
         select_clip(&mut rt, "clip-screen", ClipGroup::Transform);
-        // Position/size numerals are gone (the preview resizer owns them); opacity
-        // and rotation remain on the card.
+        // Position/size/rotation numerals are gone (the preview canvas owns them);
+        // only opacity remains on the card.
         for gone in [
             "transform/x",
             "transform/y",
             "transform/width",
             "transform/height",
             "transform/scale",
+            "transform/rotation",
         ] {
             assert!(rt.find(gone).is_none(), "{gone} must be gone");
         }
@@ -1146,7 +1269,14 @@ mod tests {
     fn webcam_shape_choice_is_one_entry() {
         let mut rt = runtime(screen());
         select_clip(&mut rt, "clip-webcam", ClipGroup::Look);
-        tap(&mut rt, "webcam/shape/2");
+        // Only Circle (0) and Rounded (1) are offered; there is no third shape.
+        assert!(rt.find("webcam/shape/0").is_some(), "Circle shape renders");
+        assert!(rt.find("webcam/shape/1").is_some(), "Rounded shape renders");
+        assert!(
+            rt.find("webcam/shape/2").is_none(),
+            "no third webcam shape is offered"
+        );
+        tap(&mut rt, "webcam/shape/1");
         let clip = rt
             .state
             .store
@@ -1155,9 +1285,86 @@ mod tests {
             .expect("webcam clip");
         assert_eq!(
             clip.mask.as_ref().map(|mask| mask.shape),
-            Some(ezdit_model::MaskShape::Square)
+            Some(ezdit_model::MaskShape::Rounded)
         );
         assert_eq!(rt.state.store.history_len(), 1);
+    }
+
+    #[test]
+    fn zoom_effect_picker_offers_only_four_effects() {
+        let mut rt = runtime(screen());
+        show_project_group(&mut rt, ProjectGroup::Effects);
+        for index in 0..4 {
+            assert!(
+                rt.find(&format!("zoom/default-effect/{index}")).is_some(),
+                "zoom effect tab {index} renders"
+            );
+        }
+        assert!(
+            rt.find("zoom/default-effect/4").is_none(),
+            "no fifth zoom effect is offered"
+        );
+        for (index, expected) in [
+            (1, ZoomEffect::Tilt3d),
+            (2, ZoomEffect::Float),
+            (3, ZoomEffect::Lens),
+            (0, ZoomEffect::Classic),
+        ] {
+            tap(&mut rt, &format!("zoom/default-effect/{index}"));
+            assert_eq!(
+                rt.state.store.project().zoom_effect(),
+                expected,
+                "tab {index} selects {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zoom_segment_effect_picker_offers_only_four_effects() {
+        let mut project = create_demo_project();
+        let segment = pure::create_zoom_segment(2.0, 2.0, 1.5);
+        let id = segment.id.clone();
+        project.zooms = Some(vec![segment]);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.selected_zoom = Some(id.clone());
+            app.ui.open_context(ContextPanel::Zoom(id.clone()));
+        });
+        rt.frame(0.02);
+        // Inherit (0) plus the four pickable effects (1..=4); nothing beyond.
+        for index in 0..5 {
+            assert!(
+                rt.find(&format!("zoom-segment/effect/{index}")).is_some(),
+                "zoom segment effect tab {index} renders"
+            );
+        }
+        assert!(
+            rt.find("zoom-segment/effect/5").is_none(),
+            "no sixth zoom segment effect tab is offered"
+        );
+        let segment_effect = |rt: &Runtime<TestApp>| {
+            rt.state
+                .store
+                .project()
+                .zooms
+                .as_ref()
+                .and_then(|zooms| zooms.iter().find(|segment| segment.id == id))
+                .and_then(|segment| segment.effect)
+        };
+        for (index, expected) in [
+            (2, Some(ZoomEffect::Tilt3d)),
+            (3, Some(ZoomEffect::Float)),
+            (4, Some(ZoomEffect::Lens)),
+            (1, Some(ZoomEffect::Classic)),
+            (0, None),
+        ] {
+            tap(&mut rt, &format!("zoom-segment/effect/{index}"));
+            assert_eq!(
+                segment_effect(&rt),
+                expected,
+                "tab {index} selects {expected:?}"
+            );
+        }
     }
 
     #[test]
@@ -1194,7 +1401,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_blur_drag_is_one_entry() {
+    fn cursor_card_is_toggle_and_size_only() {
         let mut rt = runtime(screen());
         // Cursor styling lives in the Cursor tab now, not on the video clip panel.
         rt.update(|app, _| {
@@ -1203,15 +1410,98 @@ mod tests {
             app.ui.left_tab = LeftTab::Cursor;
         });
         rt.frame(0.02);
-        drag(&mut rt, "cursor/motion-blur", 30.0);
+        // The balanced default cursor needs no tuning: no style tabs, no
+        // idle-hide scrub and no motion-blur slider — just the toggle+size.
+        for gone in ["cursor/style", "cursor/idle-hide", "cursor/motion-blur"] {
+            assert!(rt.find(gone).is_none(), "{gone} must be gone");
+        }
+        assert!(
+            rt.find("toggle/Synthetic cursor").is_some(),
+            "the cursor toggle stays"
+        );
+        drag(&mut rt, "cursor/size", 30.0);
         let clip = rt
             .state
             .store
             .project()
             .find_clip(&ClipId::from("clip-screen"))
             .expect("screen clip");
-        assert!(clip.effects.motion_blur > 0.0);
-        assert_eq!(rt.state.store.history_len(), 1);
+        assert!(
+            clip.effects.cursor_size.unwrap_or(1.0) > 1.0,
+            "size drag edits the clip"
+        );
+        assert_eq!(rt.state.store.history_len(), 1, "one gesture, one entry");
+    }
+
+    #[test]
+    fn canvas_aspect_change_reframes_clips_inside_new_canvas() {
+        // 1920×1080 → 1080×1920 (16:9 → 9:16) in ONE store edit: the screen
+        // take contain-fits centred and the webcam bubble stays inside its
+        // bottom-right corner, both fully within the new canvas bounds.
+        let mut rt = runtime(screen());
+        rt.update(|app, _| {
+            app.store.execute(
+                "Canvas aspect",
+                Box::new(|project| apply_canvas_size(project, 1080, 1920)),
+            );
+        });
+        rt.frame(0.02);
+        let project = rt.state.store.project().clone();
+        assert_eq!((project.canvas.width, project.canvas.height), (1080, 1920));
+        assert_eq!(
+            rt.state.store.history_len(),
+            1,
+            "resize + reframe is one entry"
+        );
+
+        let screen = project
+            .find_clip(&ClipId::from("clip-screen"))
+            .expect("screen clip");
+        assert_eq!(screen.transform.width, 1080.0);
+        assert_eq!(screen.transform.height, 607.5);
+        assert_eq!(screen.transform.x, 0.0);
+        assert_eq!(screen.transform.y, 656.25);
+        assert!(
+            (screen.transform.width / screen.transform.height - 16.0 / 9.0).abs() < 1e-9,
+            "screen aspect preserved"
+        );
+
+        let webcam = project
+            .find_clip(&ClipId::from("clip-webcam"))
+            .expect("webcam clip");
+        for clip in [screen, webcam] {
+            let t = clip.transform;
+            assert!(
+                t.x >= 0.0 && t.y >= 0.0 && t.x + t.width <= 1080.0 && t.y + t.height <= 1920.0,
+                "clip {} stays inside the 1080×1920 canvas: {t:?}",
+                clip.id
+            );
+        }
+        assert_eq!(
+            webcam.transform.width, webcam.transform.height,
+            "bubble stays square"
+        );
+        assert!(
+            webcam.transform.x > 540.0 && webcam.transform.y > 960.0,
+            "webcam stays bottom-right: {:?}",
+            webcam.transform
+        );
+
+        // Undo restores the old canvas and both transforms together.
+        assert!(rt.state.store.undo());
+        let restored = rt.state.store.project();
+        assert_eq!(
+            (restored.canvas.width, restored.canvas.height),
+            (1920, 1080)
+        );
+        assert_eq!(
+            restored
+                .find_clip(&ClipId::from("clip-screen"))
+                .expect("screen clip restored")
+                .transform
+                .width,
+            1920.0
+        );
     }
 
     #[test]
@@ -1234,7 +1524,10 @@ mod tests {
         );
 
         show_project_group(&mut rt, ProjectGroup::Canvas);
-        assert!(rt.find("section/canvas").is_some(), "canvas card renders");
+        assert!(
+            rt.find("section/canvas").is_none(),
+            "the read-only canvas stats card is removed"
+        );
         assert!(
             rt.find("section/background").is_some(),
             "background card renders"
@@ -1445,7 +1738,9 @@ mod tests {
     }
 
     #[test]
-    fn webcam_card_has_no_border_or_shape_transitions_and_adds_camera_fullscreen() {
+    fn webcam_card_has_no_border_shape_transitions_or_camera_fullscreen() {
+        // Camera fullscreen lives only in the timeline Effects (`+`) dropdown:
+        // the webcam card offers neither the add button nor a segment list.
         let mut rt = runtime(screen());
         select_clip(&mut rt, "clip-webcam", ClipGroup::Look);
         for gone in ["webcam/border", "webcam/border-color", "webcam/transition"] {
@@ -1455,8 +1750,8 @@ mod tests {
             );
         }
         assert!(
-            rt.find("action/Camera Fullscreen").is_some(),
-            "the prominent Camera Fullscreen action renders"
+            rt.find("action/Camera Fullscreen").is_none(),
+            "Camera Fullscreen is added from the Effects dropdown, not here"
         );
         assert!(
             rt.find("webcam/shadow").is_some(),
@@ -1466,41 +1761,29 @@ mod tests {
             rt.find("webcam/blur-strength").is_some(),
             "background blur controls stay"
         );
-
-        tap(&mut rt, "action/Camera Fullscreen");
-        let segments = rt.state.store.project().camera_focus.clone();
-        assert_eq!(segments.len(), 1, "one segment added at the playhead");
-        assert!(
-            (segments[0].start - 4.0).abs() < 1e-9,
-            "starts at the playhead"
-        );
-        assert!(
-            (segments[0].end - segments[0].start - 3.0).abs() < 1e-9,
-            "3.0s long"
-        );
-        assert_eq!(segments[0].transition_in, 0.45);
-        assert_eq!(segments[0].transition_out, 0.45);
-        assert_eq!(rt.state.store.history_len(), 1, "one undo entry");
-        assert!(
-            rt.find("section/camera-focus-segment").is_some(),
-            "adding selects the segment and opens its contextual card"
-        );
-        assert!(rt.find("camera-focus/start").is_some());
-        assert!(rt.find("camera-focus/end").is_some());
-        assert!(rt.find("camera-focus/transition").is_some());
     }
 
     #[test]
-    fn webcam_camera_focus_list_row_opens_the_segment_card() {
+    fn webcam_card_does_not_list_camera_fullscreen_segments() {
         let mut project = create_demo_project();
         let segment = pure::create_camera_focus_segment(2.0);
         let id = segment.id.clone();
         project.camera_focus = vec![segment];
         let mut rt = runtime(TestApp::new(project));
         select_clip(&mut rt, "clip-webcam", ClipGroup::Look);
-        tap(&mut rt, &format!("webcam/camera-focus/{id}"));
-        assert_eq!(rt.state.ui.selected_camera_focus.as_ref(), Some(&id));
-        assert!(rt.find("section/camera-focus-segment").is_some());
+        assert!(
+            rt.find(&format!("webcam/camera-focus/{id}")).is_none(),
+            "existing segments are not listed on the webcam card"
+        );
+        assert!(
+            rt.find("action/Camera Fullscreen").is_none(),
+            "no add button on the webcam card"
+        );
+        assert_eq!(
+            rt.state.store.project().camera_focus.len(),
+            1,
+            "the segment itself still exists (added via the Effects dropdown)"
+        );
     }
 
     #[test]
@@ -1520,8 +1803,8 @@ mod tests {
         drag(&mut rt, "camera-focus/transition", -60.0);
         let segments = rt.state.store.project().camera_focus.clone();
         assert!(
-            segments[0].transition_in < 0.45,
-            "transition shortened: {}",
+            segments[0].transition_in < 0.85,
+            "transition shortened from the 0.85s default: {}",
             segments[0].transition_in
         );
         assert_eq!(segments[0].transition_out, segments[0].transition_in);
@@ -1548,13 +1831,149 @@ mod tests {
             rt.find("zoom-segment/scale").is_some(),
             "the selected segment opens its editor"
         );
-        drag(&mut rt, "zoom-segment/lead-in", 16.0);
+        // Block timing scrubs are gone (the timeline block owns them), but the
+        // transition (lead-in/tail) slider is back; scale edits.
+        assert!(rt.find("zoom-segment/lead-in").is_none());
+        assert!(rt.find("zoom-segment/transition").is_some());
+        assert!(rt.find("zoom-segment/focus-x").is_none());
+        drag(&mut rt, "zoom-segment/scale", 16.0);
         let segments = rt.state.store.project().zooms.clone().unwrap_or_default();
         assert!(
-            (segments[0].ramp_in.unwrap_or(1.0) - 1.0).abs() > 1e-6,
-            "lead-in ramp edited"
+            (segments[0].scale - 1.25).abs() > 1e-6,
+            "zoom scale edited: {}",
+            segments[0].scale
         );
         assert_eq!(rt.state.store.history_len(), 1);
+    }
+
+    #[test]
+    fn zoom_segment_transition_slider_sets_both_ramps_in_one_entry() {
+        let mut project = create_demo_project();
+        let segment = pure::create_zoom_segment(2.0, 2.0, 1.5);
+        let id = segment.id.clone();
+        project.zooms = Some(vec![segment]);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.selected_zoom = Some(id.clone());
+            app.ui.open_context(ContextPanel::Zoom(id));
+        });
+        rt.frame(0.02);
+        assert!(rt.find("zoom-segment/transition").is_some());
+
+        drag(&mut rt, "zoom-segment/transition", -40.0);
+        let segments = rt.state.store.project().zooms.clone().unwrap_or_default();
+        let ramp_in = segments[0].ramp_in.expect("lead-in ramp set");
+        let ramp_out = segments[0].ramp_out.expect("tail ramp set");
+        assert_eq!(ramp_in, ramp_out, "one slider drives both ramps together");
+        assert!(
+            (0.15..1.0).contains(&ramp_in),
+            "transition shortened from the 1s default, within 150ms..=2s: {ramp_in}"
+        );
+        assert_eq!(rt.state.store.history_len(), 1, "one gesture, one entry");
+
+        assert!(rt.state.store.undo());
+        let segments = rt.state.store.project().zooms.clone().unwrap_or_default();
+        assert_eq!(segments[0].ramp_in, Some(1.0), "undo restores the lead-in");
+        assert_eq!(segments[0].ramp_out, Some(1.0), "undo restores the tail");
+    }
+
+    #[test]
+    fn effects_tab_adds_camera_fullscreen_at_the_playhead() {
+        let mut rt = runtime(screen());
+        rt.update(|app, _| {
+            app.ui.left_tab = LeftTab::Effects;
+            app.ui.close_context();
+        });
+        rt.frame(0.02);
+        // All three effects are addable from the Inspector Effects tab.
+        assert!(
+            rt.find("action/Add segment here").is_some(),
+            "zoom add button"
+        );
+        assert!(
+            rt.find("action/Add block at playhead").is_some(),
+            "blur add button"
+        );
+        assert!(
+            rt.find("action/Camera Fullscreen").is_some(),
+            "camera fullscreen add button on the Effects tab"
+        );
+
+        tap(&mut rt, "action/Camera Fullscreen");
+        let segments = rt.state.store.project().camera_focus.clone();
+        assert_eq!(segments.len(), 1, "one camera fullscreen segment added");
+        assert!(
+            (segments[0].start - 4.0).abs() < 1e-9,
+            "segment starts at the playhead: {}",
+            segments[0].start
+        );
+        assert!(
+            (segments[0].end - segments[0].start - 4.0).abs() < 1e-9,
+            "segment is 4.0s long"
+        );
+        assert_eq!(
+            rt.state.ui.selected_camera_focus.as_ref(),
+            Some(&segments[0].id),
+            "the new segment is selected"
+        );
+        assert_eq!(rt.state.store.history_len(), 1, "one entry");
+        rt.frame(0.02);
+        assert!(
+            rt.find("camera-focus/transition").is_some(),
+            "its contextual inspector card opens"
+        );
+    }
+
+    #[test]
+    fn background_media_tabs_offer_upload_without_a_project_list() {
+        use ezdit_model::{AssetId, AssetMetadata, MediaKind, ProjectAsset};
+
+        let mut project = create_demo_project();
+        project.background.kind = ezdit_model::BackgroundType::Image;
+        let mut metadata = AssetMetadata::image(1920, 1080, "image/png");
+        metadata.kind = MediaKind::Image;
+        project.assets = Some(vec![ProjectAsset {
+            id: AssetId::from("bg-custom"),
+            name: "custom.png".to_owned(),
+            rel_path: None,
+            abs_path: Some("/tmp/custom.png".to_owned()),
+            fingerprint: String::new(),
+            metadata,
+            extra: serde_json::Map::new(),
+        }]);
+        let mut rt = runtime(TestApp::new(project));
+        rt.update(|app, _| {
+            app.ui.left_tab = LeftTab::Canvas;
+            app.ui.close_context();
+        });
+        rt.frame(0.02);
+
+        assert!(
+            rt.find("action/Upload image").is_some(),
+            "the Image tab offers a single Upload button"
+        );
+        assert!(
+            rt.find("background/media/bg-custom").is_none(),
+            "project media is no longer listed as background picks"
+        );
+        assert!(
+            !rt.accessibility_json()
+                .to_string()
+                .contains("From this project"),
+            "no From-project picker remains"
+        );
+        // The scratch host's upload is a no-op: tapping must not block on a
+        // native dialog or edit the project.
+        tap(&mut rt, "action/Upload image");
+        assert_eq!(rt.state.store.history_len(), 0);
+
+        tap(&mut rt, "background/type/3");
+        rt.frame(0.02);
+        assert!(
+            rt.find("action/Upload video").is_some(),
+            "the Video tab offers a single Upload button"
+        );
+        assert!(rt.find("action/Upload image").is_none());
     }
 
     #[test]
@@ -1638,7 +2057,9 @@ mod tests {
     }
 
     #[test]
-    fn caption_font_choice_is_one_entry() {
+    fn caption_contextual_card_shows_text_and_delete_only() {
+        // The per-caption card inherits the global style (edited on the general
+        // Captions card) instead of duplicating the full style editor.
         let mut project = create_demo_project();
         let id = CaptionId::from("cap-1");
         project.captions.push(Caption {
@@ -1656,13 +2077,20 @@ mod tests {
             app.ui.open_context(ContextPanel::Caption(id));
         });
         rt.frame(0.02);
-        tap(&mut rt, "captions/font/1");
-        let caption = &rt.state.store.project().captions[0];
-        assert_eq!(
-            caption.style.as_ref().map(|style| style.font),
-            Some(ezdit_model::CaptionFont::Serif)
-        );
-        assert_eq!(rt.state.store.history_len(), 1);
+        assert!(rt.find("captions/text").is_some(), "the text editor stays");
+        assert!(rt.find("action/Delete caption").is_some(), "Delete stays");
+        for gone in [
+            "captions/font/1",
+            "captions/size",
+            "captions/start",
+            "captions/end",
+        ] {
+            assert!(
+                rt.find(gone).is_none(),
+                "{gone} moved off the contextual card"
+            );
+        }
+        assert_eq!(rt.state.store.history_len(), 0);
     }
 
     #[test]
@@ -1761,7 +2189,9 @@ mod tests {
     }
 
     #[test]
-    fn caption_retime_drag_is_one_entry() {
+    fn caption_timing_lives_on_the_timeline_block() {
+        // Start/End scrubs are gone from the card: retiming happens by dragging
+        // the caption block (or its edges) on the timeline.
         let mut project = create_demo_project();
         let id = CaptionId::from("cap-1");
         project.captions.push(Caption {
@@ -1779,10 +2209,10 @@ mod tests {
             app.ui.open_context(ContextPanel::Caption(id));
         });
         rt.frame(0.02);
-        drag(&mut rt, "captions/end", 20.0);
-        let caption = &rt.state.store.project().captions[0];
-        assert!(caption.end > 2.5);
-        assert_eq!(rt.state.store.history_len(), 1);
+        for gone in ["captions/start", "captions/end"] {
+            assert!(rt.find(gone).is_none(), "{gone} must be gone");
+        }
+        assert_eq!(rt.state.store.history_len(), 0);
     }
 
     #[test]
@@ -1933,14 +2363,22 @@ mod tests {
                 && rt.find("blur/height").is_none(),
             "position and size scrubbers are removed from the inspector"
         );
-        drag(&mut rt, "blur/rotation", 20.0);
+        // Rotation/timing scrubs are gone (timeline/preview own them); strength edits.
+        assert!(rt.find("blur/rotation").is_none());
+        assert!(rt.find("blur/start").is_none());
+        assert!(rt.find("blur/duration").is_none());
+        drag(&mut rt, "blur/strength", 20.0);
         let blocks = rt.state.store.project().blurs.clone().unwrap_or_default();
-        assert!(blocks[1].rotation != 0.0, "the rotation changed");
+        assert!(
+            (blocks[1].strength - 0.85).abs() > 1e-9,
+            "the strength changed: {}",
+            blocks[1].strength
+        );
         assert_eq!(rt.state.store.history_len(), 2);
     }
 
     #[test]
-    fn background_rgb_sliders_edit_hex_and_clear_legacy_preset() {
+    fn background_spectrum_bars_edit_hex_and_clear_legacy_preset() {
         let mut project = create_demo_project();
         project.background.from = "#102030".to_owned();
         project.background.to = "#405060".to_owned();
@@ -1948,17 +2386,14 @@ mod tests {
         let mut rt = runtime(TestApp::new(project));
         show_project_group(&mut rt, ProjectGroup::Look);
 
-        // Gradient presets, the motion picker and the swatch row are gone;
-        // start/end colours are RGB sliders (0-255 per channel) instead.
+        // Gradient presets, the motion picker, the swatch row and the old
+        // per-channel RGB sliders are gone; start/end colours are compact
+        // horizontal spectrum bars instead.
         for gone in [
             "background/preset/Sage",
             "background/motion",
             "background/from/#151513",
             "background/to/#f2efe9",
-        ] {
-            assert!(rt.find(gone).is_none(), "{gone} must be gone");
-        }
-        for present in [
             "background/from/r",
             "background/from/g",
             "background/from/b",
@@ -1966,34 +2401,101 @@ mod tests {
             "background/to/g",
             "background/to/b",
         ] {
-            assert!(rt.find(present).is_some(), "{present} slider is present");
+            assert!(rt.find(gone).is_none(), "{gone} must be gone");
+        }
+        for present in ["background/from", "background/to"] {
+            assert!(
+                rt.find(present).is_some(),
+                "{present} spectrum bar is present"
+            );
         }
 
-        // Scrubbing Start R by +40pt adds 10 (dx/4, step 1): #10 -> #1a.
-        drag(&mut rt, "background/from/r", 40.0);
+        // Dragging the Start bar right rotates the hue off the original
+        // #102030 while tone (lightness) is preserved; the drag is one
+        // gesture / one undo entry and clears the legacy preset.
+        drag(&mut rt, "background/from", 40.0);
         let background = &rt.state.store.project().background;
-        assert_eq!(background.from.to_lowercase(), "#1a2030");
+        assert_ne!(
+            background.from.to_lowercase(),
+            "#102030",
+            "dragging the spectrum bar changes the start colour"
+        );
+        assert!(
+            background.from.starts_with('#') && background.from.len() == 7,
+            "start colour stays #rrggbb: {}",
+            background.from
+        );
         assert_eq!(
             background.preset, None,
-            "editing an RGB channel clears the legacy preset"
+            "editing a spectrum bar clears the legacy preset"
         );
         assert_eq!(rt.state.store.history_len(), 1, "one drag, one entry");
     }
 
     #[test]
-    fn background_rgb_sliders_fit_inside_the_card() {
+    fn background_spectrum_bars_fit_inside_the_card() {
         let mut rt = runtime(screen());
         show_project_group(&mut rt, ProjectGroup::Look);
-        let first = rect(&rt, "background/from/r").expect("start R slider");
-        let last = rect(&rt, "background/to/b").expect("end B slider");
+        let first = rect(&rt, "background/from").expect("start spectrum bar");
+        let last = rect(&rt, "background/to").expect("end spectrum bar");
         assert!(
             first[0] >= 0.0 && last[0] + last[2] <= DEFAULT_WIDTH,
-            "RGB sliders stay inside the card ({first:?} … {last:?})"
+            "spectrum bars stay inside the card ({first:?} … {last:?})"
         );
         assert!(
             last[1] >= first[1] + first[3] - 0.5,
-            "the end-colour sliders sit below the start-colour ones"
+            "the end-colour bar sits below the start-colour bar"
         );
+    }
+
+    #[test]
+    fn spectrum_thumb_tracks_the_pointer_across_the_whole_bar() {
+        let mut rt = runtime(screen());
+        show_project_group(&mut rt, ProjectGroup::Look);
+
+        let bar = rect(&rt, "background/from").expect("start spectrum bar");
+        let y = bar[1] + bar[3] * 0.5;
+        let thumb_fraction = |rt: &Runtime<TestApp>| {
+            let thumb = rect(rt, "background/from/thumb").expect("spectrum thumb");
+            let center = thumb[0] + thumb[2] * 0.5;
+            f64::from((center - bar[0]) / bar[2])
+        };
+
+        // Clicking (and dragging) at each position must park the thumb
+        // there: monotonically advancing, never sticking to an edge, and
+        // inside the bar even at the far right end.
+        let mut previous = -1.0_f64;
+        for target in [0.05_f32, 0.25, 0.5, 0.75, 0.95] {
+            let x = bar[0] + bar[2] * target;
+            rt.pointer_down(x, y);
+            rt.frame(0.03);
+            rt.pointer_move(x, y);
+            // The thumb spacer springs to its new share; let it settle
+            // before measuring (mid-animation rects lag the colour).
+            for _ in 0..120 {
+                rt.frame(1.0 / 60.0);
+            }
+            let got = thumb_fraction(&rt);
+            assert!(
+                (got - f64::from(target)).abs() < 0.06,
+                "thumb at {got:.3} after pressing fraction {target}"
+            );
+            assert!(
+                got > previous,
+                "thumb advances monotonically: {previous} -> {got}"
+            );
+            previous = got;
+            rt.pointer_up(x, y);
+            rt.frame(0.08);
+            // The stored colour round-trips back to (nearly) the pressed
+            // position, so releasing and repainting keeps the thumb put.
+            let repainted = thumb_fraction(&rt);
+            assert!(
+                (repainted - f64::from(target)).abs() < 0.06,
+                "thumb stays at {repainted:.3} after release at fraction {target}"
+            );
+        }
+        assert_eq!(rt.state.store.history_len(), 5, "one entry per press-drag");
     }
 
     #[test]
@@ -2016,13 +2518,74 @@ mod tests {
     }
 
     #[test]
-    fn canvas_card_lists_project_stats() {
+    fn screen_clip_with_embedded_audio_shows_the_compact_audio_card() {
+        use ezdit_model::{AssetId, AssetMetadata, MediaKind, ProjectAsset};
+
+        let mut project = create_demo_project();
+        for track in &mut project.tracks {
+            for clip in &mut track.clips {
+                if clip.id == ClipId::from("clip-screen") {
+                    clip.media_id = Some(AssetId::from("rec-screen"));
+                }
+            }
+        }
+        let mut metadata = AssetMetadata::image(1920, 1080, "video/mp4");
+        metadata.kind = MediaKind::Video;
+        metadata.has_audio = true;
+        metadata.audio_codec = Some("aac".to_owned());
+        project.assets = Some(vec![ProjectAsset {
+            id: AssetId::from("rec-screen"),
+            name: "rec-screen.mp4".to_owned(),
+            rel_path: None,
+            abs_path: None,
+            fingerprint: String::new(),
+            metadata,
+            extra: serde_json::Map::new(),
+        }]);
+        let mut rt = runtime(TestApp::new(project));
+
+        select_clip(&mut rt, "clip-screen", ClipGroup::Look);
+        assert!(
+            rt.find("section/audio").is_some(),
+            "embedded-audio card renders"
+        );
+        assert!(rt.find("audio/volume").is_some(), "volume slider renders");
+        assert!(rt.find("audio/fade-in").is_some(), "fade-in renders");
+        assert!(rt.find("audio/fade-out").is_some(), "fade-out renders");
+        assert!(rt.find("toggle/Mute clip").is_some(), "mute toggle renders");
+
+        tap(&mut rt, "toggle/Mute clip");
+        let clip = rt
+            .state
+            .store
+            .project()
+            .find_clip(&ClipId::from("clip-screen"))
+            .expect("screen clip");
+        assert!(clip.muted, "mute is written to the screen clip");
+
+        // The webcam clip has no audio-carrying asset: no card, no clutter.
+        select_clip(&mut rt, "clip-webcam", ClipGroup::Look);
+        assert!(
+            rt.find("section/audio").is_none(),
+            "silent webcam clip gets no audio card"
+        );
+    }
+
+    #[test]
+    fn canvas_tab_shows_background_without_stats_card() {
+        // The read-only resolution/fps/duration/tracks tiles are removed; the
+        // Canvas tab shows only the Background card.
         let mut rt = runtime(screen());
         rt.update(|app, _| app.ui.left_tab = LeftTab::Canvas);
         rt.frame(0.02);
-        assert!(rt.find("section/canvas").is_some(), "canvas card renders");
-        let scope = rt.state.store.project().canvas;
-        assert_eq!(scope.width, 1920);
+        assert!(
+            rt.find("section/canvas").is_none(),
+            "the stats card is gone"
+        );
+        assert!(
+            rt.find("section/background").is_some(),
+            "background card renders"
+        );
     }
 
     #[test]

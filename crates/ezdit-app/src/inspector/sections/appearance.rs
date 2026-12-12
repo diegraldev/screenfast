@@ -1,7 +1,7 @@
 //! Appearance card: corner radius, layer shadow and device frame.
 
 use ezdit_model::{Clip, ClipPatch, DeviceFrame, DeviceFrameKind, Shadow, TransformPatch};
-use rune::{El, col};
+use rune::{El, col, row};
 
 use super::super::pure::DEFAULT_LAYER_RADIUS;
 use super::super::{Host, Section, Swatch, widgets};
@@ -29,6 +29,48 @@ const CHROME: &[Swatch] = &[
     Swatch {
         hex: "#8e9299",
         name: "Stone",
+    },
+];
+
+/// A one-click Look preset: a sensible radius/shadow/frame combination applied
+/// to the clip in a single undoable edit. Fine-tuning stays on the sliders below.
+#[derive(Clone, Copy)]
+struct LookPreset {
+    slug: &'static str,
+    label: &'static str,
+    radius: f64,
+    shadow_opacity: Option<f64>,
+    frame: Option<DeviceFrameKind>,
+}
+
+const LOOKS: [LookPreset; 4] = [
+    LookPreset {
+        slug: "clean",
+        label: "Clean",
+        radius: 18.0,
+        shadow_opacity: None,
+        frame: None,
+    },
+    LookPreset {
+        slug: "window",
+        label: "Window",
+        radius: 18.0,
+        shadow_opacity: Some(0.35),
+        frame: Some(DeviceFrameKind::Macos),
+    },
+    LookPreset {
+        slug: "browser",
+        label: "Browser",
+        radius: 12.0,
+        shadow_opacity: Some(0.35),
+        frame: Some(DeviceFrameKind::Browser),
+    },
+    LookPreset {
+        slug: "full-bleed",
+        label: "Full-bleed",
+        radius: 0.0,
+        shadow_opacity: None,
+        frame: None,
     },
 ];
 
@@ -66,6 +108,53 @@ pub fn view<S: Host>(state: &S, clip: &Clip, show_shadow: bool) -> El {
     let shadow = clip.shadow;
     let frame_color = clip.frame.as_ref().and_then(|frame| frame.color.clone());
     let current_frame = selected_frame(clip);
+
+    let mut look_row = row().w_full().gap(4.0).items_center();
+    for look in LOOKS {
+        let look_id = clip.id.clone();
+        let look_frame_color = frame_color.clone();
+        look_row = look_row.child(
+            crate::ui::button(
+                look.label,
+                crate::ui::Variant::Secondary,
+                crate::ui::Size::Sm,
+                move |s: &mut S| {
+                    let look_id = look_id.clone();
+                    let look_frame_color = look_frame_color.clone();
+                    s.edit_project("Look preset", move |project| {
+                        for track in &mut project.tracks {
+                            for item in &mut track.clips {
+                                if item.id != look_id {
+                                    continue;
+                                }
+                                item.transform.radius = look.radius;
+                                if show_shadow {
+                                    item.shadow = look.shadow_opacity.map(|opacity| Shadow {
+                                        opacity: Some(opacity),
+                                        ..Shadow::default()
+                                    });
+                                }
+                                item.frame = look.frame.map(|kind| DeviceFrame {
+                                    kind,
+                                    color: look_frame_color.clone(),
+                                });
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                },
+            )
+            .key(format!("appearance/look/{}", look.slug))
+            .grow(1.0)
+            .min_w(0.0),
+        );
+    }
+    let look_row = col()
+        .w_full()
+        .gap(5.0)
+        .child(crate::ui::section_label("LOOK"))
+        .child(look_row);
 
     let radius_slider = widgets::slider(
         state,
@@ -192,7 +281,7 @@ pub fn view<S: Host>(state: &S, clip: &Clip, show_shadow: bool) -> El {
         None,
         Some(("Reset appearance", reset)),
         move || {
-            let mut body = col().gap(8.0).child(radius_slider);
+            let mut body = col().gap(8.0).child(look_row).child(radius_slider);
             if show_shadow {
                 body = body.child(shadow_slider);
             }

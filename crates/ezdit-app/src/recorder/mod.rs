@@ -11,6 +11,7 @@
 //! - [`pickers`] — the single automatic share-screen panel, device dropdowns, toggles, the
 //!   anchored settings popover and the setup card.
 //! - [`countdown`] — the spring pre-roll overlay and the in-header recording strip.
+//! - [`sfx`] — the soft countdown tick / record-start chime cues.
 //! - [`hud`] — the always-on-top HUD window (Windows/macOS capture-excluded, Linux dot) and its
 //!   window options.
 //! - [`hotkeys`] — global shortcut labels plus OS registration.
@@ -27,6 +28,7 @@ pub mod hud;
 pub mod onboarding;
 pub mod pickers;
 pub mod session_worker;
+pub mod sfx;
 pub mod state;
 
 pub use hotkeys::{HotkeyAction, HotkeyError, HotkeyMap, NativeHotkeys, Shortcut};

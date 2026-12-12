@@ -517,6 +517,64 @@ fn audio_chunks_golden() {
     assert_close(&case(&golden, "silent")["output"], &actual, "silent");
 }
 
+#[test]
+fn screen_and_webcam_clips_carry_embedded_audio_into_the_plan_and_mixdown() {
+    // Recordings mux system audio into the screen file and mic audio into the webcam file,
+    // so those video clips must be audible in preview (plan) and export (mixdown) with no
+    // separate audio clips on the timeline.
+    let mut screen = clip("screen", ClipKind::Screen);
+    screen.duration = 4.0;
+    let mut webcam = clip("cam", ClipKind::Webcam);
+    webcam.start = 4.0;
+    webcam.duration = 4.0;
+    let mut still = clip("still", ClipKind::Image);
+    still.start = 8.0;
+    let project = project_with(vec![track(
+        "video",
+        TrackKind::Video,
+        vec![screen, webcam, still],
+    )]);
+
+    let plan = plan_audio_window(&project, 0.0, 9.0);
+    let planned: Vec<&str> = plan
+        .clips
+        .iter()
+        .map(|planned| planned.clip_id.as_str())
+        .collect();
+    assert!(
+        planned.contains(&"screen"),
+        "screen embedded audio planned: {planned:?}"
+    );
+    assert!(
+        planned.contains(&"cam"),
+        "webcam embedded audio planned: {planned:?}"
+    );
+    assert!(
+        !planned.contains(&"still"),
+        "images stay silent: {planned:?}"
+    );
+
+    // Export mixdown decodes the same placements when the assets report audio.
+    let chunks = collect_chunks(&project);
+    assert!(
+        !chunks.is_empty(),
+        "mixdown emits chunks for embedded audio"
+    );
+    let audible = chunks.iter().any(|chunk| {
+        chunk["channels"].as_array().is_some_and(|channels| {
+            channels.iter().any(|channel| {
+                channel["max"]
+                    .as_f64()
+                    .is_some_and(|peak| peak.abs() > 1e-9)
+                    || channel["min"]
+                        .as_f64()
+                        .is_some_and(|peak| peak.abs() > 1e-9)
+            })
+        })
+    });
+    assert!(audible, "mixdown carries the embedded audio signal");
+}
+
 fn project_with(tracks: Vec<Track>) -> Project {
     let mut project = Project::blank(ProjectId::from("project"), "Project");
     project.tracks = tracks;

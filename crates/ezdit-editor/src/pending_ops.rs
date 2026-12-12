@@ -484,7 +484,7 @@ fn apply_camera_focus_op(
     (*op(&std::sync::Arc::new(project.clone()))).clone()
 }
 
-/// Creates a camera fullscreen segment with the default 0.45s ramps.
+/// Creates a camera fullscreen segment with the default 0.85s ramps.
 #[must_use]
 pub fn create_camera_focus_segment(
     id: CameraFocusId,

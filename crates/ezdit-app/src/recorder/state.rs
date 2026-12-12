@@ -216,7 +216,9 @@ fn default_label(kind: DeviceKind) -> &'static str {
 pub struct KeysPreferences {
     /// Generate the keystroke overlay when a take lands.
     pub overlay: bool,
-    /// Generate click and typing SFX when a take lands.
+    /// Generate click SFX when a take lands. Typing beds stay off by
+    /// default in the SFX planner even with this on (see
+    /// `ezdit_autoedit::SfxPlanOptions::include_typing`).
     pub sfx: bool,
 }
 
@@ -678,7 +680,7 @@ pub enum Msg {
     ToggleAutoZoom(bool),
     /// Toggle the keystroke overlay.
     ToggleKeysOverlay(bool),
-    /// Toggle click and typing SFX.
+    /// Toggle the click SFX generated when a take lands.
     ToggleKeysSfx(bool),
     /// Toggle global hotkeys.
     ToggleHotkeys(bool),
@@ -690,6 +692,8 @@ pub enum Msg {
     SetFrameRate(u32),
     /// Open a dropdown by id, or close it when `None`.
     OpenSelect(Option<&'static str>),
+    /// Expand or collapse the setup card's Advanced disclosure.
+    ToggleAdvanced,
     /// Start a take.
     Start,
     /// Pause or resume.
@@ -750,6 +754,9 @@ pub struct Recorder {
     pub hotkeys: HotkeyMap,
     /// The open dropdown, if any.
     pub open_select: Option<&'static str>,
+    /// Whether the setup card's Advanced disclosure is expanded (collapsed by default:
+    /// only the share-screen panel, camera, microphone and Record are shown).
+    pub advanced_open: bool,
     /// The permission onboarding is dismissed.
     pub onboarding_dismissed: bool,
     /// The optional floating HUD is collapsed to its dot.
@@ -788,6 +795,7 @@ impl Recorder {
             hud_mode,
             hotkeys: HotkeyMap::default(),
             open_select: None,
+            advanced_open: false,
             onboarding_dismissed: true,
             // Always start expanded: the floating HUD is a real overlay on every desktop, so the
             // compact dot is only the user's explicit collapse choice.
@@ -1026,6 +1034,7 @@ impl Recorder {
                 }
             }
             Msg::OpenSelect(id) => self.open_select = id,
+            Msg::ToggleAdvanced => self.advanced_open = !self.advanced_open,
             Msg::Start => {
                 self.starting = true;
                 self.error = None;

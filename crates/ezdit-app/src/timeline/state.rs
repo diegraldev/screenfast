@@ -44,7 +44,7 @@ pub enum Edge {
 }
 
 /// A timed block on a non-clip lane.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SegmentRef {
     /// An effects-lane zoom block.
     Zoom(ZoomId),
@@ -90,8 +90,26 @@ impl SegmentRef {
             Self::Zoom(id) => TimelineSelection::Zoom(id.to_string()),
             Self::Caption(id) => TimelineSelection::Caption(id.to_string()),
             Self::Keystroke(id) => TimelineSelection::Keystroke(id.to_string()),
-            Self::Blur(id) => TimelineSelection::Caption(id.to_string()),
+            Self::Blur(id) => TimelineSelection::Blur(id.to_string()),
             Self::CameraFocus(id) => TimelineSelection::CameraFocus(id.to_string()),
+        }
+    }
+
+    /// The lane block a shared selection value refers to, if it is a segment
+    /// (clip selections return `None`).
+    #[must_use]
+    pub fn from_selection(selection: &TimelineSelection) -> Option<Self> {
+        match selection {
+            TimelineSelection::Zoom(id) => Some(Self::Zoom(ZoomId::from(id.as_str()))),
+            TimelineSelection::Caption(id) => Some(Self::Caption(CaptionId::from(id.as_str()))),
+            TimelineSelection::Keystroke(id) => {
+                Some(Self::Keystroke(KeystrokeId::from(id.as_str())))
+            }
+            TimelineSelection::Blur(id) => Some(Self::Blur(BlurBlockId::from(id.as_str()))),
+            TimelineSelection::CameraFocus(id) => {
+                Some(Self::CameraFocus(CameraFocusId::from(id.as_str())))
+            }
+            TimelineSelection::Clip(_) => None,
         }
     }
 }
@@ -195,8 +213,10 @@ pub struct Marquee {
     pub current_y: f64,
     /// Whether the box adds to the existing selection (Shift / Ctrl held).
     pub additive: bool,
-    /// Selection captured when the box started, unioned in additive mode.
+    /// Clip selection captured when the box started, unioned in additive mode.
     pub base: HashSet<ClipId>,
+    /// Lane-block selection captured when the box started, unioned in additive mode.
+    pub base_segments: HashSet<SegmentRef>,
 }
 
 impl Marquee {
@@ -248,6 +268,11 @@ pub struct TimelineState {
     pub selection: Option<TimelineSelection>,
     /// Every selected clip; the single `selection` mirrors the primary one for legacy readers.
     pub selected_clips: HashSet<ClipId>,
+    /// Every lane block (zoom, blur, camera focus, caption, keystroke) selected
+    /// together with [`Self::selected_clips`], e.g. by a marquee box spanning
+    /// the effects, track and text lanes. Single-click segment selections keep
+    /// living in `selection` / `selected_blur` for legacy readers.
+    pub selected_segments: HashSet<SegmentRef>,
     /// Last clip clicked without a modifier, anchoring Shift-click ranges.
     pub selection_anchor: Option<ClipId>,
     /// Selected blur block (the shared selection enum has no blur variant).
@@ -299,6 +324,7 @@ impl Default for TimelineState {
             viewport_height: 0.0,
             selection: None,
             selected_clips: HashSet::new(),
+            selected_segments: HashSet::new(),
             selection_anchor: None,
             selected_blur: None,
             marquee: None,
@@ -588,6 +614,7 @@ impl TimelineState {
     /// Selects a single clip, replacing any multi-selection.
     pub fn select_clip(&mut self, clip_id: &ClipId, store: &mut ezdit_model::Store) {
         self.selected_blur = None;
+        self.selected_segments.clear();
         self.selection_anchor = Some(clip_id.clone());
         if self.selected_clips.len() != 1 || !self.selected_clips.contains(clip_id) {
             self.selected_clips.clear();
@@ -600,6 +627,7 @@ impl TimelineState {
     /// Adds or removes one clip from the selection (`Ctrl` / `Cmd` click).
     pub fn toggle_clip(&mut self, clip_id: &ClipId, store: &mut ezdit_model::Store) {
         self.selected_blur = None;
+        self.selected_segments.clear();
         if !self.selected_clips.remove(clip_id) {
             self.selected_clips.insert(clip_id.clone());
             self.selection_anchor = Some(clip_id.clone());
@@ -617,6 +645,7 @@ impl TimelineState {
         store: &mut ezdit_model::Store,
     ) {
         self.selected_blur = None;
+        self.selected_segments.clear();
         let order = clip_order(project);
         let Some(target) = order.iter().position(|id| id == clip_id) else {
             self.select_clip(clip_id, store);
@@ -642,6 +671,7 @@ impl TimelineState {
 
     /// Replaces the selection with `clips`, mirroring the first into the store.
     pub fn replace_selection(&mut self, clips: HashSet<ClipId>, store: &mut ezdit_model::Store) {
+        self.selected_segments.clear();
         self.selected_clips = clips;
         let primary = self
             .selection_anchor
@@ -660,14 +690,32 @@ impl TimelineState {
         store.select_clip(primary);
     }
 
+    /// Every lane block currently selected, whichever field holds it: the
+    /// marquee multi-selection, the single `selection`, or the single blur.
+    fn selected_segment_snapshot(&self) -> HashSet<SegmentRef> {
+        let mut segments = self.selected_segments.clone();
+        if let Some(segment) = self.selection.as_ref().and_then(SegmentRef::from_selection) {
+            segments.insert(segment);
+        }
+        if let Some(blur) = &self.selected_blur {
+            segments.insert(SegmentRef::Blur(blur.clone()));
+        }
+        segments
+    }
+
     /// Starts a rubber-band selection at `x`, `y` in lane-space points.
     pub fn begin_marquee(&mut self, x: f64, y: f64, additive: bool) {
-        self.selected_blur = None;
-        let base = if additive {
-            self.selected_clips.clone()
+        // Snapshot before clearing the single-blur field below, so an additive
+        // box unions the previous block selection as well as the clips.
+        let (base, base_segments) = if additive {
+            (
+                self.selected_clips.clone(),
+                self.selected_segment_snapshot(),
+            )
         } else {
-            HashSet::new()
+            (HashSet::new(), HashSet::new())
         };
+        self.selected_blur = None;
         self.marquee = Some(Marquee {
             start_x: x,
             start_y: y,
@@ -675,6 +723,7 @@ impl TimelineState {
             current_y: y,
             additive,
             base,
+            base_segments,
         });
         self.drag = Some(Drag::Marquee);
     }
@@ -687,8 +736,16 @@ impl TimelineState {
         }
     }
 
-    /// Commits the clips caught by the live box, unioning the base in additive mode.
-    pub fn apply_marquee(&mut self, clips: Vec<ClipId>, store: &mut ezdit_model::Store) {
+    /// Commits the clips and lane blocks caught by the live box, unioning the
+    /// bases in additive mode. Both sets stay selected together (clips in
+    /// `selected_clips`, blocks in `selected_segments`) so every lane highlights
+    /// while dragging and after release, and one Delete removes them all.
+    pub fn apply_marquee(
+        &mut self,
+        clips: Vec<ClipId>,
+        segments: Vec<SegmentRef>,
+        store: &mut ezdit_model::Store,
+    ) {
         let Some(marquee) = self.marquee.as_ref() else {
             return;
         };
@@ -698,7 +755,17 @@ impl TimelineState {
             HashSet::new()
         };
         next.extend(clips);
+        let mut next_segments = if marquee.additive {
+            marquee.base_segments.clone()
+        } else {
+            HashSet::new()
+        };
+        next_segments.extend(segments);
+        // `replace_selection` clears the segment set, so restore the marquee's
+        // blocks (and drop the single-blur field) afterwards.
         self.replace_selection(next, store);
+        self.selected_segments = next_segments;
+        self.selected_blur = None;
     }
 
     /// Keeps `selection` and the store pointing at a live member after a toggle.
@@ -733,6 +800,7 @@ impl TimelineState {
     /// Selects an arbitrary timeline block, clearing any clip selection.
     pub fn select_segment(&mut self, target: &SegmentRef, store: &mut ezdit_model::Store) {
         self.selected_clips.clear();
+        self.selected_segments.clear();
         self.selection_anchor = None;
         self.marquee = None;
         if let SegmentRef::Blur(id) = target {
@@ -746,9 +814,13 @@ impl TimelineState {
         store.select_clip(None);
     }
 
-    /// Whether a lane block is selected.
+    /// Whether a lane block is selected, individually or as part of a
+    /// multi-lane (marquee) selection.
     #[must_use]
     pub fn segment_is_selected(&self, target: &SegmentRef) -> bool {
+        if self.selected_segments.contains(target) {
+            return true;
+        }
         match target {
             SegmentRef::Blur(id) => self.selected_blur.as_ref() == Some(id),
             other => self.is_selected(&other.selection()),
@@ -759,16 +831,22 @@ impl TimelineState {
     pub fn clear_selection(&mut self, store: &mut ezdit_model::Store) {
         self.selection = None;
         self.selected_clips.clear();
+        self.selected_segments.clear();
         self.selection_anchor = None;
         self.selected_blur = None;
         self.marquee = None;
         store.select_clip(None);
     }
 
-    /// Whether `selection` is the current one.
+    /// Whether `selection` is the current one, individually or as part of the
+    /// multi-lane (marquee) segment selection.
     #[must_use]
     pub fn is_selected(&self, selection: &TimelineSelection) -> bool {
         self.selection.as_ref() == Some(selection)
+            || self
+                .selected_segments
+                .iter()
+                .any(|segment| &segment.selection() == selection)
     }
 
     /// Whether a clip is selected, individually or as part of the multi-selection.

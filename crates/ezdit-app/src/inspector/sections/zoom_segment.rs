@@ -1,43 +1,40 @@
-//! Zoom segment card: scale, focus, ease and spotlight for the selected Effects block.
+//! Zoom segment card: scale, transition, effect and spotlight for the
+//! selected Effects block.
+//!
+//! Block timing (start/end/duration) belongs to the timeline block itself:
+//! drag it or its edges there. Focus follows the recorded pointer telemetry
+//! by default.
 
-use ezdit_model::{ZoomEase, ZoomEffect, ZoomFocusMode, ZoomId, ZoomSegment};
-use rune::{El, col, row};
+use ezdit_model::{ZoomEffect, ZoomId, ZoomSegment};
+use rune::{El, col};
 
 use super::super::pure;
 use super::super::{Host, Section, widgets};
 
-const FOCUS_MODES: &[(&str, &str)] = &[("auto", "Follow cursor"), ("fixed", "Fixed point")];
-const EASES: &[(&str, &str)] = &[
-    ("spring", "Spring"),
-    ("ease", "Smooth"),
-    ("linear", "Linear"),
+/// The only effects offered in the picker, in tab order after `Inherit`:
+/// `EFFECTS[1..]` labels must stay aligned with this list by index.
+///
+/// `Dynamic3d` and `Dolly` are deliberately absent: the variants stay in
+/// `ezdit-model` so older projects still deserialize (and render), but a
+/// segment can no longer select them here. A legacy segment holding one of
+/// them shows `Inherit` selected until the user picks again; its stored
+/// effect is left untouched in the meantime.
+const PICKER_EFFECTS: &[ZoomEffect] = &[
+    ZoomEffect::Classic,
+    ZoomEffect::Tilt3d,
+    ZoomEffect::Float,
+    ZoomEffect::Lens,
 ];
 
 const EFFECTS: &[(&str, &str)] = &[
     ("inherit", "Inherit"),
     ("classic", "Classic"),
-    ("tilt-3d", "3D Stage"),
-    ("dynamic-3d", "Parallax"),
-    ("dolly", "Dolly"),
+    ("tilt-3d", "3D"),
     ("float", "Float"),
-    ("lens", "Lens Focus"),
+    ("lens", "Lens"),
 ];
 
-fn ease_index(ease: ZoomEase) -> usize {
-    match ease {
-        ZoomEase::Spring => 0,
-        ZoomEase::EaseInOut => 1,
-        ZoomEase::Linear => 2,
-    }
-}
-
-fn ease_at(index: usize) -> ZoomEase {
-    match index {
-        1 => ZoomEase::EaseInOut,
-        2 => ZoomEase::Linear,
-        _ => ZoomEase::Spring,
-    }
-}
+const _: () = assert!(EFFECTS.len() == PICKER_EFFECTS.len() + 1);
 
 fn update<S: Host>(
     state: &mut S,
@@ -54,12 +51,8 @@ fn update<S: Host>(
 
 /// Builds the zoom segment card.
 pub fn view<S: Host>(state: &S, segment: &ZoomSegment) -> El {
-    let p = crate::theme::palette();
-    let fps = state.project().canvas.fps;
     let id = segment.id.clone();
     let spotlight = segment.spotlight.unwrap_or_else(pure::default_spotlight);
-    let mode = segment.focus.mode;
-    let focus = segment.focus;
 
     let scale_id = id.clone();
     let scale = widgets::slider(
@@ -78,58 +71,35 @@ pub fn view<S: Host>(state: &S, segment: &ZoomSegment) -> El {
         },
     );
 
-    let mode_id = id.clone();
-    let focus_tabs = widgets::tabs(
+    // One Transition slider drives both ramps together (lead-in and tail),
+    // mirroring the camera fullscreen card: scrubbing sets `ramp_in` and
+    // `ramp_out` in a single gesture / one undo entry.
+    let transition_ms = (segment
+        .ramp_in
+        .or(segment.ramp_out)
+        .unwrap_or(pure::ZOOM_DEFAULT_LEAD_IN)
+        * 1000.0) as f32;
+    let transition_id = id.clone();
+    let transition = widgets::slider(
         state,
-        "zoom-segment/focus",
-        FOCUS_MODES,
-        if mode == ZoomFocusMode::Auto { 0 } else { 1 },
-        move |s, index| {
-            update(s, &mode_id, "Zoom focus", |segment| {
-                segment.focus.mode = if index == 0 {
-                    ZoomFocusMode::Auto
-                } else {
-                    ZoomFocusMode::Fixed
-                };
-            });
-        },
-    );
-
-    let focus_x_id = id.clone();
-    let focus_x = widgets::scrub(
-        state,
-        "zoom-segment/focus-x",
-        "Focus X",
-        (focus.x * 100.0).round(),
-        0.0,
-        100.0,
-        1.0,
-        "%",
+        "zoom-segment/transition",
+        "Transition",
+        transition_ms,
+        150.0,
+        2000.0,
+        "ms",
+        false,
         move |s, value| {
-            update(s, &focus_x_id, "Zoom focus", |segment| {
-                segment.focus.x = value / 100.0;
-            });
-        },
-    );
-    let focus_y_id = id.clone();
-    let focus_y = widgets::scrub(
-        state,
-        "zoom-segment/focus-y",
-        "Focus Y",
-        (focus.y * 100.0).round(),
-        0.0,
-        100.0,
-        1.0,
-        "%",
-        move |s, value| {
-            update(s, &focus_y_id, "Zoom focus", |segment| {
-                segment.focus.y = value / 100.0;
+            let seconds = f64::from(value) / 1000.0;
+            update(s, &transition_id, "Zoom transition", |segment| {
+                segment.ramp_in = Some(seconds);
+                segment.ramp_out = Some(seconds);
             });
         },
     );
 
     let effect_index = segment.effect.map_or(0, |effect| {
-        ZoomEffect::ALL
+        PICKER_EFFECTS
             .iter()
             .position(|candidate| *candidate == effect)
             .map_or(0, |position| position + 1)
@@ -145,54 +115,8 @@ pub fn view<S: Host>(state: &S, segment: &ZoomSegment) -> El {
                 segment.effect = if index == 0 {
                     None
                 } else {
-                    ZoomEffect::ALL.get(index - 1).copied()
+                    PICKER_EFFECTS.get(index - 1).copied()
                 };
-            });
-        },
-    );
-
-    let ease_id = id.clone();
-    let ease_tabs = widgets::tabs(
-        state,
-        "zoom-segment/ease",
-        EASES,
-        ease_index(segment.ease.unwrap_or_default()),
-        move |s, index| {
-            update(s, &ease_id, "Zoom easing", |segment| {
-                segment.ease = Some(ease_at(index));
-            });
-        },
-    );
-
-    let lead_in_id = id.clone();
-    let lead_in = widgets::scrub(
-        state,
-        "zoom-segment/lead-in",
-        "Lead-in",
-        segment.ramp_in.unwrap_or(pure::ZOOM_DEFAULT_LEAD_IN),
-        0.0,
-        3.0,
-        0.05,
-        "s",
-        move |s, value| {
-            update(s, &lead_in_id, "Zoom lead-in", |segment| {
-                segment.ramp_in = Some(value);
-            });
-        },
-    );
-    let tail_id = id.clone();
-    let tail = widgets::scrub(
-        state,
-        "zoom-segment/tail",
-        "Tail",
-        segment.ramp_out.unwrap_or(pure::ZOOM_DEFAULT_TAIL),
-        0.0,
-        3.0,
-        0.05,
-        "s",
-        move |s, value| {
-            update(s, &tail_id, "Zoom tail", |segment| {
-                segment.ramp_out = Some(value);
             });
         },
     );
@@ -269,25 +193,6 @@ pub fn view<S: Host>(state: &S, segment: &ZoomSegment) -> El {
         s.ui_mut().selected_zoom = None;
     };
 
-    let range = row()
-        .w_full()
-        .h(24.0)
-        .px(6.0)
-        .items_center()
-        .justify_between()
-        .radius(5.0)
-        .fill(p.sunken)
-        .child(
-            rune::text("Range")
-                .font(rune::tok::TextStyle::new(10.0, 440.0))
-                .color(p.faint),
-        )
-        .child(super::super::meta(format!(
-            "{} → {}",
-            crate::shell::timecode(segment.start, fps),
-            crate::shell::timecode(segment.end, fps)
-        )));
-
     let badge = Some(format!("×{:.2}", segment.scale));
 
     widgets::section(
@@ -296,22 +201,10 @@ pub fn view<S: Host>(state: &S, segment: &ZoomSegment) -> El {
         badge,
         Some(("Delete segment", Box::new(remove))),
         move || {
-            col().gap(8.0)
-                .child(range)
+            col()
+                .gap(8.0)
                 .child(scale)
-                .child(crate::ui::section_label("FOCUS"))
-                .child(focus_tabs)
-                .child(if mode == ZoomFocusMode::Fixed {
-                    widgets::pair(focus_x, focus_y)
-                } else {
-                    widgets::note(
-                        "Follows pointer telemetry from the take, smoothed with a distance-adaptive \
-                         filter.",
-                    )
-                })
-                .child(crate::ui::section_label("EASE"))
-                .child(ease_tabs)
-                .child(widgets::pair(lead_in, tail))
+                .child(transition)
                 .child(crate::ui::section_label("ZOOM EFFECT"))
                 .child(effect_tabs)
                 .child(crate::ui::hairline())
@@ -319,6 +212,10 @@ pub fn view<S: Host>(state: &S, segment: &ZoomSegment) -> El {
                 .child(dim)
                 .child(radius)
                 .child(feather)
+                .child(widgets::note(
+                    "Focus follows pointer telemetry from the take. Drag the block on the \
+                     timeline to move it, and its edges to retime it.",
+                ))
         },
     )
 }

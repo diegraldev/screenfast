@@ -15,7 +15,8 @@ use ezdit_export::CancelToken;
 use ezdit_media::MediaEngine;
 use ezdit_ml::ProjectMattes;
 use ezdit_model::{
-    AssetId, AssetMetadata, Clip, ClipId, ClipKind, MediaKind, Project, ProjectAsset, Store,
+    AssetId, AssetMetadata, BackgroundType, Clip, ClipId, ClipKind, MediaKind, Project,
+    ProjectAsset, Store,
 };
 #[cfg(test)]
 use ezdit_model::{ProjectId, Track, TrackId, TrackKind, Transform};
@@ -112,6 +113,25 @@ pub const IDLE_TRIM_SECS: f64 = 20.0;
 #[must_use]
 pub fn perf_due(open: bool, last_refresh: f64, clock: f64) -> bool {
     open && clock - last_refresh >= PERF_REFRESH_SECS
+}
+
+/// Decodes one asset's waveform on a worker thread and reduces the
+/// interleaved min/max peaks to normalized amplitudes. Failures (assets the
+/// engine has not registered, files without an audio stream) yield no peaks
+/// so the timeline simply paints no graph for that clip.
+fn waveform_peaks_for_asset(engine: &MediaEngine, asset: &AssetId) -> Vec<f64> {
+    use ezdit_media::MediaProvider as _;
+    match engine.waveform(asset, &ezdit_media::WaveformOptions::default()) {
+        Ok(waveform) => {
+            let interleaved: Vec<f64> =
+                waveform.peaks.iter().map(|peak| f64::from(*peak)).collect();
+            ezdit_editor::media::from_engine_waveform(&interleaved).peaks
+        }
+        Err(error) => {
+            tracing::debug!(asset = %asset, %error, "timeline waveform unavailable");
+            Vec::new()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -241,6 +261,8 @@ pub struct App {
     telemetry_by_clip: HashMap<String, TelemetryTrack>,
     pending_import_paths: Vec<PathBuf>,
     import_in_flight: bool,
+    /// Background kind awaiting the file picker, when an Upload was pressed.
+    pending_background_upload: Option<BackgroundType>,
     recorder_media_dir: PathBuf,
     recorder_warnings_seen: usize,
     /// Live phone pairing server, present only while "Phone (Wi-Fi / QR)" is picked (created
@@ -270,6 +292,16 @@ pub struct App {
     matte_download_progress: Option<f64>,
     /// Last preparing percent shown in the panel (rebuild gating).
     matte_progress_percent_shown: i32,
+    /// Timeline waveform peaks per asset (normalized amplitudes, one per
+    /// bucket), filled by the waveform worker in `poll`. An empty vec means
+    /// the asset has no decodable audio and is never retried.
+    waveforms: HashMap<AssetId, Arc<Vec<f64>>>,
+    /// Assets with a waveform request currently on a worker thread.
+    waveform_pending: std::collections::HashSet<AssetId>,
+    /// Worker results waiting for `poll` to apply.
+    waveform_rx: Receiver<(AssetId, Vec<f64>)>,
+    /// Sends waveform requests to worker threads.
+    waveform_tx: Sender<(AssetId, Vec<f64>)>,
 
     resize: Resize,
     resize_origin: f32,
@@ -326,6 +358,7 @@ impl App {
         )));
         let autosave = make_autosave(Arc::clone(&bundle_path));
         let (events_tx, events_rx) = channel::<WorkerEvent>();
+        let (waveform_tx, waveform_rx) = channel::<(AssetId, Vec<f64>)>();
         let (recorder_events_tx, recorder_events_rx) = channel();
         let recorder = Recorder::default();
         let onboarding = recorder::Onboarding::for_platform(recorder.platform);
@@ -415,6 +448,7 @@ impl App {
             telemetry_by_clip: HashMap::new(),
             pending_import_paths: Vec::new(),
             import_in_flight: false,
+            pending_background_upload: None,
             recorder_media_dir: app_data.join("recordings"),
             recorder_warnings_seen: 0,
             phone_camera: None,
@@ -430,6 +464,10 @@ impl App {
             matte_download_cancel: None,
             matte_download_progress: None,
             matte_progress_percent_shown: -1,
+            waveforms: HashMap::new(),
+            waveform_pending: std::collections::HashSet::new(),
+            waveform_rx,
+            waveform_tx,
             resize: Resize::None,
             resize_origin: 0.0,
             last_clock: 0.0,
@@ -588,19 +626,16 @@ impl App {
     }
 
     /// Switches the project canvas to an aspect preset, keeping the preview in sync.
+    ///
+    /// The edit also auto-reframes every Screen/Video/Webcam clip into the
+    /// new canvas (see [`inspector::apply_canvas_size`]), so the resize and
+    /// the reframing commit as the same single undo entry.
     pub fn set_canvas_aspect(&mut self, width: u32, height: u32) {
         let width = width.max(16);
         let height = height.max(16);
         let changed = self.store.execute(
             "Canvas aspect",
-            Box::new(move |project| {
-                if project.canvas.width == width && project.canvas.height == height {
-                    return false;
-                }
-                project.canvas.width = width;
-                project.canvas.height = height;
-                true
-            }),
+            Box::new(move |project| inspector::apply_canvas_size(project, width, height)),
         );
         if changed {
             self.preview
@@ -608,6 +643,81 @@ impl App {
                 .set_canvas(f64::from(width), f64::from(height));
             self.preview.request_render();
         }
+    }
+
+    /// Cached timeline waveform peaks for an asset, when the worker produced them.
+    ///
+    /// Peaks are normalized amplitudes (`0..=1`), one per bucket across the
+    /// whole asset; an empty vec means the asset carries no decodable audio.
+    #[must_use]
+    pub fn waveform_peaks(&self, asset: &AssetId) -> Option<Arc<Vec<f64>>> {
+        self.waveforms.get(asset).cloned()
+    }
+
+    /// Test seam: seeds the waveform cache as if the worker had finished.
+    #[cfg(test)]
+    pub(crate) fn insert_waveform_peaks_for_test(&mut self, asset: AssetId, peaks: Vec<f64>) {
+        self.waveforms.insert(asset, Arc::new(peaks));
+    }
+
+    /// Requests waveform peaks for every clip whose asset carries audio
+    /// (embedded audio in Screen/Webcam/Video clips and plain Audio clips
+    /// share this one worker). Runs from `poll`: decoding happens on a
+    /// background thread, never on the UI thread, and an asset is requested
+    /// once (pending and cached assets are skipped).
+    fn request_waveforms(&mut self) {
+        let project = self.store.project();
+        let mut needed: Vec<AssetId> = Vec::new();
+        for clip in project.clips() {
+            if matches!(clip.kind, ClipKind::Image) {
+                continue;
+            }
+            let Some(media_id) = clip.media_id.as_ref() else {
+                continue;
+            };
+            let has_audio = project
+                .assets
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|asset| &asset.id == media_id)
+                .is_some_and(|asset| asset.metadata.has_audio);
+            if has_audio
+                && !self.waveforms.contains_key(media_id)
+                && !self.waveform_pending.contains(media_id)
+                && !needed.contains(media_id)
+            {
+                needed.push(media_id.clone());
+            }
+        }
+        for asset in needed {
+            self.waveform_pending.insert(asset.clone());
+            let engine = Arc::clone(&self.media_engine);
+            let tx = self.waveform_tx.clone();
+            let worker_asset = asset.clone();
+            let requested = std::thread::Builder::new()
+                .name("ezdit-waveform".to_owned())
+                .spawn(move || {
+                    let peaks = waveform_peaks_for_asset(&engine, &worker_asset);
+                    let _ = tx.send((worker_asset, peaks));
+                });
+            if let Err(error) = requested {
+                tracing::warn!(asset = %asset, %error, "waveform worker could not start");
+                self.waveform_pending.remove(&asset);
+                self.waveforms.insert(asset, Arc::new(Vec::new()));
+            }
+        }
+    }
+
+    /// Applies finished waveform results; returns whether the cache changed.
+    fn drain_waveforms(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((asset, peaks)) = self.waveform_rx.try_recv() {
+            self.waveform_pending.remove(&asset);
+            self.waveforms.insert(asset, Arc::new(peaks));
+            changed = true;
+        }
+        changed
     }
 
     /// `Fill`: scales the largest/primary video element to fill the canvas cleanly.
@@ -1487,6 +1597,9 @@ impl App {
             duration: (take.duration > 0.0).then_some(take.duration),
             width: None,
             height: None,
+            // Tier 1 (voice): a voiceover take starts at full volume
+            // instead of the imported-audio default for plain audio clips.
+            volume: Some(ezdit_editor::placement::VOICE_VOLUME),
         };
         self.media_library.assets.retain(|asset| asset.id != bin.id);
         self.media_library.assets.push(bin);
@@ -1518,6 +1631,7 @@ impl App {
                 error,
             } => {
                 self.import_in_flight = false;
+                let background_upload = self.pending_background_upload.take();
                 let mut items = Vec::new();
                 for media in &imported {
                     self.media_library
@@ -1537,7 +1651,50 @@ impl App {
                 if let Some(first) = imported.first() {
                     self.media_library.select(Some(first.bin.id.clone()));
                 }
-                let placed = self.place_media(items, "Import media");
+                // A background upload registers the picked file as the
+                // background fill instead of placing a clip on the timeline.
+                let placed = if let Some(kind) = background_upload {
+                    let expected = if kind == BackgroundType::Video {
+                        MediaKind::Video
+                    } else {
+                        MediaKind::Image
+                    };
+                    if let Some(media) = imported.iter().find(|media| media.bin.kind == expected) {
+                        let asset_id = media.bin.id.clone();
+                        let url = media
+                            .project_asset
+                            .abs_path
+                            .clone()
+                            .or_else(|| media.project_asset.rel_path.clone());
+                        let duration = media.project_asset.metadata.duration;
+                        let project_asset = media.project_asset.clone();
+                        let name = media.bin.name.clone();
+                        inspector::Host::edit_project(self, "Background media", move |project| {
+                            let assets = project.assets.get_or_insert_with(Vec::new);
+                            if let Some(existing) =
+                                assets.iter_mut().find(|entry| entry.id == project_asset.id)
+                            {
+                                *existing = project_asset;
+                            } else {
+                                assets.push(project_asset);
+                            }
+                            project.background.kind = kind;
+                            project.background.asset_id = Some(asset_id);
+                            if url.is_some() {
+                                project.background.url = url;
+                            }
+                            // A video fill loops via `time % duration` in the
+                            // scene builder, so record the clip's real length.
+                            project.background.duration = (duration > 0.0).then_some(duration);
+                            true
+                        });
+                        self.toasts
+                            .success("Background updated", Some(name), self.last_clock);
+                    }
+                    0
+                } else {
+                    self.place_media(items, "Import media")
+                };
                 if placed > 0 {
                     self.toasts.success(
                         "Media imported",
@@ -1891,11 +2048,23 @@ impl App {
                     }
                     self.recorder_warnings_seen = snapshot.warnings.len();
                 }
+                let previous_phase = self.recorder.phase;
+                let previous_countdown = self.recorder.countdown;
                 self.recorder.apply(recorder::Msg::SetPhase(snapshot.phase));
                 self.recorder.apply(recorder::Msg::Tick {
                     elapsed: snapshot.elapsed,
                     countdown: snapshot.countdown,
                 });
+                match recorder::sfx::cue_for_transition(
+                    previous_phase,
+                    previous_countdown,
+                    self.recorder.phase,
+                    self.recorder.countdown,
+                ) {
+                    recorder::sfx::CountdownCue::Tick => recorder::sfx::play_tick(),
+                    recorder::sfx::CountdownCue::Go => recorder::sfx::play_go(),
+                    recorder::sfx::CountdownCue::None => {}
+                }
                 self.recording = self.recorder.is_active();
             }
             RecorderEvent::Finished(result) => {
@@ -2265,6 +2434,19 @@ impl inspector::Host for App {
 
     fn open_captions(&mut self) {
         self.open_captions_dialog();
+    }
+
+    fn upload_background(&mut self, kind: BackgroundType) {
+        if self.import_in_flight {
+            self.toast_info(
+                "Import in progress",
+                "Wait for the current import to finish, then upload again.",
+            );
+            return;
+        }
+        self.pending_background_upload = Some(kind);
+        self.import_in_flight = true;
+        work::spawn_background_picker(self.events_tx.clone(), Arc::clone(&self.media_engine), kind);
     }
 
     fn background_blur_status(&self, clip: &Clip) -> inspector::BlurStatus {
@@ -2891,6 +3073,10 @@ fn placement_for_asset(
             .then_some(project_asset.metadata.duration),
         width: (bin.width > 0).then_some(bin.width),
         height: (bin.height > 0).then_some(bin.height),
+        // Tier 1 (voice): a voiceover dragged from the bin keeps full
+        // volume; plain imports take the per-kind placement default.
+        volume: (bin.source == media::AssetSource::Voiceover)
+            .then_some(ezdit_editor::placement::VOICE_VOLUME),
     }
 }
 
@@ -3489,6 +3675,14 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
         activity = true;
     }
+    // Timeline waveforms: apply finished peaks and request any missing
+    // ones (decoding runs on worker threads, never here).
+    if app.drain_waveforms() {
+        changed = true;
+        activity = true;
+    }
+    app.request_waveforms();
+
     // Drain recorder events.
     if let Some(receiver) = app.recorder_events_rx.take() {
         while let Ok(event) = receiver.try_recv() {

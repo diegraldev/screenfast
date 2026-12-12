@@ -203,11 +203,20 @@ pub fn slider<S: Host>(
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(text(label).font(TextStyle::new(10.5, 440.0)).color(p.faint))
+                .gap(6.0)
+                .child(
+                    text(label)
+                        .font(TextStyle::new(10.5, 440.0))
+                        .color(p.faint)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
                 .child(
                     text(shown)
                         .font(TextStyle::new(10.0, 460.0).mono())
-                        .color(p.muted),
+                        .color(p.muted)
+                        .truncate(),
                 ),
         )
         .child(
@@ -272,6 +281,8 @@ pub fn tabs<S: Host>(
     let on_select = Rc::new(on_select);
     let mut group = row()
         .role("radiogroup")
+        .w_full()
+        .min_w(0.0)
         .gap(2.0)
         .padding(2.0)
         .radius(8.0)
@@ -286,6 +297,8 @@ pub fn tabs<S: Host>(
                 .label(*label)
                 .checked(active)
                 .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
                 .h(24.0)
                 .px(8.0)
                 .radius(6.0)
@@ -298,7 +311,8 @@ pub fn tabs<S: Host>(
                 .child(
                     text(*label)
                         .font(TextStyle::new(10.5, 510.0))
-                        .color(if active { p.ink } else { p.faint }),
+                        .color(if active { p.ink } else { p.faint })
+                        .truncate(),
                 ),
         );
     }
@@ -424,7 +438,12 @@ pub fn colors<S: Host>(
     col()
         .w_full()
         .gap(4.0)
-        .child(text(label).font(TextStyle::new(10.5, 440.0)).color(p.faint))
+        .child(
+            text(label)
+                .font(TextStyle::new(10.5, 440.0))
+                .color(p.faint)
+                .truncate(),
+        )
         .child(row_el)
 }
 
@@ -510,6 +529,221 @@ pub fn rgb<S: Host>(
     group
 }
 
+/// Control points of the spectrum path through RGB space: black, the six
+/// saturated cube corners in spectral order, then white. A position `t`
+/// (`0..=1`) on the bar walks this polyline segment by segment, so the bar
+/// reads dark → hue spectrum → white and every `t` maps to a distinct
+/// colour — unlike a raw hue wheel, whose two ends are the same red.
+///
+/// The previous hue-based mapping derived the thumb position from the hue
+/// of the stored `#rrggbb` value. That round-trip loses the thumb: hue
+/// `360°` wraps to `0°` (thumb teleports to the left edge), greys and
+/// near-black gradient colours have no recoverable hue (thumb sticks at
+/// the edge or jumps in coarse steps as the pointer moves).
+const SPECTRUM_STOPS: [[f64; 3]; 8] = [
+    [0.0, 0.0, 0.0],
+    [255.0, 0.0, 0.0],
+    [255.0, 255.0, 0.0],
+    [0.0, 255.0, 0.0],
+    [0.0, 255.0, 255.0],
+    [0.0, 0.0, 255.0],
+    [255.0, 0.0, 255.0],
+    [255.0, 255.0, 255.0],
+];
+
+/// The colour at fraction `t` (`0..=1`) of a spectrum bar: piecewise-linear
+/// interpolation along [`SPECTRUM_STOPS`].
+fn spectrum_rgb(t: f64) -> [u8; 3] {
+    let segments = (SPECTRUM_STOPS.len() - 1) as f64;
+    let scaled = t.clamp(0.0, 1.0) * segments;
+    let segment = (scaled.floor() as usize).min(SPECTRUM_STOPS.len() - 2);
+    let u = scaled - segment as f64;
+    let a = SPECTRUM_STOPS[segment];
+    let b = SPECTRUM_STOPS[segment + 1];
+    let channel =
+        |index: usize| ((a[index] + (b[index] - a[index]) * u).round()).clamp(0.0, 255.0) as u8;
+    [channel(0), channel(1), channel(2)]
+}
+
+/// The bar fraction nearest to `rgb`: the point on the spectrum polyline
+/// closest (in RGB space) to the colour. Colours produced by
+/// [`spectrum_rgb`] round-trip to within rounding error (`< 0.02`) at every
+/// `t`, endpoints included, so the thumb always sits under the pointer;
+/// arbitrary colours (e.g. a muted project default) land on their nearest
+/// point of the path and stay put until the user drags.
+fn spectrum_t(rgb: [u8; 3]) -> f64 {
+    let point = [f64::from(rgb[0]), f64::from(rgb[1]), f64::from(rgb[2])];
+    let segments = SPECTRUM_STOPS.len() - 1;
+    let (mut best_t, mut best_dist2) = (0.0_f64, f64::INFINITY);
+    for segment in 0..segments {
+        let a = SPECTRUM_STOPS[segment];
+        let edge = [
+            SPECTRUM_STOPS[segment + 1][0] - a[0],
+            SPECTRUM_STOPS[segment + 1][1] - a[1],
+            SPECTRUM_STOPS[segment + 1][2] - a[2],
+        ];
+        let len2: f64 = edge.iter().map(|v| v * v).sum();
+        let u = if len2 <= f64::EPSILON {
+            0.0
+        } else {
+            ((point[0] - a[0]) * edge[0]
+                + (point[1] - a[1]) * edge[1]
+                + (point[2] - a[2]) * edge[2])
+                / len2
+        }
+        .clamp(0.0, 1.0);
+        let dist2: f64 = (0..3)
+            .map(|index| {
+                let delta = point[index] - (a[index] + edge[index] * u);
+                delta * delta
+            })
+            .sum();
+        if dist2 < best_dist2 {
+            best_dist2 = dist2;
+            best_t = (segment as f64 + u) / segments as f64;
+        }
+    }
+    best_t.clamp(0.0, 1.0)
+}
+
+/// A compact horizontal colour-spectrum bar: a seamless strip running
+/// dark → hue spectrum → white (see [`SPECTRUM_STOPS`]) with a draggable
+/// thumb, a live swatch and a `#rrggbb` readout.
+///
+/// Horizontal position picks the colour (clicking anywhere on the bar jumps
+/// the thumb there); black and white are the bar's two ends. Position and
+/// colour are exact inverses ([`spectrum_rgb`] / [`spectrum_t`]), so the
+/// thumb tracks the pointer smoothly across the whole bar — including at
+/// the ends, where the thumb is held inside the bar by proportional flex
+/// spacers (`grow(t)` + thumb + `grow(1 - t)`) instead of a percentage
+/// spacer that pushes it out of the bar as `t` approaches 1. The whole drag
+/// is one gesture (one undo entry) via [`Host::begin_gesture`]; `set`
+/// receives the full RGB triple.
+pub fn spectrum<S: Host>(
+    _state: &S,
+    id: &'static str,
+    label: &'static str,
+    value: &str,
+    set: impl Fn(&mut S, [u8; 3]) + 'static,
+) -> El {
+    let p = palette();
+    let set = Rc::new(set);
+    let current = parse_hex_rgb(value);
+    let hex = format!(
+        "#{r:02x}{g:02x}{b:02x}",
+        r = current[0],
+        g = current[1],
+        b = current[2]
+    );
+    let fraction = spectrum_t(current) as f32;
+    let swatch = rune::color::hex(&hex).unwrap_or_default();
+
+    // Seamless spectrum strip: thin abutting slices sampled at their
+    // centres, so the bar reads as one smooth spectrum with no gaps.
+    const SLICES: usize = 72;
+    let mut strip = row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    for index in 0..SLICES {
+        let t = (index as f64 + 0.5) / SLICES as f64;
+        let [r, g, b] = spectrum_rgb(t);
+        let fill = rune::color::hex(&format!("#{r:02x}{g:02x}{b:02x}")).unwrap_or_default();
+        strip = strip.child(el().grow(1.0).min_w(0.0).h_full().fill(fill));
+    }
+    // Proportional flex spacers: the free space left of the thumb is
+    // `fraction` of the bar and the rest is right of it, so the thumb stays
+    // fully inside the bar at every width and tracks the colour exactly —
+    // a `w_frac(fraction)` spacer would push the 13pt thumb past the right
+    // edge (clipped/stuck) as the fraction approaches 1.
+    let thumb_row = row()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .items_center()
+        .child(
+            el().key(format!("{id}/thumb-spacer-left"))
+                .grow(fraction)
+                .min_w(0.0)
+                .h(1.0),
+        )
+        .child(
+            el().key(format!("{id}/thumb"))
+                .size(13.0, 13.0)
+                .radius(7.0)
+                .fill(swatch)
+                .border(1.5, p.bone),
+        )
+        .child(el().grow(1.0 - fraction).min_w(0.0).h(1.0));
+
+    let apply = Rc::clone(&set);
+    let apply_move = Rc::clone(&set);
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text(label)
+                        .font(TextStyle::new(10.5, 440.0))
+                        .color(p.faint)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    el().size(26.0, 14.0)
+                        .radius(3.0)
+                        .fill(swatch)
+                        .border(1.0, p.line_strong),
+                )
+                .child(
+                    text(hex)
+                        .font(TextStyle::new(9.5, 440.0).mono())
+                        .color(p.ghost)
+                        .truncate(),
+                ),
+        )
+        .child(
+            row()
+                .key(id)
+                .role("slider")
+                .label(label)
+                .range_value(fraction as f64, 0.0, 1.0)
+                .range_step(0.01)
+                .w_full()
+                .h(20.0)
+                .items_center()
+                .cursor(rune::Cursor::Move)
+                .on_drag(move |s: &mut S, d, _| match d.phase {
+                    Phase::Down => {
+                        s.begin_gesture(label);
+                        let frac = (f64::from(d.x) / f64::from(d.w.max(1.0))).clamp(0.0, 1.0);
+                        let rgb = spectrum_rgb(frac);
+                        if rgb != current {
+                            apply(s, rgb);
+                        }
+                    }
+                    Phase::Move => {
+                        let frac = (f64::from(d.x) / f64::from(d.w.max(1.0))).clamp(0.0, 1.0);
+                        let rgb = spectrum_rgb(frac);
+                        if rgb != current {
+                            apply_move(s, rgb);
+                        }
+                    }
+                    Phase::Up => s.end_gesture(),
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .h(12.0)
+                        .radius(6.0)
+                        .clip_rounded(6.0)
+                        .border(1.0, p.line_strong)
+                        .child(strip)
+                        .child(thumb_row),
+                ),
+        )
+}
+
 /// A small informational note.
 pub fn note(message: impl Into<String>) -> El {
     let p = palette();
@@ -521,7 +755,8 @@ pub fn note(message: impl Into<String>) -> El {
         .child(
             text(message.into())
                 .font(TextStyle::new(10.0, 420.0))
-                .color(p.faint),
+                .color(p.faint)
+                .wrap(),
         )
 }
 
@@ -544,7 +779,8 @@ pub fn stat(label: &'static str, value: impl Into<String>) -> El {
         .child(
             text(label)
                 .font(TextStyle::new(9.0, 600.0).tracking(0.7))
-                .color(p.faint),
+                .color(p.faint)
+                .truncate(),
         )
         .child(
             text(value.into())
@@ -564,4 +800,64 @@ pub fn action<S: Host>(
     ui::button(label, variant, Size::Sm, on_press)
         .key(format!("action/{label}"))
         .w_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spectrum_round_trips_tenth_steps_within_tolerance() {
+        // `t -> RGB hex -> t` must recover the position at every tenth of
+        // the bar, endpoints included: the ends are black and white, two
+        // distinct colours (a hue wheel maps both ends to the same red and
+        // the right end wraps back to fraction 0).
+        for step in 0..=10 {
+            let t = f64::from(step) / 10.0;
+            let back = spectrum_t(spectrum_rgb(t));
+            assert!(
+                (back - t).abs() < 0.02,
+                "t={t} round-trips to {back} via {:?}",
+                spectrum_rgb(t)
+            );
+        }
+        assert_eq!(spectrum_rgb(0.0), [0, 0, 0], "left end is black");
+        assert_eq!(spectrum_rgb(1.0), [255, 255, 255], "right end is white");
+        assert_eq!(spectrum_t([0, 0, 0]), 0.0);
+        assert_eq!(spectrum_t([255, 255, 255]), 1.0);
+    }
+
+    #[test]
+    fn spectrum_round_trips_densely_and_monotonically() {
+        // Dragging across the bar must move the recovered position
+        // smoothly: no sticking plateaus, no jumps, no wrap at the ends.
+        let mut previous = 0.0_f64;
+        for step in 0..=100 {
+            let t = f64::from(step) / 100.0;
+            let back = spectrum_t(spectrum_rgb(t));
+            assert!((back - t).abs() < 0.02, "t={t} round-trips to {back}");
+            assert!(
+                back >= previous - 0.02,
+                "recovered position never jumps backwards: {previous} -> {back} at t={t}"
+            );
+            previous = back;
+        }
+        assert!(
+            previous > 0.98,
+            "the walk ends at the right edge: {previous}"
+        );
+    }
+
+    #[test]
+    fn spectrum_t_clamps_out_of_range_positions() {
+        assert_eq!(spectrum_rgb(-1.0), spectrum_rgb(0.0));
+        assert_eq!(spectrum_rgb(2.0), spectrum_rgb(1.0));
+        // A muted off-path colour (the near-black gradient defaults) lands
+        // on its nearest path point instead of snapping to an edge.
+        let near_black = spectrum_t([21, 21, 19]);
+        assert!(
+            near_black < 0.05,
+            "near-black sits near the dark end, not glued to an edge: {near_black}"
+        );
+    }
 }

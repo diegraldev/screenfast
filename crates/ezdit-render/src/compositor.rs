@@ -1,8 +1,11 @@
 //! The wgpu compositor: one background pass, one draw call per visible layer and a present pass.
 //!
-//! Pass order for T2.2a: background → layers → fade-to-black → present. The overlay loads
-//! (post/cursor/captions/keystrokes/redactions) are added by T2.2b between present and the final
-//! target.
+//! Pass order: background → layers → fade-to-black → post (motion blur,
+//! spotlight, Lens warp) → present, with cursor/captions/keystrokes/redactions
+//! drawn over the post output. While the Lens warp or the spotlight is active,
+//! webcam layers are held back from the layer draw and composited onto the
+//! post output afterwards, so the warp/dimming only ever affects the
+//! background and screen.
 
 use crate::background::{BackgroundPass, BlurChain, BlurOutcome, blur_depth_for};
 use crate::blur_pass::BlurPass;
@@ -10,7 +13,7 @@ use crate::caption_pass::CaptionPass;
 use crate::cursor_pass::{CursorDrawInput, CursorPass};
 use crate::fade::FadePass;
 use crate::keystroke_pass::KeystrokePass;
-use crate::layers::LayerPass;
+use crate::layers::{LayerFilter, LayerPass};
 use crate::post::{PostParams, PostPass};
 use crate::targets::TargetSet;
 use crate::texture::{MatteCache, TextureCache, TextureHandle};
@@ -19,7 +22,7 @@ use ezdit_core::{Point, Viewport};
 use ezdit_scene::blur::{BlurContext, write_blur_sample};
 use ezdit_scene::math::MotionBlurSample;
 use ezdit_scene::math::write_motion_blur_sample;
-use ezdit_scene::{BlurSample, Scene};
+use ezdit_scene::{BlurSample, Scene, SceneLayer};
 use tracing::warn;
 
 /// Adaptive preview resolutions, from full quality down to half.
@@ -54,6 +57,18 @@ pub fn next_render_scale(current: f64, average_frame_ms: f64) -> f64 {
         index = index.saturating_sub(1);
     }
     RENDER_SCALES.get(index).copied().unwrap_or(1.0)
+}
+
+/// Whether webcam layers must be drawn after the post pass.
+///
+/// The Lens warp (barrel distortion, chromatic fringe, vignette) and the
+/// spotlight dimming apply only to the background and screen/video layers;
+/// webcam layers are composited afterwards, on top of the post output, with
+/// no distortion and no dimming. The split only happens while the lens or
+/// the spotlight is active and a webcam layer is actually present — every
+/// other frame keeps the single-draw path byte-identical.
+fn post_splits_webcam(lens_active: bool, spotlight_enabled: bool, layers: &[SceneLayer]) -> bool {
+    (lens_active || spotlight_enabled) && layers.iter().any(|layer| layer.is_webcam)
 }
 
 struct PresentPass {
@@ -339,6 +354,40 @@ impl Compositor {
                 label: Some("ezdit-frame"),
             });
 
+        // Resolve the post parameters before drawing any layer: whether the
+        // Lens warp or the spotlight is active decides if webcam layers are
+        // split out and drawn after the post pass instead of being warped /
+        // dimmed with the scene.
+        write_motion_blur_sample(
+            &mut self.motion_blur,
+            &scene.camera,
+            1.0 / options.fps.max(1.0),
+            viewport.scale,
+            viewport.scale,
+            f64::from(target.width),
+            f64::from(target.height),
+            scene.motion_blur,
+        );
+        self.post_params
+            .write_motion_blur(&self.motion_blur, target.width, target.height);
+        self.post_params.write_spotlight(
+            &scene.spotlight,
+            viewport.offset_x,
+            viewport.offset_y,
+            viewport.scale,
+        );
+        self.post_params.write_lens(
+            &scene.lens,
+            viewport.offset_x,
+            viewport.offset_y,
+            viewport.scale,
+        );
+        let split_webcam = post_splits_webcam(
+            self.post_params.lens_active(),
+            self.post_params.spotlight_enabled,
+            layers,
+        );
+
         if blur_depth > 0.0 {
             profiling::scope!("ezdit.background");
             let Some(first) = targets.blur.first() else {
@@ -401,6 +450,11 @@ impl Compositor {
             layers,
             &self.layer_textures,
             &self.layer_mattes,
+            if split_webcam {
+                LayerFilter::NonWebcam
+            } else {
+                LayerFilter::All
+            },
             viewport,
             target.width,
             target.height,
@@ -408,7 +462,11 @@ impl Compositor {
             wgpu::LoadOp::Load,
         );
 
-        if scene.blackout > 0.001 {
+        // Fade-to-black normally lands here, on the composited scene. When
+        // the webcam is split out it is deferred until after the webcam draw
+        // below so the fullscreen camera fades with the rest of the frame
+        // (exactly once, over the final composite).
+        if !split_webcam && scene.blackout > 0.001 {
             self.fade.draw(
                 &self.queue,
                 &mut encoder,
@@ -417,32 +475,9 @@ impl Compositor {
             );
         }
 
-        // Post pass: camera motion blur and the zoom spotlight. It reads the composited scene
-        // without a flip so overlays share its y-down pixel space.
-        write_motion_blur_sample(
-            &mut self.motion_blur,
-            &scene.camera,
-            1.0 / options.fps.max(1.0),
-            viewport.scale,
-            viewport.scale,
-            f64::from(target.width),
-            f64::from(target.height),
-            scene.motion_blur,
-        );
-        self.post_params
-            .write_motion_blur(&self.motion_blur, target.width, target.height);
-        self.post_params.write_spotlight(
-            &scene.spotlight,
-            viewport.offset_x,
-            viewport.offset_y,
-            viewport.scale,
-        );
-        self.post_params.write_lens(
-            &scene.lens,
-            viewport.offset_x,
-            viewport.offset_y,
-            viewport.scale,
-        );
+        // Post pass: camera motion blur, the zoom spotlight and the Lens
+        // warp. It reads the composited scene without a flip so overlays
+        // share its y-down pixel space.
         // Post/present diet: the post pass is an identity copy when neither motion blur nor
         // the spotlight is active, and the final present is a copy when the destination
         // format already matches the internal Rgba8Unorm overlay format. Pick the composite
@@ -485,6 +520,32 @@ impl Compositor {
         } else {
             &targets.scene.view
         };
+
+        // Webcam layers land on top of the post output, untouched by the Lens
+        // warp and the spotlight dimming (and by the motion blur riding the
+        // same pass), below the cursor and caption/keystroke overlays. The
+        // deferred fade-to-black then covers the whole composite exactly once.
+        if split_webcam {
+            profiling::scope!("ezdit.webcam");
+            self.layers.draw(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                layers,
+                &self.layer_textures,
+                &self.layer_mattes,
+                LayerFilter::Webcam,
+                viewport,
+                target.width,
+                target.height,
+                dest_view,
+                wgpu::LoadOp::Load,
+            );
+            if scene.blackout > 0.001 {
+                self.fade
+                    .draw(&self.queue, &mut encoder, dest_view, scene.blackout);
+            }
+        }
 
         // The cursor sits above the post pass but below captions and redactions.
         profiling::scope!("ezdit.cursor");
@@ -598,11 +659,19 @@ impl Compositor {
                     ) {
                         continue;
                     }
+                    // Redaction blocks sample the composite they blur: the
+                    // pre-post scene normally, but the post-webcam composite
+                    // when the webcam was split out after the post pass (the
+                    // scene target then holds no webcam pixels to blur).
                     pass.draw(
                         &self.device,
                         &self.queue,
                         &mut encoder,
-                        &targets.scene.view,
+                        if split_webcam {
+                            dest_view
+                        } else {
+                            &targets.scene.view
+                        },
                         dest_view,
                         target.width,
                         target.height,
@@ -755,6 +824,43 @@ mod tests {
         assert_eq!(next_render_scale(0.9, 5.0), 0.85);
         assert_eq!(next_render_scale(0.6, 5.0), 0.55);
         assert_eq!(next_render_scale(0.7, f64::NAN), 1.0);
+    }
+
+    #[test]
+    fn post_splits_webcam_only_when_active_with_a_webcam_layer() {
+        let webcam = SceneLayer {
+            is_webcam: true,
+            ..SceneLayer::default()
+        };
+        let screen = SceneLayer::default();
+        // Lens active + webcam present: split so the webcam skips the warp.
+        assert!(post_splits_webcam(
+            true,
+            false,
+            &[screen.clone(), webcam.clone()]
+        ));
+        // Spotlight active + webcam present: split so the webcam is not dimmed.
+        assert!(post_splits_webcam(
+            false,
+            true,
+            &[screen.clone(), webcam.clone()]
+        ));
+        // Both active: still splits.
+        assert!(post_splits_webcam(
+            true,
+            true,
+            &[screen.clone(), webcam.clone()]
+        ));
+        // Neither active: the single-draw path is untouched.
+        assert!(!post_splits_webcam(false, false, &[screen.clone(), webcam]));
+        // Active but no webcam on screen: nothing to split out.
+        assert!(!post_splits_webcam(
+            true,
+            false,
+            std::slice::from_ref(&screen)
+        ));
+        assert!(!post_splits_webcam(false, true, &[screen]));
+        assert!(!post_splits_webcam(true, true, &[]));
     }
 
     #[test]

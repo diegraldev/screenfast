@@ -305,7 +305,10 @@ fn gif_export_produces_a_valid_gif_file() {
 }
 
 #[test]
-fn srt_sidecar_is_written_alongside_the_video() {
+fn export_does_not_write_an_srt_sidecar_alongside_the_video() {
+    // Captions are rendered into the exported frames: even with projects
+    // that have captions and the legacy toggle switched on, no `.srt`
+    // file appears next to the video and no subtitle path is recorded.
     if !ffmpeg_available() {
         eprintln!("skipping: ffmpeg is not on PATH");
         return;
@@ -322,7 +325,9 @@ fn srt_sidecar_is_written_alongside_the_video() {
     }];
     let media = TestMedia::new(320, 180);
     let path = temp_output("sidecar");
+    let srt_path = crate::srt_sidecar_path(&path);
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&srt_path);
     let settings = ExportSettings {
         width: Some(320),
         height: Some(180),
@@ -353,15 +358,13 @@ fn srt_sidecar_is_written_alongside_the_video() {
         }
         Err(error) => panic!("export failed: {error}"),
     };
-    let srt_path = result
-        .subtitle_path
-        .clone()
-        .expect("subtitle sidecar path recorded");
-    assert_eq!(srt_path, crate::srt_sidecar_path(&path));
-    let contents = std::fs::read_to_string(&srt_path).expect("read srt");
     assert_eq!(
-        contents,
-        "1\n00:00:00,100 --> 00:00:00,600\nHello export\n\n"
+        result.subtitle_path, None,
+        "no subtitle sidecar path is recorded"
+    );
+    assert!(
+        !srt_path.exists(),
+        "no .srt sidecar is written next to the exported video"
     );
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&srt_path);

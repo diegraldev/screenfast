@@ -5,11 +5,13 @@
 //! All allocation happens here, before the stream starts; the data callback only converts the
 //! mixer's f32 block into the device sample format.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, SupportedStreamConfig};
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use crate::AudioError;
 
@@ -103,6 +105,95 @@ pub fn open_stream(
         _stream: stream,
         format,
     })
+}
+
+/// Plays mono `samples` at `sample_rate` once, on a short-lived background
+/// thread, and returns immediately.
+///
+/// This is the countdown-cue path: it must never block the UI thread and
+/// never surface an error, so a machine with no output device (or a failed
+/// stream) simply logs at debug level and stays silent. The callback copies
+/// from the pre-decoded samples behind an atomic cursor only — no
+/// allocation, locking or decoding on the audio thread.
+pub fn spawn_one_shot(samples: Arc<[f32]>, sample_rate: u32) {
+    if samples.is_empty() || sample_rate == 0 {
+        debug!("one-shot sound skipped: no samples to play");
+        return;
+    }
+    if let Err(error) = std::thread::Builder::new()
+        .name("ezdit-sfx-one-shot".to_owned())
+        .spawn(move || play_one_shot_blocking(samples, sample_rate))
+    {
+        debug!("one-shot sound skipped: player thread could not start: {error}");
+    }
+}
+
+fn play_one_shot_blocking(samples: Arc<[f32]>, sample_rate: u32) {
+    let (device, supported) = match default_output() {
+        Ok(found) => found,
+        Err(error) => {
+            debug!("one-shot sound skipped: {error}");
+            return;
+        }
+    };
+    let device_rate = supported.sample_rate();
+    let channels = usize::from(supported.channels().max(1));
+    let frames = resample_mono(&samples, sample_rate, device_rate);
+    let total = frames.len();
+    let frames_arc: Arc<[f32]> = Arc::from(frames);
+    let position = Arc::new(AtomicUsize::new(0));
+    let cursor = Arc::clone(&position);
+    let stream = match open_stream(&device, supported, move |block| {
+        let start = cursor.load(Ordering::Relaxed);
+        let block_frames = block.len() / channels.max(1);
+        for index in 0..block_frames {
+            let value = frames_arc.get(start + index).copied().unwrap_or(0.0);
+            for channel in 0..channels {
+                if let Some(destination) = block.get_mut(index * channels + channel) {
+                    *destination = value;
+                }
+            }
+        }
+        cursor.store((start + block_frames).min(total), Ordering::Relaxed);
+    }) {
+        Ok(stream) => stream,
+        Err(error) => {
+            debug!("one-shot sound skipped: {error}");
+            return;
+        }
+    };
+    // Wait out the sound on this worker thread, plus a short tail so the
+    // final callback block finishes before the stream is dropped.
+    let budget_seconds = (total as u64) / u64::from(device_rate.max(1)) + 3;
+    let budget = Duration::from_secs(budget_seconds);
+    let deadline = std::time::Instant::now() + budget;
+    while position.load(Ordering::Relaxed) < total && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    drop(stream);
+}
+
+/// Linear-interpolates mono samples from `from_rate` to `to_rate`.
+fn resample_mono(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+    if from_rate == to_rate || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let out_len =
+        ((samples.len() as f64 * f64::from(to_rate) / f64::from(from_rate.max(1))).round()
+            as usize)
+            .max(1);
+    let mut out = Vec::with_capacity(out_len);
+    for index in 0..out_len {
+        let position = index as f64 * f64::from(from_rate) / f64::from(to_rate.max(1));
+        let first = position.floor() as usize;
+        let second = (first + 1).min(samples.len() - 1);
+        let fraction = (position - first as f64) as f32;
+        let a = samples[first.min(samples.len() - 1)];
+        let b = samples[second];
+        out.push(a + (b - a) * fraction);
+    }
+    out
 }
 
 fn preferred_buffer_size(supported: &SupportedStreamConfig) -> cpal::BufferSize {

@@ -63,6 +63,20 @@ pub trait VideoEncoder: Send {
 
 /// Creates per-source encoders for a take.
 pub trait EncoderFactory: Send + Sync {
+    /// Warms any process-wide encoder state (codec probing, candidate
+    /// selection) before a take's sources start.
+    ///
+    /// The session calls this at the start of `begin`, before the backend,
+    /// system audio or microphone are started and before the take timeline
+    /// is armed, so a factory whose first [`EncoderFactory::video`] call
+    /// would otherwise probe synchronously (spawning a codec process) pays
+    /// that cost with no source recording yet — instead of blocking the
+    /// encoder worker mid-take while audio runs ahead of the first frame.
+    /// Implementations must be best-effort (failures surface again from
+    /// [`EncoderFactory::video`]) and cheap when already warm: warming is
+    /// expected to repeat on every take.
+    fn prewarm(&self) {}
+
     /// Creates an encoder for one capture source.
     ///
     /// # Errors
@@ -815,6 +829,19 @@ impl RecordingSession {
             return Ok(());
         }
         self.transition(RecorderPhase::Recording)?;
+        // Warm the encoder factory before the take clock starts and before
+        // any source (backend, system audio, mic) is started below: a cold
+        // factory probe must not block the encoder worker while audio is
+        // already recording from t = 0. Factories that already warmed up
+        // pay a no-op here.
+        let Some(encoder) = self.config.encoder.clone() else {
+            self.phase = RecorderPhase::Cancelled;
+            self.emit();
+            return Err(CaptureError::Start {
+                message: "video encoding is unavailable. Install the platform capture backend and try again.".to_owned(),
+            });
+        };
+        encoder.prewarm();
         let now = self.config.clock.now();
         self.clock = begin_clock(now);
         self.started_at_epoch = epoch_millis();
@@ -838,14 +865,6 @@ impl RecordingSession {
             Arc::clone(&self.config.clock),
             gate_required,
         ))));
-
-        let Some(encoder) = self.config.encoder.clone() else {
-            self.phase = RecorderPhase::Cancelled;
-            self.emit();
-            return Err(CaptureError::Start {
-                message: "video encoding is unavailable. Install the platform capture backend and try again.".to_owned(),
-            });
-        };
 
         let media_dir = self.config.media_dir.clone();
         let session_id = self.session_id.clone();
@@ -1033,22 +1052,33 @@ impl RecordingSession {
             let Some(timeline) = timeline.as_ref() else {
                 return;
             };
-            let Ok(mut timeline) = timeline.lock() else {
-                return;
+            // Gate/timestamp work under the timeline lock, then release it
+            // before the send below: the send blocks while the encoder
+            // worker is busy (cold encoder creation on the first take), and
+            // holding the lock across it would stall every other source's
+            // sink — video frames queue behind a lock the audio callback is
+            // waiting on the worker to release, stretching the head gap the
+            // start gate exists to prevent. Per-kind ordering is preserved:
+            // a source invokes this sink from one callback thread at a time.
+            let adjusted = {
+                let Ok(mut timeline) = timeline.lock() else {
+                    return;
+                };
+                if !timeline.active {
+                    return;
+                }
+                // Preserve the device's own timestamp (system audio's sample-count clock, the
+                // macOS/WASAPI device PTS) mapped through the take timeline. Only unstamped
+                // chunks (the cpal microphone's `0.0` placeholder) fall back to receipt time,
+                // and then to the *first sample* of the block: `now - block_duration`, so a
+                // callback that fires late does not shift the block's audio late with it.
+                let source = resolve_audio_source_timestamp(&chunk, clock.now());
+                if !timeline.gate_observe(kind, source) {
+                    return;
+                }
+                timeline.adjust(source)
             };
-            if !timeline.active {
-                return;
-            }
-            // Preserve the device's own timestamp (system audio's sample-count clock, the
-            // macOS/WASAPI device PTS) mapped through the take timeline. Only unstamped
-            // chunks (the cpal microphone's `0.0` placeholder) fall back to receipt time,
-            // and then to the *first sample* of the block: `now - block_duration`, so a
-            // callback that fires late does not shift the block's audio late with it.
-            let source = resolve_audio_source_timestamp(&chunk, clock.now());
-            if !timeline.gate_observe(kind, source) {
-                return;
-            }
-            chunk.timestamp = timeline.adjust(source);
+            chunk.timestamp = adjusted;
             // Blocking send (unlike video frames): audio must never be
             // dropped silently, so backpressure propagates to the source.
             let _ = tx.send(MediaMessage::Audio { kind, chunk });
@@ -1540,6 +1570,9 @@ fn worker_loop(
                                 start_offset: written.start_offset,
                                 width: written.width,
                                 height: written.height,
+                                // Video files are silent until finalisation muxes the paired
+                                // WAV in, which flips this flag on the finished take.
+                                has_audio: false,
                             },
                         }),
                         Err(error) => warn(format!(
@@ -1562,6 +1595,7 @@ fn worker_loop(
                                 start_offset: written.start_offset,
                                 width: None,
                                 height: None,
+                                has_audio: true,
                             },
                         }),
                         Err(error) => warn(format!(
@@ -2609,6 +2643,73 @@ mod tests {
                 "the telemetry failure is surfaced as a warning"
             );
         }
+        session.cancel().expect("cancel");
+        let _ = std::fs::remove_dir_all(&env.dir);
+    }
+
+    #[test]
+    fn encoder_factory_is_prewarmed_before_any_source_starts() {
+        // Regression for the first-take gap: a factory whose first `video`
+        // call probes synchronously must be warmed before the backend (and
+        // thus the take clock / mic) starts, not on the first forwarded
+        // frame while audio is already recording.
+        struct PrewarmFactory {
+            inner: FakeEncoderFactory,
+            backend_started: Arc<AtomicBool>,
+            started_at_prewarm: Arc<Mutex<Vec<bool>>>,
+        }
+
+        impl EncoderFactory for PrewarmFactory {
+            fn prewarm(&self) {
+                self.started_at_prewarm
+                    .lock()
+                    .expect("prewarm log")
+                    .push(self.backend_started.load(Ordering::SeqCst));
+            }
+
+            fn video(
+                &self,
+                kind: AssetKind,
+                width: u32,
+                height: u32,
+                frame_rate: f64,
+            ) -> Result<Box<dyn VideoEncoder>, CaptureError> {
+                self.inner.video(kind, width, height, frame_rate)
+            }
+        }
+
+        let env = env("prewarm");
+        let started_at_prewarm = Arc::new(Mutex::new(Vec::new()));
+        let backend = FakeBackend {
+            started: Arc::clone(&env.started),
+            prepared: Arc::clone(&env.prepared),
+            stopped: Arc::clone(&env.stopped),
+            sink: Arc::clone(&env.sink),
+            audio: Arc::new(Mutex::new(None)),
+            fail: false,
+            cancel_prepare: false,
+        };
+        let config = SessionConfig::new(&env.dir)
+            .with_session_id("rec-prewarm")
+            .with_clock(Arc::clone(&env.clock) as Arc<dyn Clock>)
+            .with_encoder(Arc::new(PrewarmFactory {
+                inner: FakeEncoderFactory,
+                backend_started: Arc::clone(&env.started),
+                started_at_prewarm: Arc::clone(&started_at_prewarm),
+            }));
+        let mut session = RecordingSession::new(Box::new(backend), config);
+        let options = RecordingOptions {
+            countdown_seconds: Some(0.0),
+            ..options()
+        };
+        session.start(&options).expect("start");
+
+        assert_eq!(
+            started_at_prewarm.lock().expect("prewarm log").as_slice(),
+            [false],
+            "prewarm ran exactly once, before the backend started"
+        );
+        assert!(env.started.load(Ordering::SeqCst), "backend started after");
         session.cancel().expect("cancel");
         let _ = std::fs::remove_dir_all(&env.dir);
     }

@@ -259,6 +259,7 @@
               "matteSoftness": 0.35,
               "backgroundBlur": false,
               "backgroundBlurStrength": 0.5,
+              "isWebcam": true,
               "cursorStyle": "precise",
               "cursorSize": 1
             }
@@ -367,6 +368,7 @@
               "matteSoftness": 0.35,
               "backgroundBlur": false,
               "backgroundBlurStrength": 0.5,
+              "isWebcam": true,
               "cursorStyle": "precise",
               "cursorSize": 1
             }
@@ -475,6 +477,7 @@
               "matteSoftness": 0.35,
               "backgroundBlur": false,
               "backgroundBlurStrength": 0.5,
+              "isWebcam": true,
               "cursorStyle": "precise",
               "cursorSize": 1
             }
@@ -583,6 +586,7 @@
               "matteSoftness": 0.35,
               "backgroundBlur": false,
               "backgroundBlurStrength": 0.5,
+              "isWebcam": true,
               "cursorStyle": "precise",
               "cursorSize": 1
             }

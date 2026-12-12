@@ -1,10 +1,17 @@
-//! ONNX selfie segmenter for the webcam matte.
+//! ONNX portrait matting for the webcam matte.
 //!
-//! The model is the Apache-2.0 MediaPipe selfie multiclass segmenter converted to
-//! ONNX (see `xtask/MODEL_CONVERSION.md`). Inference runs on a worker thread, tries
-//! the platform GPU execution provider first and falls back to CPU when the provider
-//! is unavailable. Preview throttles to `max_fps`; export sets `offline = true` and
-//! processes every requested sample.
+//! The registered model is MODNet (`Xenova/modnet`, Apache-2.0): a 512px
+//! portrait matting model with dynamic `[batch, 3, height, width]` input
+//! (multiples of 32, shortest edge 512), `-1..1` normalisation and a
+//! single-channel alpha output in `[0, 1]`. Because the input shape is
+//! dynamic, inference preserves the frame's aspect ratio (e.g. `512x288`
+//! for 16:9) instead of squishing it into a square — both faster and
+//! higher quality. Fixed-shape models supplied through `EZDIT_MATTE_MODEL`
+//! (e.g. the legacy MediaPipe segmenter) keep working via the session's
+//! native size. Inference runs on a worker thread, tries the platform GPU
+//! execution provider first and falls back to CPU when the provider is
+//! unavailable. Preview throttles to `max_fps`; export sets `offline = true`
+//! and processes every requested sample.
 //!
 //! Nothing here is called from the compositor: the matte cache is prepared ahead of
 //! time and handed to the renderer through [`ezdit_scene::MatteSource`].
@@ -37,10 +44,10 @@ pub enum MatteDelegate {
 /// How pixel values are normalised before inference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MatteNormalization {
-    /// `value / 255`, the layout the converted MediaPipe model expects.
-    #[default]
+    /// `value / 255`, the layout the legacy converted MediaPipe model expects.
     ZeroOne,
-    /// `value / 127.5 - 1`, for models exported with a symmetric input range.
+    /// `value / 127.5 - 1`, MODNet's symmetric input range (mean/std `0.5`).
+    #[default]
     MinusOneToOne,
 }
 
@@ -49,7 +56,9 @@ pub enum MatteNormalization {
 pub struct MatteConfig {
     /// ONNX model file.
     pub model_path: PathBuf,
-    /// Square inference input size in pixels.
+    /// Longest side of the inference input in pixels. Fixed-shape models
+    /// use their native square size; dynamic models (MODNet) preserve the
+    /// frame's aspect ratio with this as the longest side.
     pub input_size: u32,
     /// Temporal and edge smoothing.
     pub smoothing: MatteSmoothingOptions,
@@ -72,7 +81,7 @@ impl Default for MatteConfig {
             max_fps: 30.0,
             offline: false,
             delegate: MatteDelegate::Auto,
-            normalization: MatteNormalization::ZeroOne,
+            normalization: MatteNormalization::MinusOneToOne,
         }
     }
 }
@@ -201,10 +210,42 @@ fn load_session(config: &MatteConfig) -> Result<Session, MlError> {
     })
 }
 
+/// Aspect-preserving inference dimensions for a dynamic-input model
+/// (MODNet): the longest side becomes `max_side` and each dimension is
+/// rounded to a multiple of 32 (MODNet's `size_divisibility`), so a
+/// `1920x1080` frame feeds `512x288` instead of a squished `512x512`.
+/// Empty dimensions collapse to a `32x32` floor.
+#[must_use]
+pub fn aspect_preserving_input_size(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    fn rounded(value: f32, max_side: u32) -> u32 {
+        let cap = ((max_side as f32 / 32.0).floor() * 32.0).max(32.0);
+        ((value / 32.0).round() * 32.0).clamp(32.0, cap) as u32
+    }
+    if width == 0 || height == 0 || max_side == 0 {
+        return (32, 32);
+    }
+    let scale = max_side as f32 / width.max(height) as f32;
+    (
+        rounded(width as f32 * scale, max_side),
+        rounded(height as f32 * scale, max_side),
+    )
+}
+
 /// Bilinear RGBA8 to planar RGB float input, normalised for the model.
+#[cfg(test)]
 fn prepare_input(
     frame: &MatteInputFrame,
     size: u32,
+    normalization: MatteNormalization,
+) -> Result<Vec<f32>, MlError> {
+    prepare_input_sized(frame, size.max(1), size.max(1), normalization)
+}
+
+/// [`prepare_input`] at an explicit `(width, height)` for dynamic models.
+fn prepare_input_sized(
+    frame: &MatteInputFrame,
+    width: u32,
+    height: u32,
     normalization: MatteNormalization,
 ) -> Result<Vec<f32>, MlError> {
     if frame.width == 0 || frame.height == 0 {
@@ -219,18 +260,19 @@ fn prepare_input(
         });
     }
 
-    let size = size.max(1) as usize;
-    let plane = size * size;
+    let width = width.max(1) as usize;
+    let height = height.max(1) as usize;
+    let plane = width * height;
     let mut input = vec![0.0_f32; plane * 3];
-    let scale_x = frame.width as f32 / size as f32;
-    let scale_y = frame.height as f32 / size as f32;
+    let scale_x = frame.width as f32 / width as f32;
+    let scale_y = frame.height as f32 / height as f32;
 
-    for y in 0..size {
+    for y in 0..height {
         let source_y = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, frame.height as f32 - 1.0);
         let y0 = source_y.floor() as usize;
         let y1 = (y0 + 1).min(frame.height as usize - 1);
         let fy = source_y - y0 as f32;
-        for x in 0..size {
+        for x in 0..width {
             let source_x = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, frame.width as f32 - 1.0);
             let x0 = source_x.floor() as usize;
             let x1 = (x0 + 1).min(frame.width as usize - 1);
@@ -245,7 +287,7 @@ fn prepare_input(
                 let bottom = p01 + (p11 - p01) * fx;
                 *slot = top + (bottom - top) * fy;
             }
-            let offset = y * size + x;
+            let offset = y * width + x;
             for (channel, value) in rgb.into_iter().enumerate() {
                 input[channel * plane + offset] = match normalization {
                     MatteNormalization::ZeroOne => value,
@@ -319,6 +361,11 @@ pub struct OnnxMatteProcessor {
     smoother: MaskSmoother,
     last_mask: Option<Mask>,
     last_processed_ms: f64,
+    /// Native fixed `(width, height)` input, when the model declares one.
+    fixed_input: Option<(u32, u32)>,
+    /// `true` when the model accepts dynamic H/W (MODNet): the frame's
+    /// aspect ratio is preserved instead of squishing into a square.
+    dynamic_input: bool,
 }
 
 /// The fixed square input size declared by a session's first input, when it
@@ -328,13 +375,32 @@ pub struct OnnxMatteProcessor {
 #[must_use]
 pub fn session_input_size(shape: &[i64]) -> Option<u32> {
     // NCHW: [batch, 3, H, W]. Dynamic batch (-1) is fine; H/W must be fixed
-    // and square, which is every selfie segmenter we support.
+    // and square, which is every fixed-shape segmenter we support.
     match shape {
         [_, 3, height, width] if *height > 0 && *width > 0 && height == width => {
             u32::try_from(*width).ok()
         }
         _ => None,
     }
+}
+
+/// The fixed `(width, height)` input declared by a session's first input,
+/// when both spatial axes are concrete (square or not).
+#[must_use]
+pub fn session_fixed_input_dims(shape: &[i64]) -> Option<(u32, u32)> {
+    match shape {
+        [_, 3, height, width] if *height > 0 && *width > 0 => {
+            Some((u32::try_from(*width).ok()?, u32::try_from(*height).ok()?))
+        }
+        _ => None,
+    }
+}
+
+/// `true` when the first input declares dynamic spatial axes
+/// (`[batch, 3, height, width]` with a symbolic H or W), as MODNet does.
+#[must_use]
+pub fn session_is_dynamic(shape: &[i64]) -> bool {
+    matches!(shape, [_, 3, height, width] if *height <= 0 || *width <= 0)
 }
 
 impl OnnxMatteProcessor {
@@ -345,20 +411,32 @@ impl OnnxMatteProcessor {
     /// Returns an actionable [`MlError`] when the model is missing or the runtime cannot start.
     pub fn new(mut config: MatteConfig) -> Result<Self, MlError> {
         let session = load_session(&config)?;
-        if let Some(native) = session
+        let shape = session
             .inputs()
             .first()
-            .and_then(|input| input.dtype().tensor_shape())
-            .and_then(|shape| session_input_size(shape))
-            && native != config.input_size
-        {
+            .and_then(|input| input.dtype().tensor_shape());
+        let fixed_input = shape.and_then(|shape| session_fixed_input_dims(shape));
+        let dynamic_input = shape.is_some_and(|shape| session_is_dynamic(shape));
+        if let Some((native_w, native_h)) = fixed_input {
+            if native_w == native_h && native_w != config.input_size {
+                tracing::info!(
+                    model = %config.model_path.display(),
+                    requested = config.input_size,
+                    native = native_w,
+                    "webcam matte model has a fixed input size; adopting it"
+                );
+                config.input_size = native_w;
+            }
+            if !dynamic_input && config.normalization == MatteNormalization::MinusOneToOne {
+                config.normalization = MatteNormalization::ZeroOne;
+            }
+        }
+        if dynamic_input {
             tracing::info!(
                 model = %config.model_path.display(),
-                requested = config.input_size,
-                native,
-                "webcam matte model has a fixed input size; adopting it"
+                max_side = config.input_size,
+                "webcam matte model has dynamic input dims; preserving aspect ratio"
             );
-            config.input_size = native;
         }
         Ok(Self {
             session: Some(session),
@@ -366,6 +444,8 @@ impl OnnxMatteProcessor {
             config,
             last_mask: None,
             last_processed_ms: f64::NEG_INFINITY,
+            fixed_input,
+            dynamic_input,
         })
     }
 
@@ -405,10 +485,18 @@ impl OnnxMatteProcessor {
                 message: "The webcam matte was disposed; create a new processor.".to_owned(),
             });
         };
-        let size = self.config.input_size.max(1);
-        let input = prepare_input(frame, size, self.config.normalization)?;
+        let (input_width, input_height) = if let Some(dims) = self.fixed_input {
+            dims
+        } else if self.dynamic_input {
+            aspect_preserving_input_size(frame.width, frame.height, self.config.input_size.max(1))
+        } else {
+            let size = self.config.input_size.max(1);
+            (size, size)
+        };
+        let input =
+            prepare_input_sized(frame, input_width, input_height, self.config.normalization)?;
         let tensor = Tensor::from_array((
-            [1_usize, 3, size as usize, size as usize],
+            [1_usize, 3, input_height as usize, input_width as usize],
             input.into_boxed_slice(),
         ))
         .map_err(|error| MlError::Matte {
@@ -486,6 +574,42 @@ mod tests {
         assert_eq!(config.input_size, 1024);
         assert_eq!(config.max_fps, 60.0);
         assert_eq!(config.smoothing, DEFAULT_MASK_SMOOTHING);
+        // MODNet's registered default is the symmetric `-1..1` range.
+        assert_eq!(config.normalization, MatteNormalization::MinusOneToOne);
+        assert_eq!(
+            MatteConfig::default().normalization,
+            MatteNormalization::MinusOneToOne
+        );
+    }
+
+    #[test]
+    fn aspect_preserving_size_matches_modnet_dynamic_dims() {
+        // 16:9 and portrait mirrors: longest side 512, other side a multiple of 32.
+        assert_eq!(aspect_preserving_input_size(1920, 1080, 512), (512, 288));
+        assert_eq!(aspect_preserving_input_size(1080, 1920, 512), (288, 512));
+        assert_eq!(aspect_preserving_input_size(640, 480, 512), (512, 384));
+        assert_eq!(aspect_preserving_input_size(512, 512, 512), (512, 512));
+        // Odd aspects round to the nearest multiple of 32, floored at 32.
+        assert_eq!(aspect_preserving_input_size(1234, 777, 512), (512, 320));
+        assert_eq!(aspect_preserving_input_size(0, 1080, 512), (32, 32));
+    }
+
+    #[test]
+    fn session_shapes_distinguish_fixed_and_dynamic_inputs() {
+        assert_eq!(
+            session_fixed_input_dims(&[1, 3, 256, 256]),
+            Some((256, 256))
+        );
+        assert_eq!(
+            session_fixed_input_dims(&[1, 3, 288, 512]),
+            Some((512, 288))
+        );
+        assert_eq!(session_fixed_input_dims(&[-1, 3, -1, -1]), None);
+        // MODNet declares symbolic batch/height/width.
+        assert!(session_is_dynamic(&[-1, 3, -1, -1]));
+        assert!(session_is_dynamic(&[1, 3, -1, 512]));
+        assert!(!session_is_dynamic(&[1, 3, 512, 512]));
+        assert!(!session_is_dynamic(&[1, 256, 256, 3]));
     }
 
     #[test]
@@ -573,6 +697,20 @@ mod tests {
             rgba: vec![0; 4],
         };
         assert!(prepare_input(&frame, 2, MatteNormalization::ZeroOne).is_err());
+    }
+
+    #[test]
+    fn input_preparation_supports_rectangular_dynamic_dims() {
+        let frame = MatteInputFrame {
+            width: 4,
+            height: 2,
+            rgba: vec![255; 4 * 2 * 4],
+        };
+        let input =
+            prepare_input_sized(&frame, 512, 288, MatteNormalization::MinusOneToOne).unwrap();
+        assert_eq!(input.len(), 512 * 288 * 3);
+        // White (`255`) maps to `1.0` under `value * 2 - 1` in every plane.
+        assert!(input.iter().all(|value| (value - 1.0).abs() < 1e-6));
     }
 
     #[test]

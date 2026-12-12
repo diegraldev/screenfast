@@ -21,7 +21,7 @@ pub use library::{
     format_bytes, format_duration, is_supported_media_path, media_kind_for_path,
 };
 pub use panel::MediaHost;
-pub use picker::{pick_media_files, pick_relink_file};
+pub use picker::{pick_background_file, pick_media_files, pick_relink_file};
 pub use preview::{HoverPreview, PreviewPhase, PreviewWindow};
 pub use recording_import::{
     ImportedRecordingAsset, RecordingImport, TakeFile, import_recording, recording_asset_label,

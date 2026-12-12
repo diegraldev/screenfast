@@ -232,8 +232,10 @@ pub struct ExportSettings {
     pub reframe: Option<ReframeChoice>,
     pub target: Option<ExportTarget>,
     pub filename: Option<String>,
-    /// Also write a `<stem>.srt` subtitle sidecar next to the video. `None` = off
-    /// (the app worker defaults it on when the project has captions).
+    /// Legacy sidecar toggle, kept for settings compatibility and now
+    /// ignored: captions are rendered into the exported frames, and
+    /// `export_project` never writes a `<stem>.srt` sidecar next to the
+    /// video (see [`ExportResult::subtitle_path`]).
     pub export_captions: Option<bool>,
 }
 
@@ -439,7 +441,10 @@ pub struct ExportResult {
     pub warnings: Vec<String>,
     /// True when the file lives in a scratch directory and may be deleted by [`Self::cleanup`].
     pub temporary: bool,
-    /// Path of the `.srt` sidecar, when captions were exported alongside the video.
+    /// Path of a `.srt` sidecar from older exports. Always `None` now:
+    /// captions are burned into the video frames and no sidecar file is
+    /// written alongside the export. Kept so existing results keep
+    /// deserialising.
     #[serde(default)]
     pub subtitle_path: Option<PathBuf>,
 }
@@ -1025,20 +1030,10 @@ pub fn export_project(
     timings.finalize_ms = millis(finalize_started);
     timings.total_ms = millis(started);
 
-    // Optional SRT sidecar next to the finished video. A failure here never
-    // fails the export: the video is already on disk.
-    let mut subtitle_path: Option<PathBuf> = None;
-    if options.settings.export_captions.unwrap_or(false) && plan.container != ExportContainer::Gif {
-        match subtitles::write_srt_sidecar(&project.captions, plan.start, plan.end, &final_path) {
-            Ok(Some(path)) => subtitle_path = Some(path),
-            Ok(None) => {}
-            Err(error) => {
-                let message = format!("Captions sidecar could not be written: {error}");
-                warn(&message);
-                warnings.push(message);
-            }
-        }
-    }
+    // No `.srt` sidecar: captions are rendered visually into the exported
+    // frames, so `export_project` never writes a subtitle file next to the
+    // video — whatever `export_captions` was set to. The pure SRT/WebVTT
+    // helpers in `subtitles` remain for explicit caption exports.
 
     let bytes = std::fs::metadata(&final_path).map_or(0, |metadata| metadata.len());
     let finished_frames = plan.frames;
@@ -1063,7 +1058,7 @@ pub fn export_project(
         timings,
         warnings,
         temporary: output.temporary,
-        subtitle_path,
+        subtitle_path: None,
     };
     emit_progress(
         &plan,
@@ -1212,25 +1207,27 @@ fn render_video_inner(
 
         let decode_started = Instant::now();
         let prime = source.prime(scene);
-        let prime_elapsed = decode_started.elapsed();
         timings.decode_wait_ms = timings
             .decode_wait_ms
             .saturating_add(millis(decode_started));
         // Hand the next sequential frames to the decode-ahead worker before
-        // rendering, so decoding overlaps this frame's GPU work. A prime
-        // that took real decode time (a cache miss — hits are microseconds)
-        // seeked the shared decoder to this frame, so first let queued
-        // batches settle and re-anchor the scheduler at the known position.
+        // rendering, so decoding overlaps this frame's GPU work. A prime that
+        // actually decoded (slow_decodes — a cache hit is microseconds and a
+        // whole-prime wall clock also counts lock waits, which used to
+        // re-anchor on hits and seek the decoder backwards) repositioned the
+        // shared decoder to this frame, so first let queued batches settle
+        // and re-anchor the scheduler at the known position.
         if index + 1 < plan.frames {
-            let primed_miss = prime_elapsed > std::time::Duration::from_millis(1);
+            let primed_miss = prime.slow_decodes > 0;
             if primed_miss {
                 ahead.wait_idle();
             }
-            let mut seen_assets = std::collections::HashSet::new();
+            let mut seen_assets: Vec<ezdit_core::AssetId> = Vec::new();
             for request in collect_scene_requests(scene) {
-                if !seen_assets.insert(request.asset_id.clone()) {
+                if seen_assets.contains(&request.asset_id) {
                     continue;
                 }
+                seen_assets.push(request.asset_id.clone());
                 let Some((lease_ts, lease_duration)) =
                     source.frame_span(&request.asset_id, request.source_time)
                 else {
@@ -1251,8 +1248,12 @@ fn render_video_inner(
                     lease_duration,
                     request.source_time,
                     plan.frame_duration,
-                ) {
-                    ahead.submit(job);
+                ) && !ahead.submit(&job)
+                {
+                    // Queue full: the batch was never handed over, so rewind
+                    // the cursor and re-emit it next frame instead of
+                    // skipping frames the decoder never decoded ahead.
+                    scheduler.rewind(&job);
                 }
             }
         }
@@ -1416,10 +1417,11 @@ fn drain_pending(
             if !force {
                 break;
             }
-            pipeline.wait_idle()?;
-            if !pipeline.is_ready(slot) {
-                pipeline.poll()?;
-            }
+            // Wait for this slot's own submission only; the map callback
+            // fires during the wait, and a poll afterwards collects it even
+            // on drivers that complete the submission just ahead of it.
+            pipeline.wait_slot(slot)?;
+            pipeline.poll()?;
             if !pipeline.is_ready(slot) {
                 return Err(ExportError::Setup {
                     message: "The GPU frame never finished mapping.".to_owned(),

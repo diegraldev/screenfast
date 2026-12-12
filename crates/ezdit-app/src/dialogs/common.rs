@@ -14,6 +14,7 @@ pub fn section(label: impl Into<String>) -> El {
     text(label.into())
         .font(TextStyle::new(10.0, 600.0).tracking(0.9))
         .color(palette().faint)
+        .truncate()
 }
 
 /// A labelled field wrapper.
@@ -24,7 +25,8 @@ pub fn field(label: impl Into<String>, control: El) -> El {
         .child(
             text(label.into())
                 .font(TextStyle::new(10.5, 520.0))
-                .color(palette().muted),
+                .color(palette().muted)
+                .truncate(),
         )
         .child(control)
 }
@@ -40,12 +42,14 @@ pub fn stat(label: impl Into<String>, value: impl Into<String>) -> El {
         .child(
             text(label.into())
                 .font(TextStyle::new(9.5, 600.0).tracking(0.7))
-                .color(p.faint),
+                .color(p.faint)
+                .truncate(),
         )
         .child(
             text(value.into())
                 .font(TextStyle::new(11.5, 480.0).mono())
-                .color(p.ink),
+                .color(p.ink)
+                .truncate(),
         )
 }
 

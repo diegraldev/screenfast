@@ -202,30 +202,38 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     var content_alpha = texel.a * mask * opacity;
     var content_color = texel.rgb;
     // Webcam background blur (the only matte mode): the person alpha selects
-    // between the sharp texel and a cheap 9-tap blurred neighbourhood, so the
-    // speaker stays perfectly sharp while everything behind them softens. The
-    // matte uses the same crop/cover UVs as the colour, keeping the silhouette
-    // aligned. Background pixels keep their alpha — nothing is cut out.
+    // between the sharp texel and a 24-tap golden-angle Vogel disk blur, so
+    // the speaker stays perfectly sharp while everything behind them softens
+    // with a creamy bokeh. Each tap samples both colour and matte and the
+    // tap is weighted down when it lands on the person, so foreground pixels
+    // do not bleed outward into the blurred background (no halo around the
+    // head/shoulders). The matte uses the same crop/cover UVs as the colour,
+    // keeping the silhouette aligned. Background pixels keep their alpha —
+    // nothing is cut out.
     if (u.background_blur.x > 0.5) {
-        let edge = max(0.001, clamp(u.matte.y, 0.0, 1.0) * 0.5);
-        let person = smoothstep(0.5 - edge, 0.5 + edge, matte_sample);
+        let person = smoothstep(0.08, 0.92, matte_sample);
         if (person < 0.999) {
-            let radius = clamp(u.background_blur.y, 0.0, 1.0) * 0.03;
-            var blurred = texel.rgb * 2.0;
-            blurred += sample_offset(uv, vec2<f32>(radius, 0.0)).rgb;
-            blurred += sample_offset(uv, vec2<f32>(-radius, 0.0)).rgb;
-            blurred += sample_offset(uv, vec2<f32>(0.0, radius)).rgb;
-            blurred += sample_offset(uv, vec2<f32>(0.0, -radius)).rgb;
-            let diagonal = radius * 0.7071;
-            blurred += sample_offset(uv, vec2<f32>(diagonal, diagonal)).rgb;
-            blurred += sample_offset(uv, vec2<f32>(-diagonal, diagonal)).rgb;
-            blurred += sample_offset(uv, vec2<f32>(diagonal, -diagonal)).rgb;
-            blurred += sample_offset(uv, vec2<f32>(-diagonal, -diagonal)).rgb;
-            blurred += sample_offset(uv, vec2<f32>(radius * 2.0, 0.0)).rgb;
-            blurred += sample_offset(uv, vec2<f32>(-radius * 2.0, 0.0)).rgb;
-            blurred += sample_offset(uv, vec2<f32>(0.0, radius * 2.0)).rgb;
-            blurred += sample_offset(uv, vec2<f32>(0.0, -radius * 2.0)).rgb;
-            content_color = mix(blurred / 14.0, texel.rgb, person);
+            let max_radius = clamp(u.background_blur.y, 0.0, 1.0) * 0.022;
+            let aspect = vec2<f32>(size.y / max(size.x, 1.0), 1.0);
+            var blurred = vec3<f32>(0.0);
+            var weight_sum = 0.0;
+            for (var i = 0; i < 24; i += 1) {
+                let fi = f32(i);
+                let normalized = sqrt((fi + 0.5) / 24.0);
+                let tap_radius = normalized * max_radius;
+                let theta = fi * 2.39996323;
+                let offset =
+                    vec2<f32>(cos(theta), sin(theta)) * tap_radius * aspect;
+                let sample_uv = clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0));
+                let sample_m = textureSample(u_matte, u_sampler, sample_uv).r;
+                let gaussian_w = exp(-0.75 * normalized * normalized);
+                let bg_w = mix(1.0, 0.04, smoothstep(0.35, 0.85, sample_m));
+                let weight = gaussian_w * bg_w;
+                blurred += sample_offset(uv, offset).rgb * weight;
+                weight_sum += weight;
+            }
+            let blurred_color = blurred / max(weight_sum, 1e-6);
+            content_color = mix(blurred_color, texel.rgb, person);
         }
     }
     var content_rgb = content_color * content_alpha;
@@ -234,8 +242,6 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     let frame_pad = u.frame.y;
     var frame_mask = 0.0;
     var frame_rgb = u.frame_color.rgb;
-    var frame_foreground = 0.0;
-    var foreground_rgb = vec3<f32>(0.0);
     // Elevated depth shadow: shifted opposite the tilt/lean (x from the zoom
     // lift channels, y the authored drop), so the window floats off its shadow.
     let shadow_offset = vec2<f32>(u.shadow.w, u.shadow.z);
@@ -501,35 +507,8 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
             // Faint glass-edge highlight just outside the screen.
             let glass = 1.0 - smoothstep(-pxw, pxw, abs(screen_dist - 0.75) - 0.5);
             frame_rgb = mix(frame_rgb, vec3<f32>(1.0), glass * 0.10);
-
-            // Dynamic Island pill floating over the screen, with its camera
-            // lens, plus the iOS home indicator. Composed as one foreground
-            // layer (lens over island, home disjoint from both).
-            let island_h = clamp(short_side * 0.034, 3.0, short_side * 0.06);
-            let island_w = short_side * 0.30;
-            let island_c = vec2<f32>(0.0, -size.y * 0.5 + island_h * 0.5 + short_side * 0.045);
-            let island_d = rounded_box(
-                p - island_c,
-                vec2<f32>(island_w * 0.5, island_h * 0.5),
-                island_h * 0.5,
-            );
-            let island_mask = cov(island_d, pxw);
-            var fg_rgb = vec3<f32>(0.008, 0.009, 0.010);
-            let lens_c = island_c + vec2<f32>(island_w * 0.33, 0.0);
-            let lens_d = length(p - lens_c) - island_h * 0.20;
-            fg_rgb = mix(fg_rgb, vec3<f32>(0.10, 0.13, 0.18), cov(lens_d, pxw));
-            let home_h = clamp(short_side * 0.007, 2.0, 6.0);
-            let home_w = short_side * 0.36;
-            let home_c = vec2<f32>(0.0, size.y * 0.5 - short_side * 0.035);
-            let home_d = rounded_box(
-                p - home_c,
-                vec2<f32>(home_w * 0.5, home_h * 0.5),
-                home_h * 0.5,
-            );
-            let home_mask = cov(home_d, pxw);
-            fg_rgb = mix(fg_rgb, vec3<f32>(1.0), home_mask * 0.85);
-            frame_foreground = max(max(island_mask, cov(lens_d, pxw)), home_mask);
-            foreground_rgb = fg_rgb;
+            // Nothing else is drawn over the screen: no floating pill, camera
+            // dot or home bar ever covers the phone's content.
         }
     }
 
@@ -555,11 +534,6 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
         let border_alpha = border * opacity;
         rgb = rgb * (1.0 - border_alpha) + u.border_color.rgb * border_alpha;
         alpha = alpha + border_alpha * (1.0 - alpha);
-    }
-
-    if (frame_foreground > 0.0) {
-        let foreground = frame_foreground * opacity;
-        rgb = rgb * (1.0 - foreground) + foreground_rgb * foreground;
     }
 
     alpha = alpha + shadow * (1.0 - alpha);

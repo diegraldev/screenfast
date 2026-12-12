@@ -117,6 +117,45 @@ pub fn fade_shape(
     shape
 }
 
+/// Embedded-audio waveform graph for a clip tile: one vertical bar per
+/// pixel column, aggregated (max amplitude) from neighbouring peaks and
+/// centred vertically in a `width` x `height` box. Silent buckets still
+/// paint a 1px tick so speech gaps stay readable. Empty peaks or a
+/// degenerate box paint nothing.
+#[must_use]
+pub fn waveform_shape(width: f32, height: f32, peaks: &[f64], color: Color) -> Shape {
+    let mut shape = Shape::new();
+    if width <= 0.0 || height <= 0.0 || peaks.is_empty() {
+        return shape;
+    }
+    let columns = (width.ceil() as usize).clamp(1, peaks.len());
+    let centre = height / 2.0;
+    for column in 0..columns {
+        let from = column * peaks.len() / columns;
+        let to = ((column + 1) * peaks.len() / columns).max(from + 1);
+        let amplitude = peaks.get(from..to.min(peaks.len())).map_or(0.0, |window| {
+            window
+                .iter()
+                .map(|peak| peak.clamp(0.0, 1.0))
+                .fold(0.0_f64, f64::max)
+        }) as f32;
+        let half = (amplitude * centre).max(0.5);
+        let x = if columns == 1 {
+            width / 2.0
+        } else {
+            column as f32 * (width - 1.0) / (columns - 1).max(1) as f32
+        };
+        shape = shape.line(
+            [x, centre - half],
+            [x, centre + half],
+            1.0,
+            rune::LineCap::Butt,
+            color,
+        );
+    }
+    shape
+}
+
 fn points_to_path(points: &[[f32; 2]]) -> Path {
     let mut path = Path::new();
     for (index, point) in points.iter().enumerate() {
@@ -172,6 +211,18 @@ mod tests {
         // Oversized fades clamp to the clip width.
         let clamped = fade_in_points(200.0, 40.0, 9_999.0);
         assert!((clamped.last().expect("points")[0] - 200.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn waveform_shape_paints_bars_and_stays_empty_without_peaks() {
+        assert!(waveform_shape(100.0, 20.0, &[], Color::WHITE).is_empty());
+        assert!(waveform_shape(0.0, 20.0, &[0.5], Color::WHITE).is_empty());
+        let peaks = [0.0, 0.25, 1.0, 0.5, 2.0];
+        let shape = waveform_shape(100.0, 20.0, &peaks, Color::WHITE);
+        assert!(!shape.is_empty(), "peaks paint a waveform");
+        // More peaks than pixels still paint one bar per column.
+        let dense: Vec<f64> = (0..500).map(|i| i as f64 / 500.0).collect();
+        assert!(!waveform_shape(40.0, 12.0, &dense, Color::WHITE).is_empty());
     }
 
     #[test]

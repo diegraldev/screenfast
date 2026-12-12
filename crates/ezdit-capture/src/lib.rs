@@ -72,8 +72,9 @@ pub use telemetry_recorder::{
     is_tiled_hud_size, normalize_hud_rects, pip_rects_from_samples,
 };
 pub use writer::{
-    ChunkBacklog, DEFAULT_HIGH_WATER_BYTES, EncodedSample, Mp4AssetWriter, VideoSpec,
-    WavAssetWriter, WrittenAsset,
+    ChunkBacklog, DEFAULT_HIGH_WATER_BYTES, EncodedSample, MAX_SAMPLE_DURATION_SECS,
+    MIN_SAMPLE_DURATION_SECS, Mp4AssetWriter, VideoSpec, WavAssetWriter, WrittenAsset,
+    sample_duration_from_gap,
 };
 
 /// What kind of surface the user picked.
@@ -162,6 +163,16 @@ pub struct RecordedAsset {
     pub start_offset: f64,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Whether the file itself carries an audio track. Audio sources always do; screen/webcam
+    /// files gain one when finalisation muxes the paired WAV in (see the recorder's
+    /// `mux_take_audio`), so import can mark the video asset `hasAudio` and drop the separate
+    /// audio clip. Defaults to `false` for takes written before muxing existed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_audio: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Raw HUD position over time, in physical screen pixels.

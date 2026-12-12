@@ -1827,8 +1827,8 @@ mod tests {
             "info",
         ]));
         let info_json: Value = serde_json::from_str(&info.stdout).unwrap();
-        // SFX clips landed on generated tracks.
-        assert!(info_json["clipCount"].as_u64().unwrap() >= 3, "{info_json}");
+        // Click SFX clip landed on the generated SFX track (typing SFX is off by default).
+        assert!(info_json["clipCount"].as_u64().unwrap() >= 2, "{info_json}");
     }
 
     #[test]

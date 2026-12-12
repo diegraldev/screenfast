@@ -93,6 +93,44 @@ impl FrameSource for NoFrames {
     }
 }
 
+/// Per-asset patterns for the Lens/webcam test: a checker screen layer and a
+/// striped webcam layer, so a warp of either is visible per-pixel.
+struct LensSource {
+    screen: Vec<u8>,
+    webcam: Vec<u8>,
+}
+
+impl LensSource {
+    fn new() -> Self {
+        let mut screen = Vec::with_capacity(64 * 64 * 4);
+        let mut webcam = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let value = if (x / 4 + y / 4) % 2 == 0 { 240 } else { 24 };
+                screen.extend_from_slice(&[value, 255 - value, 128, 255]);
+                let stripe = if (x / 2) % 2 == 0 { 230 } else { 30 };
+                webcam.extend_from_slice(&[stripe, 90, 255 - stripe, 255]);
+            }
+        }
+        Self { screen, webcam }
+    }
+}
+
+impl FrameSource for LensSource {
+    fn frame<'a>(&'a self, asset: &AssetId, _time: f64) -> Option<FrameRef<'a>> {
+        let pixels = if asset.as_str() == "webcam-asset" {
+            &self.webcam
+        } else {
+            &self.screen
+        };
+        Some(FrameRef::rgba(pixels, 64, 64))
+    }
+
+    fn frame_key(&self, _asset: &AssetId, _time: f64) -> Option<u64> {
+        Some(1)
+    }
+}
+
 fn scene(width: u32, height: u32) -> Scene {
     Scene {
         width,
@@ -379,6 +417,184 @@ fn matte_background_blur_keeps_speaker_sharp_and_blurs_background() {
     assert!(
         blurred < sharp * 0.6,
         "background should blur (stddev {blurred:.1} < sharp {sharp:.1} x 0.6)"
+    );
+}
+
+#[test]
+fn lens_warp_never_touches_webcam_layers() {
+    fn make_scene(lens: ezdit_scene::SceneLens) -> Scene {
+        let mut scene = scene(200, 120);
+        scene.lens = lens;
+        let mut screen = layer("screen-asset");
+        screen.x = 0.0;
+        screen.y = 0.0;
+        screen.width = 200.0;
+        screen.height = 120.0;
+        screen.rotation = 0.0;
+        screen.radius = 0.0;
+        screen.shadow_opacity = 0.0;
+        let mut webcam = layer("webcam-asset");
+        webcam.is_webcam = true;
+        webcam.x = 150.0;
+        webcam.y = 10.0;
+        webcam.width = 40.0;
+        webcam.height = 30.0;
+        webcam.rotation = 0.0;
+        webcam.radius = 0.0;
+        webcam.mask_radius = 0.0;
+        webcam.shadow_opacity = 0.0;
+        scene.layers = vec![screen, webcam];
+        scene.layer_count = 2;
+        scene
+    }
+    fn pixel(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let start = ((y * width + x) * 4) as usize;
+        pixels[start..start + 4].try_into().expect("pixel")
+    }
+
+    let source = LensSource::new();
+    let plain = make_scene(ezdit_scene::SceneLens::default());
+    // Lens centred on the opposite corner: the webcam sits where the warp
+    // (and vignette) would be strongest if it were applied to it.
+    let lensed = make_scene(ezdit_scene::SceneLens {
+        distortion: 0.45,
+        vignette: 0.8,
+        center_x: 0.0,
+        center_y: 0.0,
+    });
+    let (width, _height, plain_pixels) = render(&plain, &source);
+    let (_, _, lensed_pixels) = render(&lensed, &source);
+
+    // The webcam interior is pixel-identical with and without the lens: it
+    // is drawn after the post pass, undistorted (allow 1 LSB for the extra
+    // identity copy on the plain path).
+    let mut max_diff = 0i32;
+    for y in 16..34u32 {
+        for x in 158..182u32 {
+            let plain = pixel(&plain_pixels, width, x, y);
+            let lensed = pixel(&lensed_pixels, width, x, y);
+            for channel in 0..4 {
+                max_diff =
+                    max_diff.max((i32::from(plain[channel]) - i32::from(lensed[channel])).abs());
+            }
+        }
+    }
+    assert!(
+        max_diff <= 1,
+        "webcam pixels must not be lens-warped (max channel diff {max_diff})"
+    );
+
+    // Sanity: the lens really did warp the screen underneath, away from the
+    // webcam, otherwise the assertion above would be vacuous.
+    let mut differing = 0u32;
+    let mut sampled = 0u32;
+    for y in (50..90u32).step_by(4) {
+        for x in (10..60u32).step_by(4) {
+            sampled += 1;
+            let plain = pixel(&plain_pixels, width, x, y);
+            let lensed = pixel(&lensed_pixels, width, x, y);
+            if plain
+                .iter()
+                .zip(lensed.iter())
+                .any(|(a, b)| (*a as i32 - *b as i32).abs() > 8)
+            {
+                differing += 1;
+            }
+        }
+    }
+    assert!(
+        differing > sampled / 2,
+        "lens must warp the screen layer ({differing}/{sampled} samples differ)"
+    );
+}
+
+#[test]
+fn spotlight_never_dims_webcam_layers() {
+    fn make_scene(spotlight: ezdit_scene::SceneSpotlight) -> Scene {
+        let mut scene = scene(200, 120);
+        scene.spotlight = spotlight;
+        let mut screen = layer("screen-asset");
+        screen.x = 0.0;
+        screen.y = 0.0;
+        screen.width = 200.0;
+        screen.height = 120.0;
+        screen.rotation = 0.0;
+        screen.radius = 0.0;
+        screen.shadow_opacity = 0.0;
+        let mut webcam = layer("webcam-asset");
+        webcam.is_webcam = true;
+        webcam.x = 150.0;
+        webcam.y = 10.0;
+        webcam.width = 40.0;
+        webcam.height = 30.0;
+        webcam.rotation = 0.0;
+        webcam.radius = 0.0;
+        webcam.mask_radius = 0.0;
+        webcam.shadow_opacity = 0.0;
+        scene.layers = vec![screen, webcam];
+        scene.layer_count = 2;
+        scene
+    }
+    fn pixel(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let start = ((y * width + x) * 4) as usize;
+        pixels[start..start + 4].try_into().expect("pixel")
+    }
+
+    let source = LensSource::new();
+    let plain = make_scene(ezdit_scene::SceneSpotlight::default());
+    // Spotlight centred on the opposite corner with a small radius, so the
+    // webcam sits deep in the dimmed surround if it were ever dimmed.
+    let spotted = make_scene(ezdit_scene::SceneSpotlight {
+        enabled: true,
+        center_x: 0.0,
+        center_y: 0.0,
+        radius: 25.0,
+        feather: 15.0,
+        dim: 0.85,
+    });
+    let (width, _height, plain_pixels) = render(&plain, &source);
+    let (_, _, spotted_pixels) = render(&spotted, &source);
+
+    // The webcam interior is pixel-identical with and without the spotlight:
+    // it is drawn after the post pass, bright and un-dimmed (allow 1 LSB for
+    // the extra identity copy on the plain path).
+    let mut max_diff = 0i32;
+    for y in 16..34u32 {
+        for x in 158..182u32 {
+            let plain = pixel(&plain_pixels, width, x, y);
+            let spotted = pixel(&spotted_pixels, width, x, y);
+            for channel in 0..4 {
+                max_diff =
+                    max_diff.max((i32::from(plain[channel]) - i32::from(spotted[channel])).abs());
+            }
+        }
+    }
+    assert!(
+        max_diff <= 1,
+        "webcam pixels must not be spotlight-dimmed (max channel diff {max_diff})"
+    );
+
+    // Sanity: the spotlight really did dim the screen underneath, away from
+    // the webcam, otherwise the assertion above would be vacuous.
+    let mut differing = 0u32;
+    let mut sampled = 0u32;
+    for y in (60..110u32).step_by(4) {
+        for x in (80..140u32).step_by(4) {
+            sampled += 1;
+            let plain = pixel(&plain_pixels, width, x, y);
+            let spotted = pixel(&spotted_pixels, width, x, y);
+            if plain
+                .iter()
+                .zip(spotted.iter())
+                .any(|(a, b)| (*a as i32 - *b as i32).abs() > 8)
+            {
+                differing += 1;
+            }
+        }
+    }
+    assert!(
+        differing > sampled / 2,
+        "spotlight must dim the screen layer ({differing}/{sampled} samples differ)"
     );
 }
 

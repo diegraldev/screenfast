@@ -1,4 +1,18 @@
-# Bundled click / typing sounds (real recordings)
+# Bundled sounds
+
+## Minimalist studio sounds (synthesised)
+
+| File               | Sound                                                        | Length | Peak |
+| ------------------ | ------------------------------------------------------------ | ------ | ---- |
+| `countdown_tick.wav` | soft warm 660 Hz tick (+ tiny 2nd harmonic), exp. decay      | 60 ms  | 0.28 |
+| `countdown_go.wav`   | gentle 587 Hz → 880 Hz two-tone soft chime                   | 130 ms | 0.30 |
+
+These two are synthesised deterministically by `cargo xtask generate-sfx`
+(mono 16-bit PCM, 48 kHz, DC-removed, click-free edges — see
+`xtask/src/sfx.rs`). The countdown sounds are embedded by the recorder and
+played once per countdown second / when recording begins.
+
+## Click / typing sounds (real recordings)
 
 | File         | Source                                                   | Length | Rate           | Size   |
 | ------------ | -------------------------------------------------------- | ------ | -------------- | ------ |
@@ -33,16 +47,22 @@ projects saved anywhere. Generated SFX clips default to a quiet 0.25 gain
 
 Full source URLs are also recorded in `packaging/THIRD_PARTY_LICENSES.md`.
 
-## Validating (not regenerating)
+## Validating / regenerating
 
 ```bash
 cargo xtask generate-sfx
 ```
 
-The task name is historical: because these are real recordings it never
-overwrites them. It validates format (mono 16-bit PCM, 48 kHz), lengths,
-peak/DC, click decay shape and typing density, and fails loudly if a file is
-replaced by silence or a synthetic tone. To refresh the recordings, re-trim
-from the sources above with `ffmpeg` (mono, 48 kHz, `pcm_s16le`), keep the
-licence notes here, and re-run the validator. Keep the files small (a few
-hundred kB at most) because they are embedded in the desktop bundle.
+For the recordings the task name is historical: because they are real
+recordings it never overwrites them. It validates format (mono 16-bit PCM,
+48 kHz), lengths, peak/DC, click decay shape and typing density, and fails
+loudly if a file is replaced by silence or a synthetic tone. To refresh the
+recordings, re-trim from the sources above with `ffmpeg` (mono, 48 kHz,
+`pcm_s16le`), keep the licence notes here, and re-run the validator. Keep
+the files small (a few hundred kB at most) because they are embedded in the
+desktop bundle.
+
+The two minimalist countdown sounds above are synthesised instead: the same
+command regenerates them deterministically from `xtask/src/sfx.rs` and
+validates their soft peaks, DC offset and click-free edges, so the
+committed WAVs always match the generator.

@@ -85,10 +85,7 @@ pub fn create_empty_project_at(name: &str, now: &str) -> Project {
         updated_at: now.to_owned(),
         canvas: default_canvas(),
         background: default_background(),
-        tracks: vec![
-            create_track(TrackKind::Video, 1, None),
-            create_track(TrackKind::Audio, 1, None),
-        ],
+        tracks: vec![create_track(TrackKind::Video, 1, None)],
         captions: Vec::new(),
         zooms: None,
         blurs: None,
@@ -105,16 +102,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blank_project_has_a_video_and_audio_lane() {
+    fn blank_project_has_a_video_lane_only() {
         let project = create_empty_project_at("  Launch demo  ", "2026-01-01T00:00:00.000Z");
         assert_eq!(project.name, "Launch demo");
         assert_eq!(project.version, crate::PROJECT_VERSION);
         assert_eq!(project.canvas, default_canvas());
-        assert_eq!(project.tracks.len(), 2);
+        assert_eq!(project.tracks.len(), 1);
         assert_eq!(project.tracks[0].kind, TrackKind::Video);
         assert_eq!(project.tracks[0].name, "Video 1");
-        assert_eq!(project.tracks[1].kind, TrackKind::Audio);
-        assert_eq!(project.tracks[1].name, "Audio 1");
         assert!(project.tracks.iter().all(|track| track.clips.is_empty()));
     }
 

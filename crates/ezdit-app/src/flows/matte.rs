@@ -71,7 +71,7 @@ pub enum MatteError {
 /// Settings for prepared mattes, resolved once when the shell starts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatteSettings {
-    /// Path to the converted MediaPipe selfie segmenter ONNX file.
+    /// Path to the MODNet portrait matting ONNX file.
     pub model_path: Option<PathBuf>,
     /// Samples per source second before the byte budget clamps it.
     pub fps: f64,
@@ -183,7 +183,8 @@ pub trait MatteProcessorFactory: Send + Sync {
     fn processor(&self, offline: bool) -> Result<Box<dyn MatteProcessor>, MlError>;
 }
 
-/// The production factory: loads the converted selfie segmenter through ONNX Runtime.
+/// The production factory: loads MODNet (512px portrait matting, dynamic
+/// aspect-preserving input) through ONNX Runtime.
 struct OnnxFactory {
     settings: MatteSettings,
 }
@@ -1191,7 +1192,7 @@ mod tests {
 
         let model = dir.join("model.onnx");
         let mut file = std::fs::File::create(&model).expect("model file");
-        file.set_len(462_352).expect("pinned size");
+        file.set_len(25_888_640).expect("pinned size");
         file.flush().expect("flush");
         drop(file);
         let settings = resolve_matte_settings_from(&dir, None);

@@ -125,25 +125,51 @@ pub(crate) fn leading_silence_frames(first_timestamp: f64, sample_rate: u32) -> 
     (first_timestamp.min(3600.0) * f64::from(sample_rate)).round() as u64
 }
 
+/// Shortest sample duration written to the MP4: a duplicated or jittered timestamp must
+/// never collapse a frame to zero length (which would shift every later PTS early).
+pub const MIN_SAMPLE_DURATION_SECS: f64 = 0.001;
+
+/// Longest sample duration written to the MP4: one glitched timestamp (a queue underflow
+/// stamped at `0.0`, a clock hiccup) must not stretch a single frame across the rest of
+/// the take. Real frame gaps at any sane capture rate are far below this.
+pub const MAX_SAMPLE_DURATION_SECS: f64 = 5.0;
+
+/// Clamps a candidate sample duration into the writable range.
+#[must_use]
+pub(crate) fn clamp_sample_duration(duration: f64) -> f64 {
+    duration.clamp(MIN_SAMPLE_DURATION_SECS, MAX_SAMPLE_DURATION_SECS)
+}
+
 /// The encoder-supplied duration when usable, else the stream's nominal frame duration.
 fn nominal_duration(duration: f64, fallback: f64) -> f64 {
-    if duration.is_finite() && duration > 0.0 {
+    let candidate = if duration.is_finite() && duration > 0.0 {
         duration
     } else {
         fallback
+    };
+    if candidate.is_finite() && candidate > 0.0 {
+        clamp_sample_duration(candidate)
+    } else {
+        MIN_SAMPLE_DURATION_SECS
     }
 }
 
-/// Duration for a held frame: the gap to its successor, falling back to nominal for
-/// non-finite or non-increasing timestamps.
-fn gap_duration(previous_ts: f64, next_ts: f64, nominal: f64) -> f64 {
+/// Duration for a held frame: the gap to its successor clamped to
+/// [`MIN_SAMPLE_DURATION_SECS`]..=[`MAX_SAMPLE_DURATION_SECS`], falling back to the nominal
+/// duration for non-finite or non-increasing timestamps.
+///
+/// This is the VFR rule that keeps a 15 fps screen stream and a 30 fps webcam stream locked
+/// to the same wall-clock span even when the configured target is 60 fps: the gap *is* the
+/// duration, never the constant `1 / frame_rate`.
+#[must_use]
+pub fn sample_duration_from_gap(previous_ts: f64, next_ts: f64, nominal: f64) -> f64 {
     if previous_ts.is_finite() && next_ts.is_finite() {
         let delta = next_ts - previous_ts;
         if delta.is_finite() && delta > 0.0 {
-            return delta;
+            return clamp_sample_duration(delta);
         }
     }
-    nominal
+    nominal_duration(nominal, MIN_SAMPLE_DURATION_SECS)
 }
 
 /// Silence frames to insert before a chunk that arrives after a gap of more than one block.
@@ -354,7 +380,7 @@ impl Mp4AssetWriter {
         // the take and desyncing it from audio.
         if let Some(mut previous) = self.held.take() {
             let nominal = nominal_duration(previous.duration, self.spec.frame_duration());
-            let duration = gap_duration(previous.timestamp, sample.timestamp, nominal);
+            let duration = sample_duration_from_gap(previous.timestamp, sample.timestamp, nominal);
             previous.duration = duration;
             self.last_gap = Some(duration);
             self.pending_seconds += duration;
@@ -1114,6 +1140,114 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    fn spec_at(frame_rate: f64) -> VideoSpec {
+        VideoSpec::new(
+            320,
+            180,
+            frame_rate,
+            vec![1, 0x42, 0x00, 0x1E, 0xFF, 0xE1, 0x00, 0x00],
+        )
+        .expect("spec")
+    }
+
+    /// Regression for the field desync (`webcam.mp4` 97.06 s vs `screen.mp4` 88.06 s on one
+    /// take): with a 60 fps configured target, a 30 fps webcam stream and a ~15 fps VFR screen
+    /// stream must both mux to the real 10 s wall-clock span. The encoder stamps a constant
+    /// `1/60` duration on every sample (as `FfmpegEncoder` does); the writer must ignore it
+    /// and derive each duration from consecutive capture timestamps.
+    #[test]
+    fn vfr_streams_at_60fps_target_both_span_the_wall_clock() {
+        let run = |label: &str, timestamps: &[f64]| {
+            let dir = temp_dir(label);
+            let mut writer =
+                Mp4AssetWriter::create(&dir, "take.mp4", spec_at(60.0)).expect("writer");
+            for (index, timestamp) in timestamps.iter().enumerate() {
+                writer
+                    .write(EncodedSample {
+                        timestamp: *timestamp,
+                        duration: 1.0 / 60.0,
+                        keyframe: index == 0,
+                        data: vec![0, 0, 0, 2, 0x65, 0x01],
+                    })
+                    .expect("sample");
+            }
+            let asset = writer.finish().expect("finish");
+            let _ = fs::remove_dir_all(&dir);
+            asset.duration
+        };
+
+        // 30 fps webcam over exactly 10 s (301 frames including both endpoints).
+        let webcam: Vec<f64> = (0..=300).map(|index| index as f64 / 30.0).collect();
+        let webcam_duration = run("vfr-webcam", &webcam);
+        assert!(
+            (webcam_duration - 10.0).abs() <= 0.15,
+            "30 fps webcam span {webcam_duration} must match the 10 s wall clock"
+        );
+
+        // ~15 fps VFR screen (irregular gaps, static stretches) over the same 10 s.
+        let mut screen: Vec<f64> = vec![0.0];
+        let mut now = 0.0_f64;
+        let mut step = 0;
+        while now < 10.0 {
+            let gap = [0.061, 0.074, 0.052, 0.09, 0.066][step % 5];
+            now = (now + gap).min(10.0);
+            screen.push(now);
+            step += 1;
+        }
+        let screen_duration = run("vfr-screen", &screen);
+        assert!(
+            (screen_duration - 10.0).abs() <= 0.15,
+            "15 fps screen span {screen_duration} must match the 10 s wall clock"
+        );
+        assert!(
+            (webcam_duration - screen_duration).abs() <= 0.15,
+            "webcam {webcam_duration} and screen {screen_duration} must stay in sync"
+        );
+    }
+
+    #[test]
+    fn a_glitched_timestamp_cannot_stretch_one_frame_across_the_take() {
+        // One bogus jump (20 s) must clamp to MAX_SAMPLE_DURATION_SECS instead of inflating
+        // the track duration, and a duplicated/backwards timestamp falls back to nominal.
+        let dir = temp_dir("gap-clamp");
+        let mut writer = Mp4AssetWriter::create(&dir, "take.mp4", spec_at(60.0)).expect("writer");
+        for timestamp in [0.0, 0.1, 20.0] {
+            writer
+                .write(EncodedSample {
+                    timestamp,
+                    duration: 1.0 / 60.0,
+                    keyframe: timestamp == 0.0,
+                    data: vec![0, 0, 0, 2, 0x65, 0x01],
+                })
+                .expect("sample");
+        }
+        let asset = writer.finish().expect("finish");
+        let bytes = fs::read(dir.join("take.mp4")).expect("read file");
+        let durations = trun_durations(&bytes);
+        assert_eq!(
+            durations,
+            vec![
+                (0.1 * 90_000.0) as u64,
+                (MAX_SAMPLE_DURATION_SECS * 90_000.0) as u64,
+                (MAX_SAMPLE_DURATION_SECS * 90_000.0) as u64,
+            ],
+            "gaps clamp to the 5 s ceiling"
+        );
+        assert!(
+            asset.duration < 10.2,
+            "duration {} must not be 20 s",
+            asset.duration
+        );
+        let _ = fs::remove_dir_all(dir);
+
+        assert!((sample_duration_from_gap(1.0, 1.0, 1.0 / 60.0) - 1.0 / 60.0).abs() < 1e-12);
+        assert!((sample_duration_from_gap(2.0, 1.0, 1.0 / 60.0) - 1.0 / 60.0).abs() < 1e-12);
+        assert!(
+            (sample_duration_from_gap(0.0, 0.000_1, 1.0 / 60.0) - MIN_SAMPLE_DURATION_SECS).abs()
+                < 1e-12
+        );
     }
 
     #[test]

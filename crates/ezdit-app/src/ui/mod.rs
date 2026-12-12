@@ -100,7 +100,7 @@ pub fn button<S: 'static>(
     let (_, _, style) = size.metrics();
     base_button(variant, size, on_press)
         .label(label.clone())
-        .child(text(label).font(style).color(fg))
+        .child(text(label).font(style).color(fg).truncate())
 }
 
 /// A button with a leading icon.
@@ -118,7 +118,7 @@ pub fn button_with_icon<S: 'static>(
     base_button(variant, size, on_press)
         .label(label.clone())
         .child(icon(glyph, glyph_size).color(fg))
-        .child(text(label).font(style).color(fg))
+        .child(text(label).font(style).color(fg).truncate())
 }
 
 /// An icon-only button. Always labelled for assistive technology and hover tooltips.
@@ -142,6 +142,7 @@ pub fn icon_button<S: 'static>(
 /// A pill badge.
 pub fn badge(label: impl Into<String>, tone: Color) -> El {
     row()
+        .min_w(0.0)
         .h(18.0)
         .px(6.0)
         .radius(4.0)
@@ -150,7 +151,8 @@ pub fn badge(label: impl Into<String>, tone: Color) -> El {
         .child(
             text(label.into())
                 .font(TextStyle::new(10.0, 560.0))
-                .color(tone),
+                .color(tone)
+                .truncate(),
         )
 }
 
@@ -182,6 +184,7 @@ pub fn section_label(label: impl Into<String>) -> El {
     text(label.into())
         .font(TextStyle::new(10.0, 600.0).tracking(0.9))
         .color(palette().faint)
+        .truncate()
 }
 
 /// A switch row: toggle plus label.
@@ -220,11 +223,14 @@ pub fn toggle<S: 'static>(
         track.justify_start()
     };
     let track = track.child(knob).on_press(move |s| on_change(s, !checked));
-    row()
-        .items_center()
-        .gap(8.0)
-        .child(track)
-        .child(text(label).font(TextStyle::new(12.0, 450.0)).color(p.ink))
+    row().min_w(0.0).items_center().gap(8.0).child(track).child(
+        text(label)
+            .font(TextStyle::new(12.0, 450.0))
+            .color(p.ink)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    )
 }
 
 /// A segmented control. `selected` indexes `items`.
@@ -237,6 +243,8 @@ pub fn segmented<S: 'static>(
     let on_select = std::rc::Rc::new(on_select);
     let mut group = row()
         .role("radiogroup")
+        .w_full()
+        .min_w(0.0)
         .gap(2.0)
         .padding(2.0)
         .radius(8.0)
@@ -251,6 +259,8 @@ pub fn segmented<S: 'static>(
                 .label(*label)
                 .checked(active)
                 .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
                 .h(24.0)
                 .px(9.0)
                 .radius(6.0)
@@ -263,7 +273,8 @@ pub fn segmented<S: 'static>(
                 .child(
                     text(*label)
                         .font(TextStyle::new(11.0, 520.0))
-                        .color(if active { p.ink } else { p.faint }),
+                        .color(if active { p.ink } else { p.faint })
+                        .truncate(),
                 ),
         );
     }
@@ -358,7 +369,10 @@ pub fn select<S: 'static>(
         .child(
             text(value.to_string())
                 .font(TextStyle::new(11.5, 460.0))
-                .color(p.ink),
+                .color(p.ink)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
         )
         .child(icon(&icons::ChevronDown, 13.0).color(p.faint));
 
@@ -551,7 +565,14 @@ pub fn section_header<S: 'static>(
         .hover_fill(p.hover)
         .motion(motion::CONTROL)
         .on_press(move |s| on_toggle(s))
-        .child(text(label).font(TextStyle::new(11.0, 560.0)).color(p.muted))
+        .child(
+            text(label)
+                .font(TextStyle::new(11.0, 560.0))
+                .color(p.muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
         .child(if expanded {
             icon(&icons::ChevronUp, 13.0).color(p.faint)
         } else {
@@ -570,12 +591,16 @@ pub fn value_row(label: impl Into<String>, value: impl Into<String>) -> El {
         .child(
             text(label.into())
                 .font(TextStyle::new(11.0, 440.0))
-                .color(p.faint),
+                .color(p.faint)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
         )
         .child(
             text(value.into())
                 .font(TextStyle::new(11.0, 480.0).mono())
-                .color(p.muted),
+                .color(p.muted)
+                .truncate(),
         )
 }
 
@@ -663,12 +688,27 @@ pub fn dialog<S: 'static>(
                 .items_center()
                 .justify_between()
                 .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-                .child(text(title).font(TextStyle::new(12.5, 580.0)).color(p.ink))
+                .child(
+                    text(title)
+                        .font(TextStyle::new(12.5, 580.0))
+                        .color(p.ink)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
                 .child(icon_button(&icons::Close, "Close", Size::Sm, move |s| {
                     on_close(s)
                 })),
         )
-        .child(col().w_full().padding(14.0).gap(10.0).child(body));
+        .child(
+            col()
+                .w_full()
+                .padding(14.0)
+                .gap(10.0)
+                .max_h(560.0)
+                .scroll(rune::ScrollSpec::default())
+                .child(body),
+        );
     if let Some(footer) = footer {
         card = card.child(
             row()
@@ -708,7 +748,15 @@ pub fn popover<S: 'static>(
     let surface = col()
         .key(format!("popover/{anchor}"))
         .anchored_fit(anchor, Side::Bottom, rune::Align::Start, 6.0)
-        .min_w(160.0)
+        .min_w(220.0)
+        // Wide enough for the project menu's 320 pt card (its footer buttons
+        // must stay inside the surface hit area); short menus size to content.
+        .max_w(340.0)
+        // Bounded + scrollable so menus never run off the bottom (anchored_fit
+        // flips them upward first); tall anchored cards (the project menu,
+        // ~310 pt with its footer) still fit without scrolling.
+        .max_h(420.0)
+        .scroll(rune::ScrollSpec::default())
         .padding(6.0)
         .gap(2.0)
         .radius(9.0)
@@ -802,7 +850,12 @@ pub fn chip<S: 'static>(
         .motion(motion::CONTROL)
         .on_press(move |s| on_press(s))
         .child(icon(glyph, 13.0).color(p.faint))
-        .child(text(label).font(TextStyle::new(10.5, 500.0)).color(p.faint))
+        .child(
+            text(label)
+                .font(TextStyle::new(10.5, 500.0))
+                .color(p.faint)
+                .truncate(),
+        )
 }
 
 #[cfg(test)]

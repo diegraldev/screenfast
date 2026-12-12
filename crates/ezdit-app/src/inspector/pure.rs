@@ -239,8 +239,8 @@ pub fn retime_caption(caption: &Caption, start: f64, end: f64) -> Caption {
     next
 }
 
-/// A camera fullscreen segment created at the playhead: 3.0s long with the
-/// default 0.45s ramps into and back out of fullscreen.
+/// A camera fullscreen segment created at the playhead: 4.0s long with the
+/// default 0.85s ramps into and back out of fullscreen.
 #[must_use]
 pub fn create_camera_focus_segment(start: f64) -> CameraFocusSegment {
     let start = ((finite(start, 0.0) * 100.0).round() / 100.0).max(0.0);

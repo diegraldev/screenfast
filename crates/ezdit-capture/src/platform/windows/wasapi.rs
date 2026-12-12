@@ -85,10 +85,40 @@ pub(crate) fn run(
     );
 
     let mut silent_packets = 0_u64;
+    let mut last_delivery = std::time::Instant::now();
+    let mut silence_timestamp = 0.0_f64;
     while !stop.load(Ordering::Relaxed) {
         match pump(&mut endpoint, &mut sink, origin_qpc) {
-            Ok(silent) => silent_packets += silent,
+            Ok(outcome) => {
+                silent_packets += outcome.silent;
+                if outcome.packets > 0 {
+                    last_delivery = std::time::Instant::now();
+                    silence_timestamp = outcome.end_timestamp;
+                }
+            }
             Err(error) => tracing::debug!(%error, "loopback packet skipped"),
+        }
+        // WASAPI loopback delivers no packets while the system is silent
+        // (`GetNextPacketSize` stays 0), which used to leave
+        // `system-audio.wav` empty and trigger a false "no system audio
+        // detected" warning. After 50 ms without a packet, synthesise
+        // silent PCM at the endpoint format on the same clock so the take
+        // always carries a valid, timeline-aligned system track.
+        if last_delivery.elapsed() >= std::time::Duration::from_millis(50) {
+            let gap = last_delivery.elapsed().as_secs_f64();
+            let frames = (gap * f64::from(endpoint.format.rate)) as usize;
+            if frames > 0 {
+                let channels = usize::from(endpoint.format.channels);
+                sink(CapturedAudio {
+                    timestamp: silence_timestamp,
+                    sample_rate: endpoint.format.rate,
+                    channels: endpoint.format.channels,
+                    samples: vec![0.0; frames * channels],
+                });
+                silence_timestamp += frames as f64 / f64::from(endpoint.format.rate);
+                silent_packets += 1;
+                last_delivery = std::time::Instant::now();
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(4));
     }
@@ -189,19 +219,33 @@ fn encoding_for_bits(bits: u16) -> Option<SampleEncoding> {
     }
 }
 
-/// Moves every queued packet to the sink and returns how many were silent.
+/// What one [`pump`] pass delivered: packet/silent counts and the timeline
+/// end (seconds) of the last packet, for contiguous silence synthesis.
+struct PumpOutcome {
+    packets: u64,
+    silent: u64,
+    end_timestamp: f64,
+}
+
+/// Moves every queued packet to the sink.
 fn pump(
     endpoint: &mut Endpoint,
     sink: &mut AudioSink,
     origin_qpc: f64,
-) -> Result<u64, CaptureError> {
+) -> Result<PumpOutcome, CaptureError> {
+    let mut packets = 0_u64;
     let mut silent = 0_u64;
+    let mut end_timestamp = 0.0_f64;
     loop {
         // SAFETY: the capture client is live for the whole session.
         let available = unsafe { endpoint.capture.GetNextPacketSize() }
             .map_err(|error| win("IAudioCaptureClient::GetNextPacketSize", error))?;
         if available == 0 {
-            return Ok(silent);
+            return Ok(PumpOutcome {
+                packets,
+                silent,
+                end_timestamp,
+            });
         }
         let mut data: *mut u8 = std::ptr::null_mut();
         let mut frames = 0_u32;
@@ -231,8 +275,13 @@ fn pump(
         unsafe { endpoint.capture.ReleaseBuffer(frames) }
             .map_err(|error| win("IAudioCaptureClient::ReleaseBuffer", error))?;
 
+        let timestamp = (qpc as f64 / 10_000_000.0 - origin_qpc).max(0.0);
+        packets += 1;
+        if endpoint.format.rate > 0 {
+            end_timestamp = timestamp + frame_count as f64 / f64::from(endpoint.format.rate);
+        }
         sink(CapturedAudio {
-            timestamp: (qpc as f64 / 10_000_000.0 - origin_qpc).max(0.0),
+            timestamp,
             sample_rate: endpoint.format.rate,
             channels: endpoint.format.channels,
             samples,

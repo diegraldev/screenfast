@@ -401,6 +401,7 @@ fn assets_are_import_ready() {
         duration: 2.0,
         width: Some(1920),
         height: Some(1080),
+        has_audio: false,
     };
     let json = serde_json::to_value(&asset).expect("serialises");
     assert_eq!(json["fileName"], "take-screen.mp4");

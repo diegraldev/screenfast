@@ -4,7 +4,8 @@
 //!
 //! Run with `cargo xtask <task>`. Tasks:
 //!
-//! - `generate-sfx` validates the real recorded `assets/sounds/{click,typing}.wav` (T5.2).
+//! - `generate-sfx` validates the real recorded `assets/sounds/{click,typing}.wav` (T5.2)
+//!   and regenerates the synthesised countdown/camera/zoom studio sounds.
 //! - `package` builds the platform installer (T5.1).
 //! - `bundle-ffmpeg` stages the LGPL FFmpeg dynamic libraries (T5.1).
 //! - `verify` (alias `check`) runs the local CI gate: fmt, clippy, tests, `cargo deny`.
@@ -23,7 +24,7 @@ const USAGE: &str = "\
 usage: cargo xtask <task>
 
 tasks:
-  generate-sfx    validate the real recorded assets/sounds/click.wav and typing.wav
+  generate-sfx    validate recorded click/typing sounds; synthesize countdown/camera/zoom sounds
   package         build the platform installer
   bundle-ffmpeg   stage the LGPL FFmpeg dynamic libraries
   verify          run fmt, clippy, tests and `cargo deny check` (alias: check)

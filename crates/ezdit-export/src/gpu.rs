@@ -31,6 +31,10 @@ struct Slot {
     uv_bind_group: wgpu::BindGroup,
     mapped: Arc<MapState>,
     in_flight: bool,
+    /// Queue submission that produced this slot's frame; lets a forced drain
+    /// wait for exactly this slot instead of every submission in flight
+    /// (including the compositor pass just queued for the next frame).
+    submission: Option<wgpu::SubmissionIndex>,
 }
 
 /// Converts the compositor's RGBA target into NV12 and reads it back asynchronously.
@@ -131,6 +135,7 @@ impl Nv12Pipeline {
                     failed: AtomicBool::new(false),
                 }),
                 in_flight: false,
+                submission: None,
             });
         }
 
@@ -171,6 +176,7 @@ impl Nv12Pipeline {
                 slot.staging.unmap();
             }
             slot.in_flight = false;
+            slot.submission = None;
             slot.mapped.done.store(0, Ordering::SeqCst);
             slot.mapped.failed.store(false, Ordering::SeqCst);
         }
@@ -229,7 +235,7 @@ impl Nv12Pipeline {
         encoder.copy_buffer_to_buffer(&slot_ref.nv12, 0, &slot_ref.staging, 0, frame_bytes);
         slot_ref.mapped.done.store(0, Ordering::SeqCst);
         slot_ref.mapped.failed.store(false, Ordering::SeqCst);
-        self.queue.submit(Some(encoder.finish()));
+        slot_ref.submission = Some(self.queue.submit(Some(encoder.finish())));
 
         let state = Arc::clone(&slot_ref.mapped);
         slot_ref
@@ -251,6 +257,31 @@ impl Nv12Pipeline {
             .map(|_| ())
             .map_err(|error| ExportError::Setup {
                 message: format!("The GPU readback poll failed: {error}"),
+            })
+    }
+
+    /// Blocks until one slot's conversion submission is done (its map
+    /// callback fires during the poll). Unlike [`Self::wait_idle`] this does
+    /// not wait for later submissions — e.g. the compositor pass for the
+    /// frame currently being rendered — so a forced drain of the oldest
+    /// slot does not serialize the whole queue behind it.
+    pub fn wait_slot(&self, slot: usize) -> Result<(), ExportError> {
+        let Some(slot_ref) = self.slots.get(slot) else {
+            return Err(ExportError::Setup {
+                message: "The export readback slot does not exist.".to_owned(),
+            });
+        };
+        let Some(submission) = slot_ref.submission.clone() else {
+            return Ok(());
+        };
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .map(|_| ())
+            .map_err(|error| ExportError::Setup {
+                message: format!("Waiting for the GPU readback failed: {error}"),
             })
     }
 
@@ -308,6 +339,7 @@ impl Nv12Pipeline {
         drop(mapped);
         slot_ref.staging.unmap();
         slot_ref.in_flight = false;
+        slot_ref.submission = None;
         Ok(())
     }
 }
