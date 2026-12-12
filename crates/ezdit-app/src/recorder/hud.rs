@@ -694,7 +694,7 @@ mod tests {
         let expanded = hud(RecorderPhase::Recording, false, HudMode::CollapsedDot);
         assert!(!expanded.capture_excluded());
         let rect = overlay_rect((1920, 1080), &expanded);
-        assert_eq!(rect.x, 1596.0);
+        assert_eq!(rect.x, 1920.0 - HUD_WIDTH - HUD_MARGIN);
         assert_eq!(rect.y, 1012.0);
         assert_eq!(rect.w, HUD_WIDTH);
         assert_eq!(rect.h, HUD_HEIGHT);

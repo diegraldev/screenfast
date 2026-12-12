@@ -2897,10 +2897,12 @@ mod tests {
         for pixel in frame_rgba.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&[30, 80, 140, 255]);
         }
-        // Bottom-right default HUD pill for 640x360: x = 640 - 300 - 24 = 316, y = 360 - 44 - 24 = 292.
-        let pill_center = (310_usize * fw as usize + 460_usize) * 4;
-        for py in 292_usize..336 {
-            for px in 316_usize..616 {
+        // Bottom-right default HUD pill: x = 640 - HUD_WIDTH - 24, y = 360 - HUD_HEIGHT - 24.
+        let pill_x = (f64::from(fw) - HUD_WIDTH - 24.0) as usize;
+        let pill_y = (f64::from(fh) - HUD_HEIGHT - 24.0) as usize;
+        let pill_center = ((pill_y + 18) * fw as usize + pill_x + (HUD_WIDTH / 2.0) as usize) * 4;
+        for py in pill_y..pill_y + HUD_HEIGHT as usize {
+            for px in pill_x..pill_x + HUD_WIDTH as usize {
                 let idx = (py * fw as usize + px) * 4;
                 frame_rgba[idx..idx + 4].copy_from_slice(&[250, 10, 10, 255]);
             }

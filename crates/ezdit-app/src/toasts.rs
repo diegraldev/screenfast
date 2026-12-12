@@ -143,7 +143,7 @@ impl Toasts {
             return None;
         }
         let p = palette();
-        let mut stack = col().key("toasts").w(320.0).gap(8.0).items_end();
+        let mut stack = col().key("toasts").w(340.0).gap(8.0).items_end();
         for toast in &self.items {
             let tone = toast.tone;
             let mut card = row()
@@ -180,12 +180,14 @@ impl Toasts {
                         .child(
                             text(toast.title.clone())
                                 .font(TextStyle::new(11.5, 560.0))
-                                .color(p.ink),
+                                .color(p.ink)
+                                .wrap(),
                         )
                         .children(toast.body.as_ref().map(|body| {
                             text(body.clone())
                                 .font(TextStyle::new(11.0, 420.0))
                                 .color(p.muted)
+                                .wrap()
                         })),
                 );
             let id = toast.id;

@@ -203,6 +203,25 @@ jobs:
         shell: bash
         run: cargo xtask bundle-ffmpeg --from "$FFMPEG_LIB_DIR"
 
+      # Recording/export shell out to ffmpeg; a fresh Windows install has
+      # none on PATH, so ship ffmpeg.exe next to screenfast.exe (the stage
+      # dir is copied to the install root by packaging/windows.toml).
+      # bundle-ffmpeg already copies it from $FFMPEG_LIB_DIR (the archive's
+      # bin/); this step makes the requirement fail loudly if it is missing.
+      - name: Stage bundled ffmpeg.exe (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'packaging/ffmpeg/stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $source = Join-Path $env:FFMPEG_LIB_DIR 'ffmpeg.exe'
+          if (-not (Test-Path $source)) {
+            throw "Bundled ffmpeg.exe not found at $source; refusing to package a Windows build whose recording/export cannot run on a clean machine."
+          }
+          Copy-Item $source (Join-Path $stage 'ffmpeg.exe') -Force
+          Write-Host "Staged ffmpeg.exe from $source into $stage"
+
       # A fresh Windows install has no Visual Studio redistributable, so the
       # loader fails with "VCRUNTIME140.dll was not found" before main() runs.
       # Bundle the official MSVC runtime next to screenfast.exe (the ffmpeg

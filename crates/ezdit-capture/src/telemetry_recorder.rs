@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Requested HUD window width.
-pub const HUD_WIDTH: f64 = 300.0;
+pub const HUD_WIDTH: f64 = 184.0;
 /// Requested HUD window height.
 pub const HUD_HEIGHT: f64 = 44.0;
 /// Collapsed HUD width.
@@ -29,7 +29,7 @@ pub const HUD_DOT_WIDTH: f64 = 64.0;
 /// Dot mode height.
 pub const HUD_DOT_HEIGHT: f64 = 64.0;
 /// Expanded HUD widths must stay inside this band.
-pub const HUD_MIN_WIDTH: f64 = 280.0;
+pub const HUD_MIN_WIDTH: f64 = 184.0;
 /// Expanded HUD widths must stay inside this band.
 pub const HUD_MAX_WIDTH: f64 = 320.0;
 /// A taller window is not a HUD.
@@ -695,7 +695,7 @@ mod tests {
             height: 1080.0,
         };
         let (x, y) = hud_position(HUD_WIDTH, HUD_HEIGHT, screen, 24.0);
-        assert!((x - (-1920.0 + 1920.0 - 300.0 - 24.0)).abs() < 1e-9);
+        assert!((x - (-1920.0 + 1920.0 - HUD_WIDTH - 24.0)).abs() < 1e-9);
         assert!((y - (1080.0 - 44.0 - 24.0)).abs() < 1e-9);
         assert!(!is_plausible_hud_rect(1900.0, 1000.0, screen));
         assert!(is_plausible_hud_rect(HUD_WIDTH, HUD_HEIGHT, screen));

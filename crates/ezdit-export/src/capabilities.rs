@@ -149,8 +149,50 @@ fn disk_cache_enabled() -> bool {
         .is_none_or(|value| value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false"))
 }
 
+/// The bundled `ffmpeg` executable next to the running binary, if any.
+///
+/// Fresh Windows installs have no FFmpeg on `PATH`, but the installer ships
+/// `ffmpeg.exe` beside `screenfast.exe`; prefer it over the system binary.
+pub(crate) fn bundled_ffmpeg_in(dir: &std::path::Path) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let name = "ffmpeg.exe";
+    #[cfg(not(target_os = "windows"))]
+    let name = "ffmpeg";
+    let candidate = dir.join(name);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Resolves the `ffmpeg` executable: bundled next to the current executable
+/// first, then `ffmpeg` on `PATH`.
+#[must_use]
+pub(crate) fn ffmpeg_executable() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && let Some(bundled) = bundled_ffmpeg_in(dir)
+    {
+        return bundled;
+    }
+    #[cfg(target_os = "windows")]
+    return PathBuf::from("ffmpeg.exe");
+    #[cfg(not(target_os = "windows"))]
+    PathBuf::from("ffmpeg")
+}
+
+/// Builds an `ffmpeg` command, hidden on Windows (`CREATE_NO_WINDOW`) so it
+/// never flashes a console window.
+pub(crate) fn ffmpeg_command() -> Command {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut command = Command::new(ffmpeg_executable());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
 fn ffmpeg_version_string() -> String {
-    Command::new("ffmpeg")
+    ffmpeg_command()
         .args(["-hide_banner", "-version"])
         .output()
         .ok()
@@ -347,7 +389,7 @@ pub fn parse_encoder_list(output: &str) -> HashSet<String> {
 }
 
 fn ffmpeg_encoders() -> Option<HashSet<String>> {
-    let output = Command::new("ffmpeg")
+    let output = ffmpeg_command()
         .args(["-hide_banner", "-encoders"])
         .output()
         .ok()?;
@@ -618,7 +660,7 @@ fn probe_video(name: &str, width: u32, height: u32, fps: f64, bitrate: u64) -> b
     let args = encoder_args(name, bitrate, 2.0, fps);
     let rate = format!("{fps}");
     let source = format!("color=c=black:s={width}x{height}:r={rate}:d=0.1");
-    let mut command = Command::new("ffmpeg");
+    let mut command = ffmpeg_command();
     command.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi"]);
     command.args(["-i", &source]);
     command.args(&args.pre_input);
@@ -636,7 +678,7 @@ fn probe_audio(codec: &str, sample_rate: u32, channels: u16, bitrate: u64) -> bo
         "opus" => "libopus",
         _ => return false,
     };
-    let mut command = Command::new("ffmpeg");
+    let mut command = ffmpeg_command();
     command.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi"]);
     command.args([
         "-i",
@@ -980,6 +1022,21 @@ mod tests {
         V..... libsvtav1            SVT-AV1 encoder (codec av1)\n \
         A....D aac                  AAC encoder\n \
         S..... sdl                  SDL output device\n";
+
+    #[test]
+    fn bundled_ffmpeg_is_found_next_to_the_executable() {
+        let dir = std::env::temp_dir().join(format!("ezdit-bundled-ffmpeg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        #[cfg(target_os = "windows")]
+        let name = "ffmpeg.exe";
+        #[cfg(not(target_os = "windows"))]
+        let name = "ffmpeg";
+        let bundled = dir.join(name);
+        assert_eq!(bundled_ffmpeg_in(&dir), None);
+        std::fs::write(&bundled, b"fake").expect("write fake ffmpeg");
+        assert_eq!(bundled_ffmpeg_in(&dir), Some(bundled));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn encoder_list_skips_headers_and_descriptions() {

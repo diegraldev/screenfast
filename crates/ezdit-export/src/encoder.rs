@@ -6,11 +6,11 @@
 
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
-use crate::capabilities::encoder_args;
+use crate::capabilities::{encoder_args, ffmpeg_command};
 use crate::plan::ExportPlan;
 use crate::{ExportContainer, ExportError, ProbedCodecPlan};
 
@@ -46,7 +46,7 @@ impl VideoEncoder {
             plan.fps,
         );
 
-        let mut command = Command::new("ffmpeg");
+        let mut command = ffmpeg_command();
         command.args(["-y", "-hide_banner", "-loglevel", "error", "-nostats"]);
         command.args(["-f", "rawvideo", "-pixel_format", "nv12"]);
         command.args([

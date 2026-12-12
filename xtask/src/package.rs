@@ -150,6 +150,29 @@ pub(crate) fn bundle_ffmpeg(source: &Path) -> Result<PathBuf> {
         );
     }
 
+    // Copy the LGPL FFmpeg executable itself when the build provides one, so
+    // recording/export work on a fresh Windows install with no FFmpeg on
+    // PATH (the app resolves the bundled `ffmpeg.exe` next to its own exe
+    // first). On Windows the archive's `bin/` is `FFMPEG_LIB_DIR` itself; on
+    // Linux/macOS the binary sits in the sibling `bin/` directory.
+    let mut staged_executable = false;
+    for name in ["ffmpeg.exe", "ffmpeg"] {
+        let Some(from) = [Some(source.to_path_buf()), sibling_bin(source)]
+            .into_iter()
+            .flatten()
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+        else {
+            continue;
+        };
+        copy_library(&from, &stage.join(name))
+            .with_context(|| format!("could not stage `{}`", from.display()))?;
+        staged_executable = true;
+    }
+    if staged_executable {
+        println!("staged the FFmpeg executable in {}", stage.display());
+    }
+
     fs::write(
         stage.join("README.txt"),
         "Shared FFmpeg libraries staged by `cargo xtask bundle-ffmpeg`.\n\
@@ -159,6 +182,15 @@ pub(crate) fn bundle_ffmpeg(source: &Path) -> Result<PathBuf> {
     .with_context(|| format!("could not write `{}`", stage.join("README.txt").display()))?;
 
     Ok(stage)
+}
+
+/// The `bin/` directory next to a library directory (`lib/`), where an
+/// LGPL FFmpeg build keeps its executable. `None` when `source` has no parent.
+fn sibling_bin(source: &Path) -> Option<PathBuf> {
+    source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.join("bin"))
 }
 
 /// True for a shared-library file name of one of the FFmpeg libraries we ship.
@@ -287,6 +319,21 @@ mod tests {
 
         let joined = ffmpeg_source(&["--from=/tmp/lib".to_owned()]).expect("joined form");
         assert_eq!(joined, PathBuf::from("/tmp/lib"));
+    }
+
+    #[test]
+    fn sibling_bin_finds_the_executable_directory() {
+        assert_eq!(
+            sibling_bin(Path::new("/tmp/ffmpeg/lib")),
+            Some(PathBuf::from("/tmp/ffmpeg/bin"))
+        );
+        // On Windows the library dir already is `bin/`, so the sibling is the
+        // same directory again; the copy loop deduplicates naturally.
+        assert_eq!(
+            sibling_bin(Path::new("/tmp/ffmpeg/bin")),
+            Some(PathBuf::from("/tmp/ffmpeg/bin"))
+        );
+        assert_eq!(sibling_bin(Path::new("lib")), None);
     }
 
     #[test]
