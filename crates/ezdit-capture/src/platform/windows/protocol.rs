@@ -45,8 +45,26 @@ pub(crate) fn parse_surface_id(id: Option<&str>) -> Result<CaptureTarget, Captur
     Err(gone(raw))
 }
 
+/// Whether the id asks the OS picker to decide instead of naming a surface.
+///
+/// True for `None`/empty, the Windows backend's own `"picker"` id, and the
+/// shared `"portal:any"` automatic id. An explicit `display:<index>` or
+/// `window:<hex>` id never opens the dialog.
+pub(crate) fn wants_system_picker(id: Option<&str>) -> bool {
+    match id.map(str::trim).filter(|value| !value.is_empty()) {
+        None => true,
+        Some("picker") | Some("portal:any") => true,
+        Some(_) => false,
+    }
+}
+
 /// The surface kind implied by an id.
 pub(crate) fn surface_kind(id: Option<&str>) -> CaptureSurface {
+    if wants_system_picker(id) {
+        // The picker surface is reported as a monitor (like the Linux
+        // automatic source); the dialog itself decides monitor vs window.
+        return CaptureSurface::Monitor;
+    }
     match parse_surface_id(id) {
         Ok(CaptureTarget::Display(_)) => CaptureSurface::Monitor,
         Ok(CaptureTarget::Window(_)) => CaptureSurface::Window,
@@ -174,6 +192,20 @@ mod tests {
         ));
         assert_eq!(surface_kind(Some("window:ff")), CaptureSurface::Window);
         assert_eq!(surface_kind(Some("display:0")), CaptureSurface::Monitor);
+    }
+
+    #[test]
+    fn picker_ids_ask_the_system_dialog() {
+        assert!(wants_system_picker(None));
+        assert!(wants_system_picker(Some("")));
+        assert!(wants_system_picker(Some("picker")));
+        assert!(wants_system_picker(Some("portal:any")));
+        assert!(wants_system_picker(Some(" picker ")));
+        assert!(!wants_system_picker(Some("display:0")));
+        assert!(!wants_system_picker(Some("window:ff")));
+        assert_eq!(surface_kind(Some("picker")), CaptureSurface::Monitor);
+        assert_eq!(surface_kind(Some("portal:any")), CaptureSurface::Monitor);
+        assert_eq!(surface_kind(Some("bogus")), CaptureSurface::Unknown);
     }
 
     #[test]

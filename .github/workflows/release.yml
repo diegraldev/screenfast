@@ -203,6 +203,65 @@ jobs:
         shell: bash
         run: cargo xtask bundle-ffmpeg --from "$FFMPEG_LIB_DIR"
 
+      # A fresh Windows install has no Visual Studio redistributable, so the
+      # loader fails with "VCRUNTIME140.dll was not found" before main() runs.
+      # Bundle the official MSVC runtime next to screenfast.exe (the ffmpeg
+      # stage dir is copied to the install root by packaging/windows.toml).
+      - name: Stage MSVC runtime DLLs (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'packaging/ffmpeg/stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $dlls = @(
+            'vcruntime140.dll',
+            'vcruntime140_1.dll',
+            'msvcp140.dll',
+            'msvcp140_1.dll',
+            'msvcp140_2.dll',
+            'msvcp140_atomic_wait.dll',
+            'concrt140.dll'
+          )
+          $source = $null
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (Test-Path $vswhere) {
+            $install = & $vswhere -latest -products * -property installationPath
+            if ($install) {
+              $candidate = Get-ChildItem -Path (Join-Path $install 'VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT') -Directory -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending |
+                Select-Object -First 1
+              if ($candidate) { $source = $candidate.FullName }
+            }
+          }
+          if (-not $source) {
+            $roots = @('C:\Program Files\Microsoft Visual Studio', 'C:\Program Files (x86)\Microsoft Visual Studio')
+            $candidate = Get-ChildItem -Path $roots -Recurse -Directory -Filter 'Microsoft.VC143.CRT' -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC143\.CRT$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if ($candidate) { $source = $candidate.FullName }
+          }
+          if (-not $source) {
+            $source = 'C:\Windows\System32'
+            Write-Host "Visual Studio redistributable not found; falling back to $source"
+          }
+          Write-Host "Staging MSVC runtime DLLs from $source into $stage"
+          foreach ($dll in $dlls) {
+            $path = Join-Path $source $dll
+            if (Test-Path $path) {
+              Copy-Item $path (Join-Path $stage $dll) -Force
+              Write-Host "  staged $dll"
+            } else {
+              Write-Host "  (not present, skipping) $dll"
+            }
+          }
+          foreach ($required in @('vcruntime140.dll', 'msvcp140.dll')) {
+            if (-not (Test-Path (Join-Path $stage $required))) {
+              throw "Required MSVC runtime DLL $required was not found under $source; refusing to package a Windows build that cannot start on a clean machine."
+            }
+          }
+
       # Prebuilt cargo-packager (~3s) instead of compiling it from source (~4 min).
       # Fall back to cargo-binstall, then a locked source install, if the prebuilt
       # action cannot provide the tool on this runner.

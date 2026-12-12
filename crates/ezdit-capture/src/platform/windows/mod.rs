@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use windows::Graphics::Capture::GraphicsCaptureItem;
 
 pub use hud::exclude_window_from_capture;
 use protocol::parse_surface_id;
@@ -57,6 +58,13 @@ pub struct WindowsCaptureBackend {
     video: Option<JoinHandle<()>>,
     webcam: Option<JoinHandle<()>>,
     audio: Option<JoinHandle<()>>,
+    /// Item chosen in the system picker by [`CaptureBackend::prepare`].
+    ///
+    /// `GraphicsCaptureItem` is agile (safe across apartments), so the STA
+    /// picker thread can hand it to the backend and the MTA capture thread
+    /// can consume it in `start`. Cleared at the start of every `prepare`
+    /// so recording a second time always shows the picker dialog fresh.
+    picked_item: Option<GraphicsCaptureItem>,
 }
 
 impl WindowsCaptureBackend {
@@ -70,6 +78,7 @@ impl WindowsCaptureBackend {
             video: None,
             webcam: None,
             audio: None,
+            picked_item: None,
         }
     }
 
@@ -99,13 +108,36 @@ impl Default for WindowsCaptureBackend {
 
 impl CaptureBackend for WindowsCaptureBackend {
     fn surfaces(&self) -> Result<Vec<CaptureSurfaceInfo>, CaptureError> {
-        surfaces::list_surfaces()
+        // One automatic source, like the Linux portal: the native
+        // GraphicsCapturePicker dialog decides window vs whole screen.
+        Ok(vec![surfaces::picker_surface()])
+    }
+
+    fn prepare(&mut self, request: &CaptureRequest) -> Result<(), CaptureError> {
+        // Never reuse a previous take's pick: dropping it here means every
+        // recording shows the system picker dialog fresh.
+        self.picked_item = None;
+        if !protocol::wants_system_picker(request.surface_id.as_deref()) {
+            return Ok(());
+        }
+        let item = wgc::pick_item_blocking()?;
+        tracing::info!("Windows capture picker selected a screen or window");
+        self.picked_item = Some(item);
+        Ok(())
     }
 
     fn start(&mut self, request: &CaptureRequest, sink: FrameSink) -> Result<(), CaptureError> {
         self.stop_video();
         self.video_stop = Arc::new(AtomicBool::new(false));
-        let target = parse_surface_id(request.surface_id.as_deref())?;
+        let source = if let Some(item) = self.picked_item.take() {
+            wgc::CaptureSource::Item(item)
+        } else if protocol::wants_system_picker(request.surface_id.as_deref()) {
+            // `start` without a prior `prepare`: ask now, so direct callers
+            // still get the system dialog instead of a silent primary display.
+            wgc::CaptureSource::Item(wgc::pick_item_blocking()?)
+        } else {
+            wgc::CaptureSource::Target(parse_surface_id(request.surface_id.as_deref())?)
+        };
         let stop = Arc::clone(&self.video_stop);
         let origin = self.origin_qpc;
         let frame_rate = request.frame_rate;
@@ -115,7 +147,7 @@ impl CaptureBackend for WindowsCaptureBackend {
         let screen_sink = Arc::clone(&sink);
         let video = std::thread::Builder::new()
             .name("ezdit-wgc".to_owned())
-            .spawn(move || wgc::run(target, frame_rate, origin, screen_sink, stop, ready_tx))
+            .spawn(move || wgc::run(source, frame_rate, origin, screen_sink, stop, ready_tx))
             .map_err(|error| CaptureError::Start {
                 message: format!("the screen capture worker could not start: {error}"),
             })?;
@@ -176,6 +208,7 @@ impl CaptureBackend for WindowsCaptureBackend {
     fn stop(&mut self) -> Result<(), CaptureError> {
         self.stop_video();
         self.stop_audio();
+        self.picked_item = None;
         Ok(())
     }
 }

@@ -1,148 +1,67 @@
-//! The Windows surface picker: monitors from DisplayServices, top-level windows from Win32.
+//! Windows surfaces: one automatic picker entry, plus monitor enumeration.
+//!
+//! `DisplayServices::FindAll()` fails with `CLASS_NOT_REGISTERED` in
+//! unpackaged Win32 apps, so explicit `display:<index>` targets are resolved
+//! with `EnumDisplayMonitors` instead (see [`monitor_handles`]). The backend
+//! itself reports a single `"picker"` surface, exactly like the Linux portal:
+//! Windows' native `GraphicsCapturePicker` dialog decides monitor vs window
+//! at record time.
 
-use crate::{CaptureError, CaptureSurface, CaptureSurfaceInfo};
-use windows::Graphics::Capture::GraphicsCaptureItem;
-use windows::Graphics::Display::DisplayServices;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IsIconic, IsWindowVisible, WS_CHILD, WS_EX_TOOLWINDOW,
-};
+use crate::{CaptureSurface, CaptureSurfaceInfo};
+use windows::Win32::Foundation::{LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::core::BOOL;
 
-/// Lists monitors and capturable top-level windows.
-pub(crate) fn list_surfaces() -> Result<Vec<CaptureSurfaceInfo>, CaptureError> {
-    let mut surfaces = list_displays()?;
-    surfaces.extend(list_windows());
-    Ok(surfaces)
-}
-
-fn list_displays() -> Result<Vec<CaptureSurfaceInfo>, CaptureError> {
-    let displays = DisplayServices::FindAll().map_err(|error| {
-        tracing::debug!(%error, "DisplayServices::FindAll failed");
-        CaptureError::Start {
-            message: format!("the display list could not be read: {error}"),
-        }
-    })?;
-    let ids = displays.as_slice();
-    let mut surfaces = Vec::with_capacity(ids.len());
-    for (index, id) in ids.iter().enumerate() {
-        let size = GraphicsCaptureItem::TryCreateFromDisplayId(*id)
-            .ok()
-            .and_then(|item| item.Size().ok())
-            .map(|size| (size.Width.max(0) as u32, size.Height.max(0) as u32))
-            .unwrap_or((0, 0));
-        surfaces.push(CaptureSurfaceInfo {
-            id: format!("display:{index}"),
-            name: format!("Display {} ({}x{})", index + 1, size.0, size.1),
-            kind: CaptureSurface::Monitor,
-            width: size.0,
-            height: size.1,
-        });
+/// The single automatic surface the backend offers.
+pub(crate) fn picker_surface() -> CaptureSurfaceInfo {
+    CaptureSurfaceInfo {
+        id: "picker".to_owned(),
+        name: "Share a screen or window (system picker)".to_owned(),
+        kind: CaptureSurface::Monitor,
+        width: 0,
+        height: 0,
     }
-    Ok(surfaces)
 }
 
-fn list_windows() -> Vec<CaptureSurfaceInfo> {
-    let mut handles: Vec<HWND> = Vec::new();
+/// Lists every attached monitor, primary first.
+///
+/// `display:0` must mean the primary display (it is what `None` resolves to),
+/// while `EnumDisplayMonitors` returns monitors in an unspecified order, so
+/// the primary handle is rotated to the front.
+pub(crate) fn monitor_handles() -> Vec<HMONITOR> {
+    let mut handles: Vec<HMONITOR> = Vec::new();
     #[allow(clippy::cast_possible_truncation)]
     let lparam = LPARAM((&raw mut handles) as isize);
     // SAFETY: `handles` outlives the call; the callback only pushes into it.
-    if let Err(error) = unsafe { EnumWindows(Some(collect_window), lparam) } {
-        tracing::debug!(%error, "EnumWindows stopped early");
+    let enumerated = unsafe {
+        windows::Win32::Graphics::Gdi::EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect_monitor),
+            lparam,
+        )
+    };
+    if !enumerated.as_bool() {
+        tracing::debug!("EnumDisplayMonitors reported no monitors");
+    }
+    // SAFETY: a zero point is never inside a monitor unless one sits at the
+    // origin, and MONITOR_DEFAULTTOPRIMARY returns the primary monitor then.
+    let primary = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    if let Some(position) = handles.iter().position(|handle| *handle == primary) {
+        handles.rotate_left(position);
     }
     handles
-        .into_iter()
-        .filter_map(window_surface)
-        .take(200)
-        .collect()
 }
 
-fn window_surface(hwnd: HWND) -> Option<CaptureSurfaceInfo> {
-    // SAFETY: `hwnd` came from EnumWindows and is still a live top-level window.
-    unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            return None;
-        }
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if style & WS_CHILD.0 != 0 || ex_style & WS_EX_TOOLWINDOW.0 != 0 {
-            return None;
-        }
-    }
-    let title = window_title(hwnd)?;
-    let (width, height) = window_bounds(hwnd)?;
-    if width == 0 || height == 0 {
-        return None;
-    }
-    Some(CaptureSurfaceInfo {
-        id: format!("window:{:x}", hwnd.0 as usize),
-        name: title,
-        kind: CaptureSurface::Window,
-        width,
-        height,
-    })
-}
-
-fn window_title(hwnd: HWND) -> Option<String> {
-    // SAFETY: `hwnd` is live; the length query takes no buffer.
-    let length = unsafe { GetWindowTextLengthW(hwnd) };
-    if length <= 0 {
-        return None;
-    }
-    let mut buffer = vec![0_u16; length as usize + 1];
-    // SAFETY: `buffer` is writable for its whole length.
-    let written = unsafe { GetWindowTextW(hwnd, &mut buffer) };
-    if written <= 0 {
-        return None;
-    }
-    let title = String::from_utf16_lossy(&buffer[..written as usize]);
-    let title = title.trim();
-    if title.is_empty() {
-        return None;
-    }
-    Some(title.to_owned())
-}
-
-fn window_bounds(hwnd: HWND) -> Option<(u32, u32)> {
-    let mut rect = RECT::default();
-    let mut cloaked = 0_u32;
-    // SAFETY: both out-parameters are sized exactly as the attribute requires.
-    let cloak_result = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    };
-    if cloak_result.is_ok() && cloaked != 0 {
-        return None;
-    }
-    // SAFETY: `rect` is a valid RECT out-parameter.
-    let bounds_result = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut rect).cast(),
-            std::mem::size_of::<RECT>() as u32,
-        )
-    };
-    if bounds_result.is_err() {
-        // SAFETY: `rect` is a valid RECT out-parameter.
-        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
-    }
-    let width = (rect.right - rect.left).max(0) as u32;
-    let height = (rect.bottom - rect.top).max(0) as u32;
-    Some((width, height))
-}
-
-unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: `lparam` is the `&mut Vec<HWND>` passed to EnumWindows for the duration of the call.
-    let handles = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
-    handles.push(hwnd);
+unsafe extern "system" fn collect_monitor(
+    monitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    // SAFETY: `lparam` is the `&mut Vec<HMONITOR>` passed to EnumDisplayMonitors
+    // for the duration of the call.
+    let handles = unsafe { &mut *(lparam.0 as *mut Vec<HMONITOR>) };
+    handles.push(monitor);
     BOOL(1)
 }

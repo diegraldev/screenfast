@@ -187,10 +187,10 @@ fn apply_choice(rows: &[(String, String)], index: usize) -> crate::recorder::sta
 
 /// The single automatic screen-share entry: no in-app screen-vs-window choice.
 ///
-/// Capture is automatic. On Linux, starting the take opens the desktop's screen-sharing
-/// dialog, which lets the user pick a window or a whole display; on other platforms the
-/// backend captures its automatic primary display. Camera, microphone and system-audio
-/// choices stay in the setup card below.
+/// Capture is automatic. On Linux and Windows, starting the take opens the system's
+/// screen-sharing dialog, which lets the user pick a window or a whole display; on other
+/// platforms the backend captures its automatic primary display. Camera, microphone and
+/// system-audio choices stay in the setup card below.
 pub fn share_screen_panel<S: 'static>(
     recorder: &Recorder,
     on: impl Fn(&mut S, Msg) + 'static,
@@ -199,7 +199,7 @@ pub fn share_screen_panel<S: 'static>(
     let on = handler(on);
     let detail = if matches!(
         recorder.platform,
-        Platform::LinuxX11 | Platform::LinuxWayland
+        Platform::LinuxX11 | Platform::LinuxWayland | Platform::Windows
     ) {
         "When you start recording, your desktop's screen-sharing dialog lets you choose a window or a whole screen."
     } else {
