@@ -33,7 +33,9 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{
     RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RO_INIT_TYPE, RoInitialize, RoUninitialize,
@@ -157,10 +159,17 @@ impl ScreenCapture {
         let surface = frame
             .Surface()
             .map_err(|error| win("Direct3D11CaptureFrame::Surface", error))?;
-        // SAFETY: WGC surfaces implement ID3D11Texture2D.
-        let texture: ID3D11Texture2D = surface
+        let access: IDirect3DDxgiInterfaceAccess = surface
             .cast()
-            .map_err(|error| win("cast(ID3D11Texture2D)", error))?;
+            .map_err(|error| win("cast(IDirect3DDxgiInterfaceAccess)", error))?;
+        // SAFETY: WGC frame surfaces expose their backing `ID3D11Texture2D` through
+        // `IDirect3DDxgiInterfaceAccess::GetInterface`.
+        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(|error| {
+            win(
+                "IDirect3DDxgiInterfaceAccess::GetInterface(ID3D11Texture2D)",
+                error,
+            )
+        })?;
         let readback = self.read_back(&texture, pts_secs);
         let _ = frame.Close();
         readback.map(Some)

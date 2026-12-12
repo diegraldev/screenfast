@@ -19,7 +19,7 @@ licenseFile = "../LICENSE"
 binariesDir = "../target/release"
 outDir = "../target/release"
 binaries = [{ path = "screenfast", main = true }]
-icons = ["../assets/screenfast.png"]
+icons = ["../assets/screenfast.ico"]
 beforePackagingCommand = "cargo build --release --locked -p ezdit-app"
 formats = ["nsis", "wix"]
 
